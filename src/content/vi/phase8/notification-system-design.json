@@ -1,0 +1,242 @@
+{
+  "sourceHash": "8bea94f6d3da",
+  "title": "Thiết kế: Hệ thống thông báo (Notification System)",
+  "tagline": "Push, SMS, email và in-app ở quy mô một tỷ tin mỗi ngày — fan-out, preference, priority queue, retry và failover provider, dedup key và theo dõi trạng thái gửi.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "\"Thiết kế hệ thống thông báo\" nghe như việc nối ống nước: nhận một event, gửi một tin nhắn. Nhưng trong interview, đây là bài kiểm tra xem bạn có dựng được một pipeline **đáng tin cậy mà không gây phiền** hay không: tin quan trọng nào cũng tới nơi, không tin nào tới hai lần, không ai nhận push quảng cáo lúc 3 giờ sáng, và hệ thống vẫn sống sót khi trong cùng một ngày vừa có campaign 10 triệu user vừa có provider bị sập.\n\nPhần khó không nằm ở việc gọi API của Apple hay Twilio. Phần khó là:\n- **Fan-out** — một event (\"trận đấu bắt đầu\", \"đợt sale mở\") biến thành hàng triệu tin riêng cho từng user, từng thiết bị, từng kênh.\n- **Chính sách (policy)** — preference của từng user, opt-out (là yêu cầu pháp lý), giới hạn tần suất, giờ yên tĩnh theo đúng múi giờ của user.\n- **Độ ưu tiên** — một mã OTP không bao giờ được phải chờ sau một đợt gửi quảng cáo.\n- **Bên thứ ba không ổn định** — APNs, FCM, SES và các nhà cung cấp SMS đều throttle, timeout và lỗi. Bạn cần retry với backoff, failover ở chỗ làm được, và thành thật ở chỗ không làm được.\n- **Ngữ nghĩa gửi tin** — queue là at-least-once nên tin trùng là chuyện bình thường; bạn cần idempotency và dedup key, đồng thời phải theo dõi được tin nào thực sự tới tay user.\n\nChương này đi theo khung interview trong chương System Design Interview Framework — requirements, ước lượng, API, data model, thiết kế tổng thể, deep dive, bottleneck — và kết thúc bằng cách câu hỏi này thực sự được hỏi, cùng điểm khác biệt giữa câu trả lời mid-level và senior."
+    },
+    {
+      "type": "diagram",
+      "caption": "Toàn bộ hệ thống trên một trang — producer publish event, notification service áp policy một lần, queue riêng cho từng kênh để cô lập lỗi, và provider báo trạng thái gửi ngược lại."
+    },
+    {
+      "type": "analogy",
+      "title": "Trung tâm phân loại bưu điện",
+      "content": "Hãy hình dung một trung tâm phân loại thư lớn. Thư đến từ nhiều người gửi (producer). Nhân viên đối chiếu từng địa chỉ với danh sách \"không giao\" và chỉ dẫn chuyển tiếp của người nhận (preference và opt-out). Thư bảo đảm và giấy triệu tập của tòa đi băng chuyền nhanh; tờ rơi quảng cáo đi băng chuyền chậm và chỉ chạy ban ngày (priority queue và giờ yên tĩnh). Mỗi tuyến giao — máy bay, xe tải, xe đạp — có bến bốc hàng riêng, nên một chiếc xe tải hỏng không làm ngừng thư hàng không (queue riêng cho từng kênh). Khi một hãng chuyển phát đình công, bưu kiện được giao cho hãng khác — trừ hòn đảo chỉ có một chuyến phà duy nhất ghé (APNs là con đường duy nhất vào iPhone). Và mỗi thư bảo đảm có mã theo dõi, để phân biệt \"đã giao cho hãng chuyển phát\" với \"người nhận đã ký nhận\" (sent khác delivered)."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 1 — Requirements: chốt kênh, loại thông báo và cam kết",
+      "content": "Bắt đầu bằng câu hỏi; câu trả lời sẽ thay đổi thiết kế.\n\n**Những câu nên hỏi để làm rõ:**\n- Những kênh nào? Mobile push (iOS, Android), SMS, email, hộp thư in-app, web push?\n- Những loại thông báo nào? **Transactional** (OTP, đặt lại mật khẩu, đơn đã gửi), **cảnh báo** (gian lận, bảo mật), **marketing/campaign** (một tin cho hàng triệu người). Chúng khác nhau về độ ưu tiên, quy định pháp lý và mức chịu được độ trễ.\n- Đây là nền tảng cho nhiều team nội bộ (multi-tenant) hay cho một sản phẩm?\n- Có cần hẹn giờ (\"gửi lúc 9 giờ sáng theo giờ địa phương của user\"), preference của user, và thống kê (delivered, opened, clicked) không?\n- Mục tiêu latency là bao nhiêu? OTP sau một phút là vô dụng; newsletter thì trễ vài giờ cũng được.\n\n**Functional requirements (phạm vi hợp lý cho 45 phút):**\n1. Producer gửi thông báo cho một user (hoặc một nhóm user) bằng `template_id` + biến, tự chọn kênh hoặc để preference của user quyết định.\n2. Hỗ trợ push, SMS, email và in-app.\n3. Tôn trọng preference theo từng user, từng category, opt-out toàn cục, giờ yên tĩnh và giới hạn tần suất.\n4. Gửi theo lịch và campaign cho tập người nhận lớn.\n5. Theo dõi trạng thái từng tin: queued, sent, delivered, failed, opened/clicked.\n\n**Non-functional requirements:**\n- **At-least-once delivery** kèm deduplication — mất một email đặt lại mật khẩu tệ hơn một tin trùng hiếm hoi.\n- **Cô lập theo độ ưu tiên**: tin critical (OTP, bảo mật) tới trong vài giây kể cả khi đang chạy campaign.\n- **High availability** cho API tiếp nhận (producer không được lỗi chỉ vì SMS đang sập); bản thân pipeline được phép chậm.\n- **Fan-out mở rộng được**: hàng chục triệu tin mỗi campaign.\n- **Tuân thủ quy định**: thực hiện opt-out ngay, lưu bằng chứng đồng ý, tuân theo luật từng kênh (SMS STOP, email one-click unsubscribe).\n\nNgoài phạm vi trừ khi được hỏi: tự xây push transport (ta dùng APNs/FCM), giao diện soạn nội dung phong phú, tối ưu giờ gửi bằng ML."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 2 — Ước lượng: những con số dẫn dắt thiết kế",
+      "content": "Đọc to các con số và để chúng quyết định thiết kế.\n\n**Khối lượng.** Giả sử 100M DAU và khoảng **1 tỷ thông báo/ngày**: ~800M push, ~150M email, ~10M SMS, cộng thêm bản in-app của phần lớn push.\n- Trung bình: 1B / 86.400 ≈ **11.600 tin/s**.\n- Đỉnh: campaign và sự kiện nóng đến theo từng đợt. Riêng một campaign 20M user phát trong 10 phút đã là 20M / 600 ≈ **33.000/s**; hãy chuẩn bị cho **~50.000–100.000 lượt gửi/s** lúc cao điểm.\n\n**Lưu trữ.** Một dòng log thông báo (các id, kênh, các mốc thời gian trạng thái, template version, provider message id) khoảng ~500 byte; đừng nhét nội dung đã render vào đó, hoặc nén lại.\n- 1B × 500 B ≈ **500 GB/ngày**; giữ nóng 90 ngày ≈ **45 TB** → cần store kiểu wide-column, ghi nhiều và hỗ trợ TTL (Cassandra/ScyllaDB, DynamoDB), partition theo `user_id`, chứ không phải một con Postgres.\n- Device token: 100M user × ~2 thiết bị × ~200 B ≈ **40 GB** — vừa vặn trong một database quan hệ hay key-value store.\n- Preference và setting: vài trăm byte mỗi user → vài chục GB, đọc rất nhiều → nên cache.\n\n**Chi phí (là đầu vào của thiết kế, không phải ghi chú cuối trang).** SMS ở Mỹ tốn cỡ **một cent mỗi segment** cộng phí nhà mạng, và đắt hơn nhiều ở nhiều nước khác. 10M SMS/ngày là khoảng **$100K/ngày**. Đó là lý do SMS chỉ dành cho OTP và cảnh báo critical, là lý do độ dài tin nhắn quan trọng (một segment chứa 160 ký tự GSM-7, nhưng chỉ một emoji cũng chuyển cả tin sang UCS-2 và tụt xuống 70), và là lý do không bao giờ retry SMS một cách mù quáng. Push gần như miễn phí; email rẻ (SES tính khoảng $0,10 cho 1.000 email).\n\n**Giới hạn của provider.** Provider nào cũng throttle: APNs và FCM theo project và theo thiết bị, SES theo account (sending quota và tốc độ gửi tối đa), Twilio theo số gửi. Pipeline phải điều tiết lưu lượng theo từng provider, chứ không chỉ tăng số worker.\n\n**Các con số nói gì với ta:** tiếp nhận và fan-out phải bất đồng bộ (dựa trên queue), log cần store mở rộng ngang, đường đọc nóng (preference, token) cần cache, và rate limit theo từng provider là bắt buộc."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 3 — API: hợp đồng nhỏ gọn và idempotent",
+      "content": "Producer chỉ nói chuyện với một API nội bộ duy nhất. Họ không cần biết định dạng payload của APNs hay cấu hình SES.\n\n```text\nPOST /v1/notifications\nIdempotency-Key: order-987-shipped\n{\n  \"user_id\": \"u_123\",\n  \"category\": \"order_updates\",\n  \"template_id\": \"order_shipped\",\n  \"variables\": { \"order_id\": \"987\", \"eta\": \"Nov 25\" },\n  \"channels\": [\"push\", \"email\"],          // optional; default = user preferences\n  \"priority\": \"transactional\",            // critical | transactional | marketing\n  \"send_at\": null                         // or an ISO time / \"09:00 local\"\n}\n→ 202 Accepted  { \"notification_id\": \"ntf_8f2c\", \"status\": \"queued\" }\n```\n\n- **202, không phải 200** — API chỉ validate và đưa vào queue; việc gửi diễn ra bất đồng bộ.\n- **`Idempotency-Key`** — producer retry sau timeout không được tạo ra thông báo thứ hai. Key này (theo phạm vi từng producer) trở thành một phần của dedup key ở các bước sau.\n- **Campaign** là resource riêng: `POST /v1/campaigns` với `segment_id`, template và lịch gửi. Đừng bao giờ để producer lặp qua 10M user và gọi endpoint gửi lẻ.\n- **Đọc:** `GET /v1/notifications/{id}` (dòng thời gian trạng thái), `GET /v1/users/{id}/inbox?cursor=…` (hộp thư in-app, phân trang bằng cursor), `PUT /v1/users/{id}/preferences`.\n- **Đăng ký thiết bị:** `POST /v1/devices { token, platform, app_version }` — app gọi mỗi lần khởi động, vì token có thể đổi.\n- **Webhook từ provider:** `POST /webhooks/twilio/status`, `/webhooks/ses` (qua SNS) — xác thực bằng chữ ký."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 4 — Data model: vài bảng nhỏ đọc nóng và một log khổng lồ",
+      "content": "Có hai loại dữ liệu rất khác nhau:\n\n**Nhỏ, đọc nhiều, quan hệ:** device token, preference, setting của từng user (múi giờ, giờ yên tĩnh), danh sách suppression, template. Tổng vài chục GB. Postgres (hoặc DynamoDB) cộng cache; lần gửi nào cũng đọc chúng, nên cache preference theo user với TTL ngắn và invalidate khi cập nhật.\n\n**Khổng lồ, ghi nhiều, gần như chỉ append:** log thông báo — mỗi tin mỗi kênh một dòng, được cập nhật vài lần khi trạng thái đổi (queued → sent → delivered → opened). Partition theo `user_id` và cluster theo một id sắp xếp được theo thời gian, để hộp thư in-app (\"50 thông báo gần nhất của tôi\") chỉ là một lần đọc trong một partition. Dùng TTL của store để xóa dòng sau 90 ngày và chuyển dữ liệu cũ hơn sang data warehouse để phân tích.\n\nHình dạng bảng log kiểu Cassandra:\n- Partition key: `user_id`\n- Clustering key: `notification_id` (id sắp xếp theo thời gian như ULID hoặc Snowflake id, giảm dần)\n- Các cột: `channel`, `category`, `template_id`, `template_version`, `status`, `provider`, `provider_message_id`, `created_at`, `sent_at`, `delivered_at`, `read_at`\n\nMột bảng tra cứu thứ hai với key là `provider_message_id` giúp ánh xạ callback từ provider (\"tin SM123 đã delivered\") về đúng user và thông báo mà không phải scan."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Preference được đánh key theo **category × kênh**, không phải một cờ \"bật/tắt thông báo\" duy nhất — user muốn nhận cập nhật đơn hàng qua push nhưng quảng cáo thì chỉ qua email. Suppression được tách khỏi preference có chủ đích: một hard bounce hay một tin `STOP` là sự thật về địa chỉ đó, và nó phải thắng kể cả khi màn hình preference bị bug báo \"enabled\". Lưu `time_zone` dưới dạng tên IANA (không phải offset như `+07:00`) giúp giờ yên tĩnh luôn đúng khi đổi giờ mùa hè. Log thông báo lớn cố tình không nằm ở đây — nó ở trong wide-column store, partition theo user.",
+      "label": "Phần quan hệ của schema"
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 5 — Thiết kế tổng thể: tiếp nhận, quyết định, gửi, theo dõi",
+      "content": "Theo chân một thông báo đi qua hệ thống:\n\n1. **Tiếp nhận.** Notification API xác thực producer, validate template và biến, ghi lại idempotency key, ghi request vào một queue bền vững (Kafka, hoặc SQS/SNS) rồi trả về `202`. API gần như không làm gì khác, nên luôn nhanh và sẵn sàng kể cả khi provider sập.\n2. **Fan-out và policy (\"bộ não\").** Consumer mở rộng request thành các job theo từng user, từng kênh: tra thiết bị, preference, suppression, múi giờ và giờ yên tĩnh của user, giới hạn tần suất. Mỗi job mang một **dedup key**. Job cần chờ (hẹn giờ, giờ yên tĩnh) được đưa vào scheduler/delay store thay vì queue gửi.\n3. **Queue theo kênh và theo độ ưu tiên.** Push, SMS, email và in-app mỗi loại có queue riêng, lại chia theo độ ưu tiên (ví dụ `push.critical`, `push.transactional`, `push.marketing`). Queue riêng nghĩa là SES sập thì chỉ email bị dồn, và một campaign 20M tin không thể làm chậm một OTP.\n4. **Worker theo kênh.** Worker stateless render template theo kênh và ngôn ngữ, áp rate limit theo provider, gọi provider với retry và backoff, failover sang provider phụ nếu có, rồi ghi kết quả vào log thông báo.\n5. **Theo dõi.** Provider báo lại bất đồng bộ: status callback của Twilio, event của SES qua SNS, response lỗi từ APNs/FCM (và dữ liệu delivery tổng hợp của FCM). Lượt mở app và click email đến từ endpoint tracking của chính bạn. Tracking service cập nhật log và phát event phân tích.\n6. **Kênh in-app.** Ghi vào inbox chỉ là một lần ghi log, cộng thêm một tín hiệu real-time qua kết nối WebSocket/SSE sẵn có nếu user đang online (xem case study chat về cách định tuyến kết nối).\n\nMỗi phần state nằm ở đâu? Queue: Kafka (partition theo `user_id` để tin của một user giữ đúng thứ tự) hoặc SQS. Preference/token: Postgres + Redis cache. Dedup key và bộ đếm rate limit: Redis. Log: Cassandra/DynamoDB. Job trì hoãn: scheduler service dựa trên một bảng DB hoặc Redis sorted set."
+    },
+    {
+      "type": "diagram",
+      "caption": "Fan-out và cô lập theo độ ưu tiên. Campaign được mở rộng theo batch; luồng critical, transactional và marketing đi qua các queue riêng với worker pool riêng, nên một đợt marketing không bao giờ chắn trước một OTP."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 1 — Fan-out, priority queue và điều tiết lưu lượng",
+      "content": "**Fan-out theo batch, không phải một vòng lặp.** Campaign service đọc tập người nhận theo từng trang (cursor trên bảng user hoặc một segment tính sẵn trong warehouse) và phát ra **các batch job chứa ~1.000 user id**. Nhiều expander worker xử lý các batch song song; mỗi batch là một đơn vị nhỏ, retry được. Worker chết thì chỉ batch của nó được giao lại. Đừng bao giờ nạp 20M id vào bộ nhớ của một process, và đừng bao giờ để một transaction khổng lồ \"gửi cả campaign\".\n\n**Dùng fan-out của chính provider khi nội dung giống hệt nhau.** Với \"tin nóng cho mọi người theo dõi bóng đá\", FCM topic (và các tính năng broadcast tương tự trên nền tảng khác) cho phép gửi một request và để provider tự fan-out tới thiết bị. Đổi lại bạn mất cá nhân hóa theo user, mất việc kiểm tra preference ở phía bạn và mất tracking theo từng thiết bị, nên chỉ hợp với nội dung broadcast thực sự.\n\n**Ưu tiên nghĩa là queue riêng và năng lực xử lý riêng.** Một queue duy nhất với trường \"priority\" không giải quyết được: queue FIFO không thể cho một tin critical vượt lên trước 20M tin marketing, còn broker có hỗ trợ priority thì vẫn dùng chung consumer. Hãy dùng topic/queue riêng cho từng mức ưu tiên với **worker pool riêng** (worker critical không bao giờ xử lý marketing). Định cỡ năng lực critical theo đỉnh của chính nó; marketing dùng phần còn lại.\n\n**Điều tiết lưu lượng bảo vệ ba thứ:**\n1. **Provider** — giữ dưới giới hạn throughput của APNs/FCM/SES/Twilio; đặt token bucket theo từng account provider (dùng chung qua Redis) trước worker. Vượt giới hạn sẽ nhận 429, rồi bạn phải retry, và tình hình càng tệ hơn.\n2. **Backend của chính bạn** — push tới 20M user khiến một phần lớn trong số đó mở app trong vài phút. Gửi hết trong 30 giây là tự tạo ra một đợt tăng traffic lên API của mình. Hãy rải campaign trong nhiều phút (\"gửi trong 15 phút\").\n3. **User** — giới hạn tần suất theo user (ví dụ tối đa 3 push marketing mỗi ngày, 1 mỗi giờ) là sliding window hoặc token bucket với key `user_id:channel:category`. Tin critical và transactional bỏ qua giới hạn của marketing. Chương Rate Limiting đã nói về thuật toán; điều thú vị ở đây là chọn key.\n\n**Thứ tự.** Partition queue theo `user_id` giữ tin của một user đúng thứ tự (\"đơn đã gửi\" trước \"đơn đã giao\") mà không cần thứ tự toàn cục. Nếu thứ tự ảnh hưởng tới tính đúng đắn, hãy kèm số thứ tự để client bỏ qua cập nhật cũ; bản thân các push transport không đảm bảo thứ tự."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 2 — Idempotency, dedup key và at-least-once delivery",
+      "content": "Mọi chặng trong pipeline này đều là at-least-once: producer retry, Kafka consumer có thể xử lý lại sau rebalance, worker crash sau khi gọi provider nhưng trước khi commit. **Tin trùng là bình thường; hãy thiết kế cho nó.**\n\n**Dedup key = thứ khiến một tin là \"cùng một tin\".** Một key tốt là `producer_event_id + user_id + channel` (thêm device token với push). Event id của producer đến từ header `Idempotency-Key` hoặc từ chính business event (\"order-987-shipped\"), nên hai lần retry của cùng một business event gộp lại thành một thông báo, còn hai event thực sự khác nhau dùng cùng template thì không.\n\n**Claim trước, đánh dấu xong sau.** Trước khi gửi, worker chạy `SET dedup:{key} sending NX EX 300` trên Redis — một **lease** ngắn. Nếu key đã tồn tại, worker khác đang giữ tin này (hoặc đã gửi rồi) → bỏ qua. Sau khi provider chấp nhận tin, worker gia hạn key thành `sent` với TTL dài hơn (ví dụ 7 ngày). Khi gặp lỗi retry được, worker xóa key để lần retry chạy được. Nếu worker crash, lease hết hạn sau 5 phút và lần giao lại có thể thử lại.\n\n**Vì sao \"đúng một lần tới điện thoại\" là bất khả.** Nếu worker crash *sau* khi APNs đã nhận push nhưng *trước* khi đánh dấu `sent`, lease hết hạn và tin được gửi lại. Không cách đặt key nào đóng được khe hở này, vì lời gọi provider và lần ghi của bạn không nằm trong một transaction. Bạn phải chọn: **at-least-once** (có thể trùng, không bao giờ mất) cho OTP và cảnh báo, hoặc **at-most-once** (đánh dấu trước khi gửi, có thể mất) cho marketing giá trị thấp. Sau đó giảm thiệt hại nhìn thấy được của tin trùng:\n- **`apns-collapse-id` của APNs** và **`collapse_key` của FCM**: thông báo thứ hai cùng id sẽ thay thế thông báo đầu trên thiết bị thay vì hiện hai lần. Dùng dedup key (hoặc hash của nó) làm collapse id.\n- **Hộp thư in-app**: lần ghi log là upsert theo `notification_id`, nên phát lại không tạo hai dòng trong inbox.\n- **Email/SMS**: không có cơ chế collapse — bạn chỉ có dedup lease cộng unique constraint trong log.\n\n**Timeout là trạng thái mơ hồ.** Khi lời gọi API SMS bị timeout, provider có thể đã nhận hoặc chưa. Retry có thể gửi đôi (và tính tiền đôi); không retry có thể mất OTP. Với OTP, chấp nhận tin trùng. Với marketing, chấp nhận bỏ. Hãy nói to trade-off này — đó là tín hiệu senior."
+    },
+    {
+      "type": "diagram",
+      "caption": "Dedup lease hoạt động thế nào. Key được claim trước lời gọi provider và trở thành vĩnh viễn sau đó; crash giữa hai dòng này chính là khe hở gây trùng, và collapse id dùng chung che tin trùng đó trên thiết bị."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "Thứ tự rất quan trọng. Kiểm tra đồng ý (consent) trước mọi thứ khác. Giờ yên tĩnh đứng **trước** bước claim dedup: nếu claim trước, bản bị hoãn sẽ quay lại sau vài giờ, thấy key của chính nó và bị bỏ như \"tin trùng\". Dedup key là một **lease** (5 phút), không phải cờ vĩnh viễn, nên worker crash không thể giam một tin mãi mãi; key chỉ thành vĩnh viễn sau khi provider chấp nhận. Comment ở `markDone` đánh dấu khe hở at-least-once: crash giữa lời gọi provider và dòng đó nghĩa là gửi lại, và đó là lý do push dùng collapse id. Render diễn ra lúc gửi, nên sửa template thì cả các tin đang nằm trong queue cũng được hưởng (nhớ ghi version vào log).",
+      "label": "Send worker: thứ tự các bước kiểm tra"
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 3 — Provider: retry, backoff và failover",
+      "content": "**Nắm rõ đặc điểm của từng provider.**\n- **APNs** (iOS): HTTP/2 tới `api.push.apple.com`, mỗi request một device token, nhiều stream multiplex trên một kết nối. Xác thực bằng token (JWT ký bằng key `.p8`) hoặc certificate. Giữ kết nối mở và dùng lại. Giới hạn payload 4 KB (5 KB với VoIP). Các header bạn sẽ nhắc tới: `apns-priority` (10 = gửi ngay, 5 = tiết kiệm pin), `apns-expiration` (APNs giữ tin bao lâu nếu thiết bị offline), `apns-collapse-id`. `410 Unregistered` nghĩa là token đã chết: xóa nó.\n- **FCM** (Android, cả iOS và web): **HTTP v1 API** với OAuth2 token sống ngắn; các API legacy đã bị tắt từ 2024. Mỗi request một tin (dùng concurrency của HTTP/2; `sendEach` của Admin SDK làm sẵn việc này), payload 4 KB, topic cho broadcast. `UNREGISTERED` → xóa token; `QUOTA_EXCEEDED`/`UNAVAILABLE` → backoff và retry.\n- **Email (SES, SendGrid, …):** sending quota và tốc độ gửi tối đa theo account; bounce và complaint quay về dưới dạng event. Giữ tỷ lệ bounce và complaint thấp (AWS sẽ xem xét hoặc tạm dừng account có tỷ lệ cao) và đưa hard bounce vào danh sách suppression ngay lập tức.\n- **SMS (Twilio và các aggregator khác):** tính tiền theo segment, throughput bị giới hạn theo số gửi và theo quy định đăng ký với nhà mạng; trạng thái gửi đến qua status callback (`queued`, `sent`, `delivered`, `undelivered`, `failed`).\n\n**Chỉ retry những gì có thể thành công.** Retry được: timeout, lỗi kết nối, `429`, `5xx`. Không retry: `400` payload sai, số điện thoại không hợp lệ, token đã hủy đăng ký — retry chỉ tốn năng lực và tiền. Tôn trọng `Retry-After` khi provider gửi về.\n\n**Exponential backoff có jitter.** Độ trễ = ngẫu nhiên trong khoảng 0 đến `min(cap, base × 2^attempt)` (\"full jitter\"). Không có jitter, hàng nghìn worker lỗi cùng lúc sẽ retry cùng lúc và đánh sập provider lần nữa.\n\n**Retry ngắn trong process, retry dài qua queue.** Retry vài lần trong khoảng ~1 giây ngay trong worker. Sau đó, publish lại job vào **delay/retry queue** (ví dụ `sms.retry.1m`, `sms.retry.10m`) thay vì sleep, để worker không bị giữ chân. Sau N lần, đưa vào **dead-letter queue** kèm lỗi, bắn cảnh báo, và để người vận hành phát lại.\n\n**Failover — ở chỗ có thể.** Với SMS và email bạn có thể chạy hai provider: một **circuit breaker** cho mỗi provider (xem Microservice Patterns) mở ra sau nhiều lỗi liên tiếp, và traffic chuyển sang provider phụ cho tới khi một lần thăm dò thành công. Một số team còn định tuyến theo chi phí và chất lượng từng nước. Với **push thì không có failover**: APNs là con đường duy nhất tới iPhone, FCM là con đường duy nhất tới phần lớn điện thoại Android. Khi APNs suy giảm, cách đúng là xếp hàng và retry với backoff, để `apns-expiration` loại bỏ tin cũ, và với tin thực sự critical thì **chuyển sang kênh khác** (OTP qua SMS, cảnh báo gian lận qua email). Nói được \"với push thì failover sang kênh khác, không phải provider khác\" là một câu trả lời mạnh."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Provider chính lỗi 503 ba lần (có backoff jitter giữa các lần), breaker của nó mở ra, và tin được gửi qua provider dự phòng. Các tin tiếp theo bỏ qua hẳn provider chính cho tới khi hết thời gian cool-down, thay vì mỗi tin phải chịu ba lần timeout. Lỗi không retry được như số điện thoại sai sẽ được throw ngay: failover chỉ khiến provider thứ hai từ chối y như vậy và bạn trả tiền hai lần. Trong production, state của breaker được chia sẻ (Redis) hoặc để theo từng worker với ngưỡng nhạy, và tin nào thất bại ở mọi provider sẽ vào retry topic có độ trễ, rồi tới DLQ. (Chạy được nguyên văn trên Node 23+, phiên bản tự bỏ type của TypeScript.)",
+      "label": "Retry với full jitter và failover provider"
+    },
+    {
+      "type": "diagram",
+      "caption": "Vòng đời của một tin. \"Sent\" chỉ có nghĩa provider đã nhận; \"delivered\" cần biên nhận (callback SMS/email) hoặc tín hiệu từ client. Push qua APNs cho biết đã được nhận, không cho biết đã tới thiết bị."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 4 — Theo dõi trạng thái gửi, template, hẹn giờ và tuân thủ",
+      "content": "**Theo dõi trạng thái: sent ≠ delivered.** Hãy chính xác về những gì mỗi kênh có thể cho bạn biết:\n- **SMS**: status callback về webhook của bạn — `sent` (đã chuyển cho nhà mạng), `delivered` (biên nhận từ nhà mạng, không phải nơi nào cũng hỗ trợ), `undelivered`/`failed` kèm mã lỗi.\n- **Email**: event của SES/SendGrid — delivery (mail server bên nhận đã chấp nhận, không phải \"đã đọc\"), bounce (hard → suppress, soft → retry sau), complaint (user bấm \"spam\" → suppress). Đếm lượt mở bằng tracking pixel ngày nay không đáng tin vì mail client tải trước ảnh; đếm click qua link redirect tốt hơn.\n- **Push**: APNs trả thành công khi nó *nhận* thông báo, không phải khi thiết bị hiển thị. FCM có dữ liệu delivery dạng tổng hợp. Muốn có dữ liệu delivered/opened thực sự cho từng tin, app phải báo \"received\"/\"opened\" về endpoint tracking của bạn.\nCallback đến không theo thứ tự và có thể nhiều lần, nên tracking service áp dụng **cập nhật trạng thái đơn điệu** (không bao giờ lùi `delivered` về `sent`) theo key `provider_message_id`.\n\n**Template.** Lưu template có version và bản địa hóa theo từng kênh (push: tiêu đề/nội dung vài dòng, SMS: trong một segment nếu được, email: subject + HTML + plain text). Render bằng engine không có logic (kiểu Mustache/Handlebars), **escape HTML cho biến trong email** (tên do user nhập là một đường injection), và validate biến ngay tại API để thiếu `order_id` thì lỗi sớm lúc tiếp nhận, chứ không phải lúc 3 giờ sáng trong worker. Ghi `template_version` vào log để giải thích được user thực sự đã nhận gì.\n\n**Hẹn giờ và giờ yên tĩnh.** Tin hẹn giờ (\"9:00 theo giờ địa phương của user\") và tin bị hoãn vì giờ yên tĩnh đi vào một delay store: một bảng hoặc Redis sorted set theo thời điểm đến hạn, được scheduler poll (`SELECT … FOR UPDATE SKIP LOCKED` theo batch) rồi publish lại vào queue gửi. \"9:00 giờ địa phương\" cho một campaign toàn cầu thực chất là 24+ đợt, mỗi múi giờ một đợt — tiện thể rải luôn tải. Giờ yên tĩnh (ví dụ 22:00–07:00 theo múi giờ IANA của user) hoãn tin marketing và tin không gấp; **tin critical được bỏ qua giờ yên tĩnh** (OTP user vừa yêu cầu, cảnh báo gian lận).\n\n**Opt-out và tuân thủ (không phải tùy chọn).**\n- **SMS**: thực hiện `STOP` (và các từ khóa tương tự) ngay lập tức; các aggregator như Twilio mặc định xử lý các từ khóa opt-out chuẩn, và hệ thống của bạn phải phản chiếu chúng vào danh sách suppression. Ở Mỹ, tin nhắn marketing cần có sự đồng ý trước, và cuộc gọi, tin nhắn telemarketing chỉ được phép trong khoảng 8 giờ sáng – 9 giờ tối theo giờ địa phương của người nhận.\n- **Email**: từ 2024, Gmail và Yahoo yêu cầu bulk sender (khoảng 5.000+ tin mỗi ngày tới user của họ) xác thực mail (SPF, DKIM, DMARC), hỗ trợ **one-click unsubscribe** (`List-Unsubscribe` + `List-Unsubscribe-Post`, RFC 8058) cho mail marketing, xử lý yêu cầu hủy trong vòng 2 ngày, và giữ tỷ lệ báo spam dưới 0,3%.\n- **Push**: quyền thông báo của hệ điều hành là công tắc tổng của user; tôn trọng nó và cung cấp tùy chỉnh theo category trong app.\n- **Bằng chứng đồng ý**: lưu lại khi nào và bằng cách nào user đồng ý (GDPR và các luật tương tự), và coi transactional với marketing là hai nhóm pháp lý khác nhau."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 7 — Bottleneck, kịch bản lỗi và mở rộng",
+      "content": "Đi qua những gì vỡ trước tiên khi khối lượng tăng:\n\n- **Đỉnh fan-out.** Campaign 20M user đẩy 20M+ job vào queue trong vài phút. Giảm thiểu: mở rộng theo batch, queue marketing riêng, phát ra có điều tiết, autoscale worker theo queue lag (consumer lag là metric chính).\n- **Đọc nóng preference/token.** Job nào cũng đọc preference, suppression và token. Giảm thiểu: cache theo user trên Redis; tra cứu theo lô cho mỗi batch 1.000 user (`WHERE user_id = ANY(...)`), không phải mỗi user một query.\n- **Provider throttle.** Giảm thiểu: token bucket theo provider, dùng lại kết nối (HTTP/2 tới APNs/FCM), backoff có jitter, và giữ mức concurrency hướng tới provider một cách tường minh thay vì \"càng nhiều worker càng tốt\".\n- **Token chết.** App bị gỡ để lại token lỗi mãi mãi. Xóa token khi gặp `410`/`UNREGISTERED`, và cho hết hạn token không được làm mới trong nhiều tháng. Bảng token sạch giảm trực tiếp số lượt gửi lãng phí.\n- **Khối lượng ghi log.** ~500 GB/ngày cập nhật trạng thái. Giảm thiểu: wide-column store partition theo user, TTL, ghi thay đổi trạng thái dưới dạng update nhỏ, đẩy dữ liệu phân tích sang warehouse qua event stream thay vì query vào log.\n- **Retry storm.** Provider sập rồi hồi phục là lúc hàng triệu lượt retry ập tới. Giảm thiểu: jitter, circuit breaker, retry queue với độ trễ tăng dần, và bỏ tin đã hết hạn (OTP từ 20 phút trước nên bị bỏ, không phải gửi đi).\n- **Dedup store trên Redis.** Mất nó thì bạn bị trùng tin chứ không mất tin — chấp nhận được trong một sự cố ngắn; hãy replicate nó và tính toán bộ nhớ (số key × ~100 byte cho 7 ngày gửi).\n- **Multi-region.** Chạy tiếp nhận ở mọi region với queue theo region; preference được replicate; provider là dịch vụ toàn cầu. Tránh gửi cùng một campaign từ hai region — mỗi campaign thuộc về một region.\n\n**Giám sát:** queue lag theo độ ưu tiên, tỷ lệ gửi thành công theo provider và theo mã lỗi, p99 thời gian từ lúc tiếp nhận tới lúc provider nhận (SLO cho đường critical, ví dụ 99% OTP được gửi trong 5 s), tỷ lệ bounce/complaint, tỷ lệ opt-out theo campaign (tăng đột biến nghĩa là nội dung hoặc tập người nhận có vấn đề), và kích thước DLQ."
+    },
+    {
+      "type": "explanation",
+      "title": "Những sai lầm thường gặp",
+      "content": "- **Một queue cho tất cả.** OTP kẹt sau campaign marketing là lỗi kinh điển. Tách theo kênh và độ ưu tiên, với consumer riêng.\n- **Gọi provider đồng bộ trong request.** Khi đó producer lỗi theo mỗi lần Twilio chậm. Nhận, đưa vào queue, trả 202.\n- **Tuyên bố exactly-once delivery.** Hãy giải thích at-least-once + dedup key + collapse id, và chỉ ra chỗ tin trùng vẫn có thể lọt qua.\n- **Retry mọi thứ.** Retry lỗi 400 hay số điện thoại sai là phí tiền; retry không jitter gây retry storm; retry SMS khi timeout mơ hồ có thể bị tính tiền đôi.\n- **\"Failover\" cho push.** Không có APNs thứ hai. Với tin critical, failover sang *kênh* khác.\n- **Bỏ qua múi giờ.** Giờ yên tĩnh theo giờ server, hoặc dùng offset thay vì tên IANA, sẽ đánh thức người ta hai lần mỗi năm.\n- **Coi opt-out là preference của UI.** Danh sách suppression là yêu cầu pháp lý và phải được kiểm tra ở mọi lần gửi, kể cả retry và job hẹn giờ.\n- **Quên backend của app.** Push tới hàng triệu user kéo theo hàng triệu lượt mở app — hãy điều tiết campaign."
+    },
+    {
+      "type": "explanation",
+      "title": "Câu hỏi này xuất hiện thế nào trong interview",
+      "content": "**Đề bài thường gặp:** \"Thiết kế notification service cho app của chúng tôi\", \"Thiết kế hệ thống gửi 1 tỷ push notification mỗi ngày\", \"Làm sao đảm bảo user không bao giờ nhận cùng một thông báo hai lần?\", \"Làm sao ưu tiên OTP hơn marketing?\", \"Chuyện gì xảy ra khi Twilio sập?\"\n\n**Khung của một câu trả lời mạnh (45 phút):**\n1. *Requirements (5 phút):* các kênh, loại thông báo (transactional hay marketing), hẹn giờ, preference, cam kết gửi (at-least-once), latency cho tin critical.\n2. *Ước lượng (5 phút):* ~1B/ngày → ~12K/s trung bình, 50–100K/s lúc đỉnh; log ~500 GB/ngày → wide-column store; chi phí SMS là một ràng buộc.\n3. *API + data model (5–8 phút):* 202 + idempotency key; preference theo category × kênh; suppression; device token; log partition theo user.\n4. *Thiết kế tổng thể (10 phút):* tiếp nhận → fan-out/policy → queue theo kênh và độ ưu tiên → worker → provider → tracking.\n5. *Deep dive (10–15 phút):* tùy interviewer chọn — dedup và at-least-once, retry/failover provider, fan-out cho campaign, giờ yên tĩnh/hẹn giờ.\n6. *Bottleneck (5 phút):* provider throttle, retry storm, token chết, đọc nóng.\n\n**Câu trả lời mid-level:** queue + worker + APNs/FCM/Twilio; có retry; một bảng preference; \"dùng Kafka để scale\".\n\n**Câu trả lời senior bổ sung thêm:**\n- Cô lập độ ưu tiên bằng queue riêng *và* năng lực worker riêng, cộng điều tiết lưu lượng để bảo vệ provider và backend của app.\n- Một dedup key cụ thể, claim dạng lease, và giải thích thẳng thắn về khe hở gây trùng — giảm thiểu bằng collapse id cho push.\n- Phân loại lỗi để retry (cái gì retry được), full jitter, retry queue và DLQ; failover bằng circuit breaker cho SMS/email; chuyển *kênh* cho push.\n- Chính xác về \"sent và delivered\" theo từng kênh, cập nhật trạng thái đơn điệu từ callback không theo thứ tự.\n- Tuân thủ là một phần kiến trúc: kiểm tra suppression ở mọi lần gửi, xử lý STOP, one-click unsubscribe, giờ yên tĩnh theo múi giờ IANA.\n- Ý thức chi phí: SMS là kênh đắt; giữ tin nhắn trong một segment.\n\n**Câu hỏi nối tiếp nên chuẩn bị:** \"Làm sao gửi lúc 9 giờ sáng theo giờ địa phương của từng user?\" (các đợt theo múi giờ qua scheduler). \"User có 5 thiết bị — gửi bao nhiêu thông báo?\" (push mỗi thiết bị một tin; collapse ở phía thiết bị; in-app một lần). \"Làm badge số chưa đọc thế nào?\" (bộ đếm theo user cập nhật khi ghi log và khi đọc, hoặc tính từ partition inbox). \"Test một campaign thế nào?\" (gửi cho danh sách seed trước, rồi rollout theo phần trăm trong khi theo dõi tỷ lệ opt-out và lỗi)."
+    },
+    {
+      "type": "callout",
+      "content": "**At-least-once có cái giá mà bạn phải gọi tên.** Pipeline nào gọi provider bên ngoài rồi mới ghi kết quả đều có một khe hở mà crash ở đó sẽ gây gửi lại. Hãy giảm thiểu nó (dedup lease, collapse id, upsert trong inbox), chọn cho từng loại tin xem trùng hay mất thì tệ hơn (OTP: chấp nhận trùng; marketing: chấp nhận mất), và nói rõ điều đó. Interviewer hay dồn vào điểm này chính vì \"chúng tôi dùng Kafka exactly-once\" không bao trùm được một lời gọi tới Twilio."
+    },
+    {
+      "type": "callout",
+      "content": "**Một câu nói ghi điểm:** \"Traffic critical có queue riêng và worker riêng, traffic marketing được điều tiết theo từng provider và rải ra trong nhiều phút để bảo vệ API của chính mình khỏi đợt mở app ồ ạt, và với push không có provider thứ hai — tin critical chuyển sang SMS hoặc email.\""
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Chốt phạm vi trước**: các kênh (push, SMS, email, in-app), các loại (transactional, cảnh báo, marketing), hẹn giờ, preference, và cam kết — at-least-once kèm dedup, không phải exactly-once.",
+        "**Con số**: ~1B/ngày ≈ 12K/s trung bình, 50–100K/s lúc đỉnh campaign; log ≈ 500 GB/ngày → wide-column store partition theo `user_id` có TTL; SMS ≈ một cent mỗi segment nên chỉ dành cho tin critical.",
+        "**Kiến trúc**: API trả 202 sau khi đưa vào queue → dịch vụ fan-out/policy (preference, suppression, giờ yên tĩnh, giới hạn tần suất) → queue theo kênh và độ ưu tiên → worker stateless theo kênh → provider → tracking service từ callback.",
+        "**Cô lập độ ưu tiên** nghĩa là queue riêng *và* worker pool riêng; một trường priority trong một queue không cứu được OTP đang chờ sau 20M tin marketing.",
+        "**Dedup key** = event id của producer + user + kênh (+ thiết bị). Claim dạng lease ngắn (`SET NX EX`), đánh dấu `sent` sau khi provider nhận, nhả ra khi gặp lỗi retry được; tin push trùng được che bằng `apns-collapse-id` / `collapse_key` của FCM.",
+        "**Retry**: chỉ timeout, 429 và 5xx; exponential backoff với full jitter; tôn trọng `Retry-After`; retry dài qua delay queue; DLQ sau N lần; bỏ tin đã hết hạn.",
+        "**Failover**: circuit breaker giữa hai provider SMS hoặc email; push không có provider thứ hai — chuyển sang kênh khác cho tin critical.",
+        "**Sent ≠ delivered**: APNs chỉ xác nhận đã nhận; SMS/email có callback delivery; callback không theo thứ tự nên cập nhật trạng thái phải đơn điệu.",
+        "**Tuân thủ là kiến trúc**: kiểm tra suppression ở mọi lần gửi, SMS STOP, email one-click unsubscribe (RFC 8058) cho bulk sender, giờ yên tĩnh theo múi giờ IANA của user, lưu bằng chứng đồng ý.",
+        "**Tín hiệu senior**: điều tiết campaign để bảo vệ provider và backend của mình, xóa token chết khi gặp 410/UNREGISTERED, giám sát queue lag theo độ ưu tiên và tỷ lệ opt-out theo campaign."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Một push OTP bị trễ 15 phút vì một campaign marketing 20M user vừa được đưa vào queue ngay trước đó. Cách sửa hiệu quả nhất là gì?",
+      "options": [
+        "Thêm trường priority vào từng tin để queue dùng chung xử lý tin critical trước",
+        "Dùng queue riêng cho từng mức ưu tiên với worker pool riêng, để traffic critical không bao giờ dùng chung năng lực xử lý với marketing",
+        "Tăng số worker trên queue dùng chung cho tới khi campaign được xả nhanh hơn",
+        "Gửi OTP qua FCM topic thay vì tin cho từng thiết bị"
+      ],
+      "explanation": "Queue FIFO không thể cho một tin vượt lên trước hàng triệu tin khác, và ngay cả broker hỗ trợ priority cũng dùng chung consumer, nên một đợt marketing vẫn có thể chiếm hết năng lực xử lý. Queue riêng với worker riêng đảm bảo năng lực cho traffic critical. Thêm worker trên queue chung chỉ giúp được tới khi chạm rate limit của provider, còn topic dành cho nội dung broadcast, không phải OTP cá nhân."
+    },
+    {
+      "id": "q2",
+      "question": "Vì sao send worker kiểm tra giờ yên tĩnh TRƯỚC khi claim dedup key?",
+      "options": [
+        "Vì tra giờ yên tĩnh rẻ hơn gọi Redis",
+        "Vì dedup key phải chứa thời điểm hẹn gửi",
+        "Vì job bị hoãn sẽ quay lại sau với cùng key; nếu key đã được claim trước, bản bị hoãn sẽ bị bỏ như tin trùng",
+        "Vì giờ yên tĩnh chỉ áp dụng cho tin đã được dedup"
+      ],
+      "explanation": "Dedup key định danh tin nhắn, không phải lần thử. Nếu worker claim key rồi hoãn job tới 07:00, job đó quay lại sẽ thấy key của chính nó đã được đặt và bị loại bỏ. Hoãn trước, chỉ claim khi thực sự gửi, sẽ tránh được chuyện đó."
+    },
+    {
+      "id": "q3",
+      "question": "Một worker gọi APNs thành công rồi crash trước khi ghi nhận tin đã gửi. Với dedup key dạng lease (`SET NX EX 300`, gia hạn khi thành công), chuyện gì xảy ra?",
+      "options": [
+        "Tin bị mất, vì key nằm đó mãi mãi",
+        "Lease hết hạn, job được giao lại và push được gửi lần nữa; tin trùng sẽ được che trên thiết bị nếu cả hai push dùng cùng `apns-collapse-id`",
+        "APNs từ chối push thứ hai vì phát hiện trùng",
+        "Exactly-once semantics của Kafka ngăn job bị giao lại"
+      ],
+      "explanation": "Lời gọi provider và lần ghi sổ sách không atomic, nên khe hở này luôn tồn tại trong thiết kế at-least-once. APNs không dedup hộ bạn, và Kafka transaction không bao trùm lời gọi HTTP ra bên ngoài. Dùng cùng collapse id khiến push thứ hai thay thế push đầu thay vì hiện hai lần."
+    },
+    {
+      "id": "q4",
+      "question": "Response nào từ provider KHÔNG nên retry?",
+      "options": [
+        "HTTP 429 kèm header Retry-After từ FCM",
+        "Timeout kết nối tới provider SMS",
+        "HTTP 503 từ SES",
+        "APNs 410 Unregistered cho một device token"
+      ],
+      "explanation": "410 Unregistered nghĩa là token không còn hợp lệ (ví dụ app đã bị gỡ); retry không bao giờ thành công. Việc đúng là xóa token. 429, 503 và timeout là lỗi tạm thời, đáng retry với backoff."
+    },
+    {
+      "id": "q5",
+      "question": "Provider SMS chính của bạn đang sập. Với push notification, thiết kế đúng là gì khi chính APNs bị suy giảm?",
+      "options": [
+        "Failover sang một provider thứ hai tương thích APNs",
+        "Tự động chuyển thiết bị iOS sang FCM",
+        "Retry với backoff và thời hạn, và với tin critical thì chuyển sang kênh khác như SMS hoặc email",
+        "Bỏ toàn bộ thông báo iOS cho tới khi APNs hồi phục"
+      ],
+      "explanation": "Không có APNs thứ hai: đó là con đường duy nhất vào iPhone. (FCM gửi được tới app iOS, nhưng nó chuyển tin cho APNs.) Failover provider hợp với SMS và email, nơi có nhiều provider thay thế được cho nhau. Với push, bạn xếp hàng kèm backoff, để tin cũ hết hạn, và dùng kênh khác cho tin không thể chờ."
+    },
+    {
+      "id": "q6",
+      "question": "Exponential backoff kiểu \"full jitter\" làm gì?",
+      "options": [
+        "Chờ một khoảng ngẫu nhiên từ 0 tới min(cap, base × 2^attempt), để các client lỗi cùng lúc không retry cùng lúc",
+        "Nhân đôi độ trễ sau mỗi lần thử, không ngẫu nhiên, cho tới mức trần",
+        "Cộng thêm một khoảng ngẫu nhiên cố định 0–100 ms vào độ trễ không đổi",
+        "Retry ngay lập tức, rồi chờ đủ mức trần ở mọi lần sau"
+      ],
+      "explanation": "Exponential backoff thuần giữ các client lỗi đồng bộ với nhau: tất cả cùng retry ở 100 ms, 200 ms, 400 ms… và dội vào provider đang hồi phục đúng những thời điểm đó. Chọn đều trong khoảng [0, trần hiện tại] rải các lần retry ra, và đó là điều giúp provider hồi phục sau sự cố."
+    },
+    {
+      "id": "q7",
+      "question": "Với campaign \"9 giờ sáng giờ địa phương\" cho user toàn cầu, cách nào phù hợp nhất?",
+      "options": [
+        "Gửi lúc 9 giờ sáng giờ server và để thiết bị hoãn hiển thị tới 9 giờ sáng giờ địa phương",
+        "Lưu UTC offset của từng user và cộng vào lúc gửi",
+        "Lưu múi giờ IANA và để scheduler phát campaign thành các đợt theo từng múi giờ qua delay store",
+        "Gửi hết một lần và dựa vào giờ yên tĩnh để chặn tin tới sớm"
+      ],
+      "explanation": "Thiết bị không giữ push lại để hiển thị sau giúp bạn, và UTC offset cố định sai khi đổi giờ mùa hè. Tên múi giờ IANA cộng một scheduler phát mỗi múi giờ một đợt cho giờ địa phương chính xác, và còn rải tải ra suốt cả ngày."
+    },
+    {
+      "id": "q8",
+      "question": "Lời gọi API SMS bị timeout. Tin nhắn là OTP mà user đang chờ. Lựa chọn nào dễ bảo vệ nhất?",
+      "options": [
+        "Không bao giờ retry, vì timeout nghĩa là provider đã từ chối tin",
+        "Retry (hoặc failover), chấp nhận có thể trùng, vì mất OTP tệ hơn gửi hai lần",
+        "Chỉ retry sau khi xác nhận delivery qua status callback của provider",
+        "Chuyển user sang email vĩnh viễn"
+      ],
+      "explanation": "Timeout là trạng thái mơ hồ: provider có thể đã nhận tin hoặc chưa. Với OTP, tin trùng tốn một cent và vô hại, còn mất OTP thì chặn đăng nhập, nên at-least-once thắng. Với SMS marketing thì trade-off đảo ngược. Chờ callback delivery có thể mất vài phút, quá lâu cho một OTP."
+    },
+    {
+      "id": "q9",
+      "question": "Nhận định nào về theo dõi trạng thái gửi là đúng?",
+      "options": [
+        "Response 200 từ APNs nghĩa là thông báo đã hiển thị trên thiết bị",
+        "Event \"delivery\" của email nghĩa là user đã mở email",
+        "Status callback của SMS có thể báo delivered hoặc undelivered, và callback có thể đến không theo thứ tự, nên cập nhật trạng thái không bao giờ được đẩy tin lùi lại",
+        "Tracking pixel cho tỷ lệ mở đáng tin cậy với mọi mail client hiện đại"
+      ],
+      "explanation": "APNs thành công nghĩa là đã nhận để gửi, còn email delivery nghĩa là mail server bên nhận đã chấp nhận. Tracking pixel không đáng tin vì nhiều client tải trước ảnh. Callback từ provider được retry và không có thứ tự, nên tracking service áp dụng chuyển trạng thái đơn điệu theo provider message id."
+    },
+    {
+      "id": "q10",
+      "question": "Vì sao một push marketing cho 20M user nên được rải trong 10–15 phút, kể cả khi provider có thể nhận nhanh hơn?",
+      "options": [
+        "APNs yêu cầu campaign phải rải trong ít nhất 10 phút",
+        "Rải ra giúp giảm kích thước payload của từng thông báo",
+        "Đó là yêu cầu của chuẩn one-click unsubscribe RFC 8058",
+        "Nhiều người nhận mở app ngay sau khi nhận push, nên gửi một lúc sẽ tự tạo ra đợt tăng traffic lên backend của chính bạn"
+      ],
+      "explanation": "Push dẫn tới lượt mở app. Gửi tới hàng triệu người cùng lúc khiến một phần lớn trong số họ gọi API của bạn trong cùng một phút. Điều tiết campaign bảo vệ cả dịch vụ của bạn lẫn provider. RFC 8058 nói về hủy đăng ký email, và APNs không có quy định như vậy."
+    }
+  ]
+}

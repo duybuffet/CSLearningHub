@@ -1,0 +1,253 @@
+{
+  "sourceHash": "bb57c2156494",
+  "title": "Vòng đời request trong Rails & Rack",
+  "tagline": "Theo chân một HTTP request từ socket qua Puma, Rack middleware, router và controller, rồi quay ra thành response.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "\"Hãy kể cho tôi chuyện gì xảy ra khi một request đi vào app Rails\" là một trong những câu mở đầu phổ biến nhất của interview Rails, vì câu trả lời cho thấy bạn chỉ mới viết controller hay thực sự hiểu cỗ máy bao quanh nó. Một câu trả lời tốt gọi tên từng tầng, nói rõ mỗi tầng chịu trách nhiệm gì, và biết nên móc vào đâu khi cần thay đổi: authentication, rate limiting, trace request, một endpoint chậm, một bug về thread-safety.\n\nBên dưới mọi app Rails là **Rack**, một hợp đồng rất nhỏ: một object có method `call(env)` trả về `[status, headers, body]`. Puma nói Rack, mọi middleware nói Rack, router là một Rack app, và ngay cả một action của controller cũng có thể biến thành Rack endpoint. Khi đã thấy điều đó, cả stack chỉ là các lời gọi `call` lồng nhau.\n\nChương này đi theo một request từ đầu tới cuối:\n- **Rack**: interface, và cách viết middleware chỉ bằng Ruby thuần,\n- **Puma**: worker, thread, và vì sao kích thước connection pool của database phải khớp,\n- **middleware stack** (`bin/rails middleware`) và việc của từng tầng quan trọng,\n- **router**, **controller callback**, **strong parameters** (kể cả `params.expect` của Rails 8) và render,\n- **concern**, **Zeitwerk** autoloading và **eager loading** trên production,\n- **quá trình boot** và initializer, app **API-only**, và **request ID** cho log và trace.\n\nPhiên bản: Rails 8.1 là dòng release hiện tại (8.1.4.x vào tháng 11/2026), chạy trên Rack 3.x và Puma. Code viết theo phong cách Rails 8. SQL và lý thuyết database nằm ở các chương phase 7. Chương này nói về phía HTTP của Rails."
+    },
+    {
+      "type": "diagram",
+      "caption": "Đường đi của request. Mọi ô từ Puma trở xuống đều là một lời gọi Rack: Puma gọi middleware ngoài cùng, mỗi middleware gọi tầng kế tiếp, router là Rack app cuối cùng, và response đi ngược lên qua chính các middleware đó theo thứ tự đảo lại."
+    },
+    {
+      "type": "analogy",
+      "title": "Phòng nhận thư của một tòa văn phòng",
+      "content": "Hãy hình dung app Rails là một tòa văn phòng nhận thư. **Puma** là bến nhận hàng: nó nhận từng chuyến và giao mỗi lá thư cho một nhân viên đang rảnh (một thread). Lá thư sau đó đi qua một dãy bàn, tức các **middleware**: bảo vệ kiểm tra địa chỉ đúng là tòa nhà này (HostAuthorization), có người đóng mã theo dõi lên phong bì (RequestId), có người ghi vào sổ (Logger), có người mở tập hồ sơ session đi kèm (Cookies, Session). Mỗi bàn có thể chuyển thư đi tiếp, thêm gì đó vào, hoặc gửi trả ngay (\"sai tòa nhà\").\n\n**Router** là bảng chỉ dẫn ở quầy lễ tân: \"hóa đơn thì sang phòng Kế toán, phòng 3\". **Controller** là phòng ban làm việc thật: trước khi xử lý, họ kiểm tra thẻ ra vào của bạn (`before_action`), chỉ nhận các trường có trên mẫu đơn của họ (strong parameters), và cuối cùng viết thư trả lời (`render`). Thư trả lời đi ngược qua đúng các bàn đó, và vài bàn thêm thứ gì đó trên đường ra (con dấu ETag, header đo thời gian, một cookie)."
+    },
+    {
+      "type": "explanation",
+      "title": "Rack: hợp đồng nằm dưới mọi thứ",
+      "content": "Rack (2007) giải quyết một bài toán tổ hợp: N web server Ruby × M framework. Thay vì mỗi framework viết adapter cho từng server, cả hai bên thống nhất một interface:\n\n- App là bất kỳ object nào respond to **`call(env)`**.\n- `env` là một **Hash** mô tả request: các key kiểu CGI như `REQUEST_METHOD`, `PATH_INFO`, `QUERY_STRING`, `SERVER_NAME`, các request header dưới dạng `HTTP_*` (`HTTP_AUTHORIZATION`, `HTTP_X_REQUEST_ID`), cùng các key của Rack như `rack.input` (stream của body) và `rack.url_scheme`. Middleware và framework thêm key riêng của mình (`action_dispatch.request_id`, `rack.session`).\n- Giá trị trả về là một array ba phần tử **`[status, headers, body]`**: status là Integer, headers là Hash, và body respond to `each` và yield ra các String (một Array các string là body hợp lệ đơn giản nhất).\n\n**Rack 3** (2022, được hỗ trợ từ Rails 7.1) siết chặt spec: tên response header phải **viết thường** (`content-type`, không phải `Content-Type`), giá trị header có thể là Array cho header nhiều giá trị, và streaming body có thể respond to `call(stream)` thay vì `each`. Nếu middleware thay body, nó phải gọi `close` trên body gốc (dùng `Rack::BodyProxy`) để giải phóng tài nguyên như database connection hay file handle.\n\n**Middleware** chỉ là một Rack app bọc một Rack app khác: nó nhận app kế tiếp trong `initialize(app)`, và `call(env)` của nó có thể xem hoặc sửa `env`, gọi `@app.call(env)`, sửa response trên đường ra, hoặc **short-circuit** bằng cách trả response mà không gọi app bên trong (rate limiter trả 429, health check trả 200). Vì mỗi tầng chỉ biết tầng kế tiếp, các tầng ghép lại như các lớp vỏ hành."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "Đoạn này chạy nguyên trạng bằng `ruby` (2.7+). Output trong comment là thật. Có hai chi tiết quan trọng trong interview. Thứ nhất, object middleware được tạo một lần rồi dùng lại cho mọi request trên mọi thread, nên bất cứ thứ gì lưu vào instance variable trong `call` đều là state dùng chung và là race condition. Thứ hai, thời gian ở đây chỉ đo tới lúc app bên trong *trả về* body. Nếu body stream dần dần, phần việc làm trong lúc Puma duyệt body sẽ không được tính.",
+      "label": "Rack thuần"
+    },
+    {
+      "type": "explanation",
+      "title": "Puma: worker, thread và connection pool",
+      "content": "**Puma** là web server mặc định của Rails. Nó nhận TCP connection, parse HTTP, dựng Hash `env` và gọi Rack app. Concurrency của nó có hai chiều:\n\n- **Thread** trong mỗi process: mỗi thread phục vụ một request tại một thời điểm. Rails 7.2+ sinh `config/puma.rb` với `threads_count = ENV.fetch(\"RAILS_MAX_THREADS\", 3)` (trước đây là 5). Thread có ích vì phần lớn thời gian của request là I/O (database, Redis, gọi HTTP) và Ruby nhả GVL khi chờ I/O. Code Ruby nặng CPU không chạy song song giữa các thread trong một process (xem chương Ruby concurrency).\n- **Worker** (cluster mode): các OS process được fork, cấu hình bằng `WEB_CONCURRENCY` (`auto` = mỗi CPU một worker). Mỗi worker có GVL riêng, nên worker cho song song CPU thật với cái giá là bộ nhớ. Với `preload_app!`, app được load một lần ở process cha rồi mới fork, nên các worker dùng chung trang bộ nhớ qua copy-on-write cho tới khi chúng ghi vào.\n\nNăng lực xử lý xấp xỉ **worker × thread** request đồng thời trên mỗi máy. Hai quy tắc sizing được hỏi đi hỏi lại:\n1. **Connection pool của Active Record phải ≥ số thread Puma** trong mỗi process (`pool: <%= ENV.fetch(\"RAILS_MAX_THREADS\") { 5 } %>` trong `database.yml`). Nếu không, thread phải chờ connection và cuối cùng raise `ActiveRecord::ConnectionTimeoutError`. Thread phụ nào dùng DB (ví dụ `load_async`) cũng cần thêm connection.\n2. **Tổng số connection của mọi process** phải vừa với database: 10 server × 4 worker × 3 thread = 120 connection, chưa tính Sidekiq hay Solid Queue. Vượt mức đó thì đặt PgBouncer trước PostgreSQL.\n\nPhía trước Puma thường có một reverse proxy: Nginx, load balancer của cloud, hoặc **Thruster**, proxy nhỏ viết bằng Go mà Dockerfile sinh sẵn của Rails 8 khởi động trước Puma (`bin/thrust`) để thêm HTTP/2, gzip, cache asset và `X-Sendfile`. Proxy terminate TLS và buffer các client chậm, để thread Puma không bị một chiếc điện thoại dùng 3G giữ chân."
+    },
+    {
+      "type": "diagram",
+      "caption": "Puma cluster mode: master fork các worker (song song thật, GVL riêng), mỗi worker chạy một thread pool, và mỗi worker có connection pool Active Record riêng với kích thước bằng số thread. Máy này phục vụ 2 × 3 = 6 request cùng lúc và giữ tối đa 6 database connection."
+    },
+    {
+      "type": "explanation",
+      "title": "Middleware stack, từng tầng một",
+      "content": "`bin/rails middleware` in ra stack theo thứ tự, ngoài cùng trước. Một app Rails 8.1 mới tạo ở môi trường development cho ra (rút gọn):\n\n```text\nuse ActionDispatch::HostAuthorization\nuse Rack::Sendfile\nuse ActionDispatch::Static\nuse ActionDispatch::Executor\nuse ActionDispatch::ServerTiming\nuse ActiveSupport::Cache::Strategy::LocalCache::Middleware\nuse Rack::Runtime\nuse Rack::MethodOverride\nuse ActionDispatch::RequestId\nuse ActionDispatch::RemoteIp\nuse Rails::Rack::Logger\nuse ActionDispatch::ShowExceptions\nuse ActionDispatch::DebugExceptions\nuse ActionDispatch::ActionableExceptions\nuse ActionDispatch::Reloader\nuse ActionDispatch::Callbacks\nuse ActiveRecord::Migration::CheckPending\nuse ActionDispatch::Cookies\nuse ActionDispatch::Session::CookieStore\nuse ActionDispatch::Flash\nuse ActionDispatch::ContentSecurityPolicy::Middleware\nuse Rack::Head\nuse Rack::ConditionalGet\nuse Rack::ETag\nuse Rack::TempfileReaper\nrun MyApp::Application.routes\n```\n\nNhững tầng đáng giải thích trong interview:\n- **HostAuthorization**: từ chối request có header `Host` không nằm trong `config.hosts` (chống DNS rebinding).\n- **Static**: phục vụ file trong `public/` khi `config.public_file_server.enabled`, trước khi bất kỳ routing Ruby nào chạy.\n- **Executor**: bọc request trong Rails executor. Khi request xong, nó trả các Active Record connection về pool, xóa query cache và reset `ActiveSupport::CurrentAttributes` (`Current.user`). Đây là lý do biến toàn cục theo request trong `Current` an toàn còn class variable thường thì không.\n- **RequestId**: dùng lại `X-Request-Id` gửi tới hoặc sinh UUID mới, đưa ra qua `request.request_id` và trả lại trong response header.\n- **RemoteIp**: tính `request.remote_ip` từ `X-Forwarded-For`, bỏ qua các proxy tin cậy, và raise khi thấy giả mạo IP rõ ràng. `request.ip` (của Rack thuần) không giống thế.\n- **ShowExceptions / DebugExceptions**: biến exception thành trang 500 (hoặc trang lỗi khi dev) và ghi log. Middleware nằm *trên* ShowExceptions thấy exception dưới dạng lỗi được raise, middleware nằm *dưới* nó chỉ thấy một response 500 bình thường.\n- **Reloader** (development): reload code đã đổi giữa các request.\n- **Cookies, Session::CookieStore, Flash**: session là một cookie đã mã hóa và ký (giới hạn khoảng 4 KB), nên server không phải lưu state.\n- **ConditionalGet + ETag**: `Rack::ETag` hash body để tạo ETag, và `ConditionalGet` biến một `If-None-Match` khớp thành `304 Not Modified`. Việc này tiết kiệm **băng thông, không tiết kiệm CPU**: view vẫn đã được render. Muốn bỏ qua bước render thì dùng `stale?` / `fresh_when` trong controller.\n\nThay đổi stack trong `config/application.rb` bằng `config.middleware.use`, `insert_before`, `insert_after`, `swap`, `move_before`, `move_after` và `delete`. Stack được dựng một lần lúc boot, nên thay đổi cần restart."
+    },
+    {
+      "type": "diagram",
+      "caption": "Lớp vỏ hành khi chạy (một phần của stack thật). Mỗi middleware làm việc trên đường vào, gọi tầng kế tiếp, rồi làm việc trên đường ra theo thứ tự ngược lại. Một tầng cũng có thể trả lời sớm mà không gọi tầng kế tiếp."
+    },
+    {
+      "type": "code_example",
+      "explanation": "`SlowRequestLogger` nằm ngay sau `RequestId`, nên `request.request_id` đã có sẵn. `HealthCheck` nằm trước `HostAuthorization` để các probe của load balancer dùng IP nội bộ làm Host vẫn qua được, và nó không bao giờ chạm vào database hay logger. (Rails 7.1+ cũng sinh route `/up` qua `Rails::HealthController`, chạy toàn bộ stack. Hãy chủ động chọn một trong hai.) Middleware được tham chiếu trong `application.rb`, *trước* khi autoloading được thiết lập, nên nó không thể nằm trong thư mục được autoload và reload: hãy require nó tường minh và loại thư mục đó khỏi `autoload_lib`. `ActionDispatch::ServerTiming` có sẵn trong Rails 8 đã phát header `server-timing` ở development, nên middleware tự viết như thế này là để ghi log trên production.",
+      "label": "Middleware tự viết"
+    },
+    {
+      "type": "explanation",
+      "title": "Router: từ path tới action của controller",
+      "content": "Dòng cuối của stack, `run MyApp::Application.routes`, chính là router. Nó là một Rack app được dựng từ `config/routes.rb`, mà Rails compile thành một bộ so khớp (Journey engine). Với mỗi request, nó khớp HTTP verb và path, tách path parameter (`/orders/:id` → `params[:id]`), kiểm tra constraint, rồi dispatch.\n\nDispatch tới `orders#show` nghĩa là gọi `OrdersController.action(:show)`, hàm này trả về một **Rack endpoint**: một lambda tạo **object controller mới cho request này**, chạy action và trả về bộ ba Rack. Vì controller mới mỗi lần, instance variable của nó là riêng theo request và thread-safe, khác hẳn middleware.\n\nVài điều hữu ích:\n- `resources :orders, only: %i[index show create]` sinh các route RESTful. `bin/rails routes -g order` (hoặc `-c OrdersController`) để lọc.\n- Route được khớp **từ trên xuống**, khớp đầu tiên thắng, nên một route bắt-tất-cả ở trên cùng sẽ che mọi thứ bên dưới.\n- **Constraint** định tuyến theo subdomain, format hoặc một object tùy biến (`constraints: ->(req) { req.subdomain == \"api\" }`).\n- Bạn có thể **mount bất kỳ Rack app nào**: `mount Sidekiq::Web => \"/sidekiq\"`, một app Sinatra, hoặc một engine. App được mount nhận request sau middleware stack nhưng bỏ qua controller, nên hãy bọc chúng trong một constraint authentication.\n- Route không khớp gì sẽ raise `ActionController::RoutingError`, và `ShowExceptions` biến nó thành 404."
+    },
+    {
+      "type": "explanation",
+      "title": "Controller: callback, dừng chuỗi và xử lý lỗi",
+      "content": "Bên trong controller, Rails chạy các **action callback** quanh action:\n- `before_action` chạy trước action. Nếu một before callback gọi `render`, `redirect_to` hoặc `head`, chuỗi **dừng lại**: action và các callback sau không chạy. Các filter authentication hoạt động như vậy.\n- `around_action` bọc quanh action và phải `yield` (tiện cho đo thời gian, `Time.use_zone`, hoặc chuyển tenant).\n- `after_action` chạy sau khi action đã render. Nó **không** chạy nếu action raise.\n- Callback chạy theo thứ tự khai báo, của class cha trước. `only:` / `except:` giới hạn phạm vi, và `skip_before_action :require_authentication, only: :index` gỡ một callback được kế thừa.\n\nCác viên gạch khác của controller:\n- **`rescue_from`** ánh xạ exception thành response (`ActiveRecord::RecordNotFound` → JSON 404) cho controller đó và các subclass. Exception không được rescue sẽ nổi lên tới `ShowExceptions`.\n- **`rate_limit`** (Rails 7.2+): `rate_limit to: 10, within: 3.minutes, only: :create` đếm request trong `Rails.cache` và trả 429 khi vượt ngưỡng. Đủ dùng cho form đăng nhập. Với API public, một limiter chuyên dụng (Rack::Attack, gateway) thường tốt hơn, xem chương Rate Limiting.\n- **`allow_browser versions: :modern`** (7.2+, được sinh vào `ApplicationController` cho app full-stack mới) từ chối trình duyệt cũ với mã 406.\n- **Render ngầm định**: nếu action không render, Rails render template `orders/show` theo format của request. Không có template thì controller `ActionController::API` (hoặc request không đến từ trình duyệt) nhận `204 No Content`.\n- **Render hai lần** trong một action sẽ raise `AbstractController::DoubleRenderError`. Hãy viết `render ... and return` hoặc return sớm."
+    },
+    {
+      "type": "diagram",
+      "caption": "Action callback. Một before_action có render hoặc redirect sẽ dừng chuỗi, một exception nhảy thẳng tới rescue_from (hoặc lên ShowExceptions), và after_action chỉ chạy khi action hoàn tất mà không raise."
+    },
+    {
+      "type": "code_example",
+      "explanation": "`Current.user.orders.find` giới hạn lookup trong phạm vi user đang đăng nhập, nên đoán id order của người khác chỉ nhận về 404 thay vì dữ liệu của họ (bug IDOR, xem chương bảo mật). `stale?` đặt header ETag và Last-Modified từ record và trả false khi bản của client vẫn còn mới, nên JSON không bao giờ được dựng. `:unprocessable_content` là tên của 422 từ Rack 3.1+ (app cũ dùng `:unprocessable_entity`). Với `params.expect`, request thiếu key `order` hoặc gửi String thay vì Hash sẽ nhận 400 Bad Request, không phải 500.",
+      "label": "Controller"
+    },
+    {
+      "type": "explanation",
+      "title": "Strong parameters và params.expect",
+      "content": "**Mass assignment** là đưa thẳng hash của request vào `Model.new(params)`. Năm 2012 một user GitHub đã khai thác đúng lỗi này trong một app Rails để thêm SSH key của mình vào organisation Rails, bằng cách gửi trường `public_key[user_id]` mà form không hề hiển thị. Strong parameters (Rails 4) buộc controller khai báo key nào được phép: `ActionController::Parameters` từ chối mass-assign cho tới khi bạn gọi `permit`.\n\n- `params.require(:order).permit(:note, line_items: [:product_id, :quantity])`: `require` raise `ActionController::ParameterMissing` (→ 400) nếu thiếu key, và `permit` bỏ mọi thứ không được liệt kê.\n- **Rails 8.0 thêm `params.expect`**, làm cả hai việc và kiểm tra luôn **hình dạng**: `params.expect(order: [:note])` trả 400 nếu `order` là String hay Array thay vì Hash. Với `require.permit`, một request sai dạng như `?order=oops` sẽ raise `NoMethodError` → 500, khiến người trực on-call bị gọi dậy vì lỗi của client. Array các hash dùng ngoặc kép hai lớp: `items: [[:product_id, :quantity]]`.\n- Key không được permit bị bỏ đi một cách im lặng theo mặc định. Đặt `config.action_controller.action_on_unpermitted_parameters = :raise` ở development và test để bắt lỗi gõ sai.\n- **Không bao giờ** dùng `params.permit!`. Không bao giờ permit `:role`, `:admin`, `:user_id` hay giá tiền từ input của user. Hãy gán chúng từ `Current.user` hoặc phía server.\n- Strong params chỉ bảo vệ việc gán thuộc tính. **Authorization** (user này có được sửa order này không?) là một bước kiểm tra riêng: query có giới hạn phạm vi, hoặc Pundit / Action Policy."
+    },
+    {
+      "type": "explanation",
+      "title": "Render và đường quay ra",
+      "content": "Khi action xong, object `response` của controller trở thành bộ ba Rack. `render json: order` gọi `order.as_json` → `to_json` (ổn với payload nhỏ; với API phức tạp hãy dùng serializer như Alba, Blueprinter hoặc view jbuilder, và coi chừng N+1 query ẩn trong serializer). `head :no_content` chỉ gửi status. `redirect_to` đặt `location` và 302 (hoặc `status: :see_other` / 303 sau một request không phải GET từ Turbo).\n\nTrên đường ra, response đi ngược qua các middleware: session và flash được ghi vào header `set-cookie`, `Rack::ETag` và `ConditionalGet` có thể biến nó thành 304, `Rails::Rack::Logger` hoàn tất dòng log, `RequestId` thêm `x-request-id`, và Puma ghi byte ra socket. Chỉ khi đó thread Puma mới rảnh cho request tiếp theo, và đó là lý do client chậm được xử lý bằng buffering ở proxy, không phải ở Puma.\n\nMột log điển hình của một request cho thấy các tầng:\n\n```text\nStarted GET \"/api/v1/orders/7\" for 203.0.113.9 at 2026-11-22 10:00:00 +0700\nProcessing by Api::V1::OrdersController#show as JSON\n  Parameters: {\"id\"=>\"7\"}\n  Order Load (0.4ms)  SELECT \"orders\".* FROM \"orders\" WHERE \"orders\".\"user_id\" = $1 AND \"orders\".\"id\" = $2 LIMIT $3\nCompleted 200 OK in 6ms (Views: 0.2ms | ActiveRecord: 0.4ms (1 query, 0 cached) | GC: 0.0ms)\n```\n\n\"Started\" đến từ middleware logger của Rails, \"Processing by\" và \"Completed\" đến từ instrumentation của Action Controller, còn dòng SQL đến từ Active Record. Phần thời gian giữa \"Started\" và \"Completed\" không thuộc Views hay ActiveRecord là code Ruby của bạn, middleware, hoặc thời gian chờ các service khác."
+    },
+    {
+      "type": "explanation",
+      "title": "Concern: chia sẻ hành vi mà không cần kế thừa",
+      "content": "**Concern** là một module extend `ActiveSupport::Concern`, cho ba tiện ích so với module thường: block `included do ... end` chạy trong ngữ cảnh class include nó (nên bạn có thể khai báo `before_action`, `has_many`, `scope`, validation), block `class_methods do ... end`, và xử lý đúng các concern phụ thuộc vào concern khác. Rails sinh sẵn `app/models/concerns` và `app/controllers/concerns`, và cả hai đều là autoload root, nên `app/models/concerns/archivable.rb` định nghĩa `Archivable`, không phải `Concerns::Archivable`.\n\n```ruby\nmodule Archivable\n  extend ActiveSupport::Concern\n\n  included do\n    scope :active, -> { where(archived_at: nil) }\n  end\n\n  class_methods do\n    def archive_all! = update_all(archived_at: Time.current)\n  end\n\n  def archive! = update!(archived_at: Time.current)\nend\n```\n\nConcern tốt là các **vai trò gắn kết** (`Archivable`, `Searchable`, `Authentication`) mà nhiều class thực sự dùng chung. Concern tồi là một model 600 dòng bị cắt thành sáu file: class vẫn 600 dòng, giờ khó đọc hơn, với phụ thuộc ngầm giữa các module gọi private method của nhau. Câu trả lời senior: concern dành cho tái sử dụng theo chiều ngang. Khi một model ôm quá nhiều trách nhiệm, hãy tách ra một object riêng (service, query object, form object, value object)."
+    },
+    {
+      "type": "explanation",
+      "title": "Zeitwerk: autoloading và eager loading",
+      "content": "App Rails không có câu lệnh `require` cho code của app. **Zeitwerk** (autoloader duy nhất từ Rails 7.0) ánh xạ đường dẫn file sang tên constant theo quy ước: `app/models/user.rb` → `User`, `app/services/payments/refund_issuer.rb` → `Payments::RefundIssuer`. Mỗi thư mục nằm ngay dưới `app/` (`models`, `controllers`, `services`, `jobs`, ...) là một **root**, nên tên của nó không thuộc namespace. Từ viết tắt cần inflection (`inflect.acronym \"API\"` khiến `api_client.rb` → `APIClient`), nếu không Zeitwerk sẽ chờ `ApiClient`.\n\nỞ **development**, Zeitwerk thiết lập `autoload` cho mỗi constant để file được load ở lần dùng đầu tiên, và Reloader gỡ rồi load lại code đã đổi giữa các request. Hệ quả:\n- Đừng giữ một class có thể reload trong thứ gì tồn tại qua các lần reload (một initializer, một constant trong `lib/`, config của một gem). Bạn sẽ gặp class cũ hoặc lỗi \"A copy of X has been removed from the module tree but is still active\". Dùng `Rails.application.config.to_prepare { ... }` cho code phải chạy lại sau mỗi lần reload.\n- Đừng tham chiếu constant của app lúc boot trong `config/initializers`. Bọc cấu hình framework trong **lazy load hook**: `ActiveSupport.on_load(:active_record) { ... }`. Chạm vào `ActiveRecord::Base` quá sớm sẽ ép nó load trước khi cấu hình được áp dụng và làm boot chậm đi.\n\nỞ **production**, `config.eager_load = true` load mọi file lúc boot. Lý do:\n1. **Thread safety**: autoload giữa một request đa luồng là nguồn race condition. Khi mọi thứ đã load sẵn, không có gì phải autoload lúc runtime.\n2. **Copy-on-write**: code được load ở Puma master trước khi fork sẽ được mọi worker dùng chung.\n3. **Fail fast**: lỗi gõ trong một file ít dùng làm hỏng bước deploy lúc boot, chứ không phải request của khách hàng lúc 3 giờ sáng.\n\nHãy chạy **`bin/rails zeitwerk:check`** trong CI: nó eager-load app và báo mọi file có tên không khớp với constant mà nó định nghĩa. Từ Rails 7.1, `config.autoload_lib(ignore: %w[assets tasks])` khiến `lib/` được autoload, và autoload path mặc định không còn được thêm vào `$LOAD_PATH`, nên `require \"user\"` cho code của app không còn chạy (và cũng không nên cần tới)."
+    },
+    {
+      "type": "explanation",
+      "title": "Rails boot thế nào: từ config.ru tới sẵn sàng",
+      "content": "Khi Puma khởi động, nó load `config.ru`, và chuỗi diễn ra như sau:\n1. **`config.ru`** require `config/environment.rb`, rồi `run Rails.application` và `Rails.application.load_server`.\n2. **`config/environment.rb`** require `config/application.rb` và gọi **`Rails.application.initialize!`**.\n3. **`config/application.rb`** trước hết require **`config/boot.rb`** (thiết lập Bundler bằng `bundler/setup` và **Bootsnap**, thứ cache Ruby đã compile và kết quả tra path để boot nhanh hơn), rồi `require \"rails/all\"` (hoặc chỉ các framework bạn dùng), `Bundler.require(*Rails.groups)` để load gem, và định nghĩa `class Application < Rails::Application` với `config.load_defaults 8.1`.\n4. **`initialize!`** chạy các **initializer** theo thứ tự: initializer của các railtie framework (Active Record, Action Controller, các gem như Sidekiq), `config/environments/production.rb`, các file `config/initializers/*.rb` của bạn theo **thứ tự bảng chữ cái** (đánh số tiền tố nếu thứ tự quan trọng), rồi phần finisher thiết lập autoloading, dựng middleware stack, eager-load ở production, và chạy các block `config.after_initialize`.\n5. Puma fork worker (với `preload_app!`) và bắt đầu nhận connection.\n\n`config.load_defaults 8.1` quan trọng: nó bật các default framework của phiên bản đó. Khi nâng cấp, Rails sinh `config/initializers/new_framework_defaults_8_1.rb` để bạn bật từng default mới một, rồi mới nâng `load_defaults`."
+    },
+    {
+      "type": "diagram",
+      "caption": "Thứ tự boot của Rails. Gem được load trước khi initializer của bạn chạy, còn eager loading diễn ra sau chúng, nên initializer không nên tham chiếu trực tiếp class của app."
+    },
+    {
+      "type": "explanation",
+      "title": "App API-only: ActionController::API",
+      "content": "`rails new shop --api` đặt `config.api_only = true` và cho `ApplicationController < ActionController::API`. So với `ActionController::Base`, controller API bỏ đi các thứ dành cho trình duyệt: layout và helper render template, cookie, flash, CSRF protection (`protect_from_forgery`), và helper HTTP Basic/Digest. Middleware stack bỏ các middleware cho trình duyệt như `Rack::MethodOverride`, `ActionDispatch::Cookies`, `ActionDispatch::Session::CookieStore` và `ActionDispatch::Flash`. Generator cũng bỏ qua view và asset.\n\nKết quả là mỗi request gọn hơn và ít tính năng thừa vô tình bị bật. Khi cần lại thứ gì, hãy thêm tường minh: ví dụ một SPA first-party cùng site xác thực bằng session cookie cần `config.middleware.use ActionDispatch::Cookies`, `config.middleware.use ActionDispatch::Session::CookieStore`, và `include ActionController::Cookies` trong controller, cộng thêm một chiến lược CSRF cho các request thay đổi state. Client dùng token (app mobile, server-to-server) gửi header `Authorization: Bearer ...` và không cần cookie.\n\nGóc nhìn interview: `ActionController::API` không phải \"Rails nhanh hơn\". Phần lớn thời gian của một request điển hình vẫn là database và serialization. Cái được là bề mặt tấn công nhỏ hơn và ít cấu hình hơn, còn cái giá là phải cẩn thận thêm lại từng phần khi xuất hiện client trình duyệt."
+    },
+    {
+      "type": "explanation",
+      "title": "Request ID, logging và tracing",
+      "content": "`ActionDispatch::RequestId` gán cho mỗi request một id: nó giữ `X-Request-Id` gửi tới (sau khi lọc chỉ còn ký tự an toàn, tối đa 255) hoặc sinh UUID, lưu vào `request.request_id`, và trả về dưới dạng `x-request-id`. Proxy hoặc load balancer nên sinh id ngay ở edge, để cùng một id xuất hiện trong log của proxy, log của Rails và báo lỗi của client.\n\nĐể id thực sự hữu ích:\n- **Gắn tag cho dòng log**: `production.rb` do Rails 8 sinh ra đặt `config.log_tags = [:request_id]` và log ra STDOUT, nên mọi dòng của một request bắt đầu bằng `[1f6c...]` và bạn có thể grep riêng một request ra khỏi các thread xen kẽ nhau.\n- **Truyền nó đi**: đặt vào `Current.request_id` (một attribute `CurrentAttributes` gán trong `before_action`), truyền cho background job dưới dạng argument hoặc metadata của job, và chuyển tiếp như một header trong các lời gọi HTTP đi ra, để một id theo công việc qua nhiều service. Với distributed tracing thật sự, hãy dùng OpenTelemetry và header W3C `traceparent` (xem chương tracing). Request id là bước đầu rẻ tiền.\n- **Structured log**: JSON một dòng (`lograge`, `rails_semantic_logger`, hoặc structured event reporter `Rails.event` của Rails 8.1) dễ query hơn định dạng nhiều dòng mặc định.\n- **Lọc bí mật**: `config.filter_parameters` (được sinh với `:passw, :email, :secret, :token, :_key, :crypt, :salt, :certificate, :otp, :ssn, :cvv, :cvc`) thay các giá trị đó bằng `[FILTERED]` trong log. Hãy thêm các trường nhạy cảm của riêng bạn."
+    },
+    {
+      "type": "explanation",
+      "title": "Những lỗi thường gặp",
+      "content": "- **State theo request trong instance variable hoặc class variable của middleware.** Object middleware được mọi thread dùng chung, nên `@current_user = ...` trong `call` làm rò dữ liệu của user này sang request khác. Hãy dùng biến local, `env`, hoặc `Current`.\n- **Số thread Puma > connection pool.** Triệu chứng: `ActiveRecord::ConnectionTimeoutError` khi tải cao trong khi database lại đang rảnh.\n- **I/O chậm trong một `before_action` áp cho mọi action**, ví dụ gọi một service auth bên ngoài ở mỗi request mà không cache.\n- **Dùng `request.ip` thay vì `request.remote_ip` khi đứng sau proxy**, hoặc tin `X-Forwarded-For` mà không cấu hình trusted proxy, khiến rate limit và audit log ghi IP của load balancer hoặc một giá trị do attacker chọn.\n- **Tham chiếu class của app trong initializer**, làm hỏng reload ở development hoặc load framework quá sớm. Dùng `to_prepare` hoặc `on_load`.\n- **Tên file không khớp constant** (`app/services/pdf_exporter.rb` định nghĩa `PDFExporter` mà không có inflection). Ở development vẫn chạy, cho tới khi eager loading trên production raise `Zeitwerk::NameError` lúc boot. `zeitwerk:check` trong CI sẽ bắt được.\n- **`params.permit!` hoặc permit `role`/`admin`**, và nhầm strong params với authorization.\n- **Trông cậy vào `Rack::ETag` để tăng hiệu năng.** Nó vẫn render toàn bộ response. Hãy dùng `stale?` / `fresh_when`.\n- **Thay body của response trong middleware mà không close body gốc**, làm rò tài nguyên. Bọc nó trong `Rack::BodyProxy`."
+    },
+    {
+      "type": "callout",
+      "title": "Middleware là singleton, controller thì không",
+      "content": "Rails dựng mỗi middleware **một lần** lúc boot và mọi thread Puma gọi cùng một object, nên hãy đối xử với nó như một biến toàn cục dùng chung: instance variable chỉ chứa cấu hình chỉ-đọc, mọi thứ theo request nằm trong biến local hoặc `env`. Controller thì ngược lại: mỗi request một instance mới, nên `@order` trong controller là an toàn. Nếu interviewer hỏi \"middleware này có thread-safe không?\", hãy tìm các instance variable được gán trong `call`, memoization bằng `||=`, và cache cấp class có thể thay đổi."
+    },
+    {
+      "type": "explanation",
+      "title": "Chủ đề này xuất hiện thế nào trong interview",
+      "content": "**\"Kể tôi nghe một request đi qua Rails thế nào.\"**\n- Mid-level: router → controller → model → view.\n- Senior: proxy → Puma (worker process, thread) → Rack middleware stack (gọi tên 4–5 tầng và việc của chúng: HostAuthorization, RequestId, Logger, ShowExceptions, Cookies/Session, ETag) → router → instance controller mới → callback và việc dừng chuỗi → strong params → model/DB → render → response đi ngược qua middleware → executor trả DB connection và reset `Current`. Rồi nói bạn sẽ móc vào đâu để log, auth và cache.\n\n**\"Rack là gì? Viết một middleware.\"** Nêu hợp đồng `call(env)` → `[status, headers, body]`, viết lại middleware đo thời gian từ trí nhớ, và chủ động nêu quy tắc thread-safety cùng chỗ bạn sẽ chèn nó (`insert_after ActionDispatch::RequestId`).\n\n**\"Middleware hay `before_action`?\"** Middleware chạy cho mọi request, kể cả app được mount và file tĩnh, trước routing, không cần controller. Hợp với các mối quan tâm cắt ngang, rẻ, không phụ thuộc framework (health check, request id, chặn IP, Rack::Attack). `before_action` biết route, controller và user hiện tại. Hợp với authentication và authorization theo từng action.\n\n**\"Bạn chọn kích thước Puma và DB pool thế nào?\"** Thread cho concurrency I/O, worker cho CPU và sự cô lập. Pool ≥ số thread mỗi process. Tổng connection của mọi process và job worker phải vừa với database hoặc đi qua PgBouncer. Đo đạc: nếu CPU bão hòa thì thêm worker hoặc máy, nếu thread chờ DB thì sửa query trước khi thêm thread.\n\n**\"Vì sao production dùng eager loading?\"** Thread safety, chia sẻ bộ nhớ copy-on-write, fail fast lúc boot. Biết `zeitwerk:check`.\n\n**\"Bạn trace một request lỗi qua nhiều service thế nào?\"** Request id sinh ở edge, log tag, truyền sang job và các lời gọi đi ra, rồi OpenTelemetry cho trace đầy đủ.\n\nCâu trả lời mạnh gọi tên class và config key cụ thể, và giải thích trade-off chứ không chỉ định nghĩa."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Hợp đồng Rack:** app là bất kỳ object nào có `call(env)` trả về `[status, headers, body]`. Middleware bọc app kế tiếp, có thể sửa request và response, hoặc short-circuit. Rack 3 yêu cầu tên header viết thường.",
+        "**Đường đi của request:** proxy (Nginx/Thruster/LB) → thread của Puma worker → middleware stack → router → instance controller mới → callback → action → render → response đi ngược qua middleware theo thứ tự đảo.",
+        "**Puma:** thread (mặc định 3 từ Rails 7.2) cho concurrency I/O, worker (process được fork, `WEB_CONCURRENCY`) cho song song CPU. AR pool ≥ số thread mỗi process. Tổng connection phải vừa với database, không thì dùng PgBouncer.",
+        "**Middleware chính:** HostAuthorization, Static, Executor (trả connection, reset `Current`), RequestId, RemoteIp, ShowExceptions, Cookies/Session (cookie được ký và mã hóa, ~4 KB), ConditionalGet + ETag (tiết kiệm băng thông, không tiết kiệm render). Xem bằng `bin/rails middleware`.",
+        "**Middleware được dựng một lần và mọi thread dùng chung:** không có instance variable theo request. Controller được tạo mới cho mỗi request.",
+        "**Controller:** before_action dừng chuỗi nếu nó render hoặc redirect, after_action bị bỏ qua khi có exception, `rescue_from` ánh xạ lỗi thành response, `rate_limit` (7.2+) cho throttle đơn giản, `stale?` để bỏ qua render.",
+        "**Strong params:** `params.expect(order: [:note, items: [[:id, :qty]]])` của Rails 8 kiểm tra hình dạng và trả 400 với input sai dạng. Không bao giờ `permit!`. Strong params không phải authorization.",
+        "**Zeitwerk:** đường dẫn file = tên constant, các thư mục con của app là root. Production eager-load lúc boot để có thread safety, copy-on-write và fail-fast. Chạy `bin/rails zeitwerk:check` trong CI. Dùng `to_prepare` / `on_load` thay vì chạm vào class của app trong initializer.",
+        "**Boot:** config.ru → environment.rb → application.rb (boot.rb với Bundler + Bootsnap, `Bundler.require`) → `initialize!` → initializer của framework → file environment → `config/initializers` theo bảng chữ cái → eager load → `after_initialize`.",
+        "**Observability:** `X-Request-Id` từ edge, `config.log_tags = [:request_id]`, truyền id sang job và lời gọi đi ra, lọc bí mật bằng `filter_parameters`. `ActionController::API` bỏ cookie, session, flash và CSRF để thu nhỏ bề mặt."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Giá trị trả về nào là một response Rack 3 hợp lệ từ `call(env)`?",
+      "options": [
+        "`{ status: 200, body: \"ok\" }`",
+        "`[200, { \"content-type\" => \"text/plain\" }, [\"ok\"]]`",
+        "`[200, \"ok\"]`",
+        "`\"200 OK\\r\\n\\r\\nok\"`"
+      ],
+      "explanation": "Response Rack là một array ba phần tử: status kiểu Integer, Hash header (tên viết thường trong Rack 3), và body respond to `each` và yield ra String. Một Array các string là body hợp lệ đơn giản nhất. Puma biến bộ ba đó thành byte HTTP."
+    },
+    {
+      "id": "q2",
+      "question": "Một middleware làm `@user_id = env[\"HTTP_X_USER_ID\"]` ở đầu `call` và sau đó log `@user_id`. Chạy dưới Puma với 5 thread, vấn đề là gì?",
+      "options": [
+        "Không có gì, Rails tạo instance middleware mới cho mỗi request",
+        "Middleware không được dùng instance variable, nên nó raise NoMethodError",
+        "Instance middleware được mọi thread dùng chung, nên các request đồng thời có thể ghi đè `@user_id` của nhau và log sai user",
+        "GVL ngăn hai request ở cùng lúc trong một middleware"
+      ],
+      "explanation": "Rails dựng middleware stack một lần lúc boot và mọi thread gọi cùng một object, nên instance variable được ghi trong `call` là state dùng chung có thể thay đổi. GVL không giúp được gì: thread chuyển đổi trong khi một thread đang chờ I/O bên trong app. Hãy dùng biến local, `env`, hoặc attribute của `Current`."
+    },
+    {
+      "id": "q3",
+      "question": "Puma chạy 4 worker, mỗi worker 5 thread trên một server, và `database.yml` có `pool: 3`. Chuyện gì xảy ra khi tải đầy?",
+      "options": [
+        "Mỗi worker chỉ chạy được 3 request dùng DB cùng lúc. Các thread còn lại chờ connection và có thể raise `ActiveRecord::ConnectionTimeoutError`",
+        "Rails tự động tăng pool cho khớp số thread",
+        "4 worker dùng chung một pool 3 connection cho cả server",
+        "Puma giảm số thread xuống 3 cho khớp pool"
+      ],
+      "explanation": "Mỗi worker được fork có connection pool riêng, ở đây là 3 connection cho 5 thread. Các thread cần database xếp hàng chờ connection và timeout sau `checkout_timeout` (mặc định 5 s). Đặt pool ít nhất bằng số thread, và kiểm tra rằng 4 × 5 connection mỗi server, nhân với số server, vẫn vừa với database."
+    },
+    {
+      "id": "q4",
+      "question": "Khi client gửi một `If-None-Match` khớp, `Rack::ETag` và `Rack::ConditionalGet` (đều có trong stack mặc định) tiết kiệm được gì?",
+      "options": [
+        "Các query database mà action thực hiện",
+        "Thời gian render view",
+        "Không gì cả, chúng chỉ thêm header",
+        "Số byte của response body gửi qua mạng, vì response thành 304"
+      ],
+      "explanation": "`Rack::ETag` tính ETag từ body đã render xong, nên controller, query và view đều đã chạy. `ConditionalGet` sau đó thay body bằng một response 304 rỗng. Muốn bỏ qua chính phần việc đó, hãy gọi `stale?` hoặc `fresh_when` trong controller, chúng so ETag/Last-Modified trước khi render."
+    },
+    {
+      "id": "q5",
+      "question": "Một `before_action :require_authentication` gọi `redirect_to new_session_path` cho user chưa đăng nhập. Điều gì chạy tiếp theo?",
+      "options": [
+        "Action vẫn chạy, rồi redirect mới được gửi",
+        "Các before callback còn lại và action bị bỏ qua, và response redirect được trả về",
+        "Rails raise `DoubleRenderError` vì action cũng render",
+        "Các after_action callback chạy trước, rồi tới action"
+      ],
+      "explanation": "Nếu một before callback render hoặc redirect, Action Controller dừng chuỗi callback: các before callback sau và action không chạy, nên không có render hai lần. Đây là pattern chuẩn cho filter authentication."
+    },
+    {
+      "id": "q6",
+      "question": "`params.expect(order: [:note, :quantity])` của Rails 8 làm gì khi request gửi `order=oops` (một String thay vì Hash)?",
+      "options": [
+        "Trả về `{}` và record được lưu mà không có attribute nào",
+        "Raise `NoMethodError`, thành lỗi 500",
+        "Raise `ActionController::ParameterMissing`, và Rails biến nó thành 400 Bad Request",
+        "Permit String đó làm `order` và đưa vào model"
+      ],
+      "explanation": "`expect` kiểm tra cả sự hiện diện lẫn hình dạng. Thiếu key hoặc sai kiểu (String hay Array ở chỗ cần Hash) sẽ raise `ParameterMissing`, ánh xạ thành 400. Cách cũ `params.require(:order).permit(...)` sẽ gọi `permit` trên một String và raise `NoMethodError`, hiện ra như lỗi 500 và gọi người trực dậy vì lỗi của client."
+    },
+    {
+      "id": "q7",
+      "question": "Vì sao app Rails trên production đặt `config.eager_load = true`?",
+      "options": [
+        "Nó load toàn bộ code của app lúc boot, tránh autoload trong các request đa luồng, cho phép worker được fork dùng chung code qua copy-on-write, và làm lộ lỗi load ngay lúc deploy",
+        "Nó preload mọi record database vào bộ nhớ để các request đầu tiên nhanh",
+        "Nó bật reload code để deploy không cần restart",
+        "Nó khiến Active Record dùng `eager_load` cho mọi association"
+      ],
+      "explanation": "Eager loading require mọi file lúc boot. Không có gì autoload lúc runtime (thread safety), code load ở Puma master trước khi fork được các worker dùng chung (bộ nhớ), và một file hỏng làm hỏng bước boot thay vì request của khách hàng. Nó không liên quan gì tới record hay việc load association."
+    },
+    {
+      "id": "q8",
+      "question": "`app/services/pdf_exporter.rb` định nghĩa `class PDFExporter` và không có inflection nào cho \"PDF\". Chuyện gì xảy ra?",
+      "options": [
+        "Không sao, Zeitwerk tìm class bằng cách quét nội dung file",
+        "Chỉ lỗi ở development, vì production không dùng Zeitwerk",
+        "Zeitwerk chờ `PdfExporter` từ tên file đó. Tham chiếu `PDFExporter` sẽ lỗi, và eager loading trên production raise `Zeitwerk::NameError` lúc boot",
+        "Rails tự đổi tên class thành `PdfExporter`"
+      ],
+      "explanation": "Zeitwerk suy ra tên constant từ tên file (`pdf_exporter.rb` → `PdfExporter`) và chờ file định nghĩa đúng nó. Hoặc đổi tên class, hoặc thêm inflection (`inflect.acronym \"PDF\"` hoặc `Rails.autoloaders.main.inflector.inflect(\"pdf_exporter\" => \"PDFExporter\")`). `bin/rails zeitwerk:check` bắt lỗi này trong CI."
+    },
+    {
+      "id": "q9",
+      "question": "Một bước kiểm tra chặn request từ một dải IP bị cấm, kể cả request vào Sidekiq Web UI được mount, nên đặt ở đâu?",
+      "options": [
+        "Một `before_action` trong `ApplicationController`",
+        "Một model validation",
+        "Một route constraint trên từng route của controller",
+        "Một Rack middleware chèn gần đầu stack"
+      ],
+      "explanation": "Các Rack app được mount như Sidekiq Web không bao giờ đi qua `ApplicationController`, nên before_action sẽ bỏ sót chúng. Middleware gần đầu stack chạy cho mọi request, trước routing, và có thể trả 403 mà không chạm tới router hay database. Rack::Attack là một middleware có sẵn phổ biến cho việc này."
+    },
+    {
+      "id": "q10",
+      "question": "Ở cuối mỗi request, `ActionDispatch::Executor` làm gì khiến `Current.user` an toàn trong server đa luồng?",
+      "options": [
+        "Nó fork một process mới cho mỗi request",
+        "Nó kết thúc lượt chạy của executor, việc này reset `ActiveSupport::CurrentAttributes`, xóa query cache và trả Active Record connection về pool",
+        "Nó reload toàn bộ code để xóa state",
+        "Nó xóa cookie session"
+      ],
+      "explanation": "Executor bọc mỗi đơn vị công việc (một request, một job). Khi hoàn tất, nó reset `CurrentAttributes` (được lưu theo thread hoặc fiber), trả database connection và xóa các cache theo request. Đó là lý do `Current` an toàn còn class variable thì không."
+    }
+  ]
+}

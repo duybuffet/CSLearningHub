@@ -1,0 +1,278 @@
+{
+  "id": "phase22_nodejs-runtime-internals",
+  "title": "Node.js Runtime Internals",
+  "phase": 22,
+  "week": 64,
+  "icon": "code",
+  "tagline": "What really happens between your JavaScript and the OS: V8, libuv's loop phases, the threadpool, the garbage collector and the module loader.",
+  "readTime": "~28 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "You already know the basics of the event loop: synchronous code first, then microtasks, then the next macrotask (the Async & the Event Loop and JavaScript Event Loop chapters cover that). Senior Node.js interviews go one level lower. They ask *which thread* runs your `fs.readFile`, why eight `bcrypt` hashes make an unrelated file read slow, why `setTimeout(fn, 0)` and `setImmediate(fn)` swap order between runs, what `--max-old-space-size` should be in a 1 GB container, and whether a CommonJS service can `require()` an ESM-only package.\n\nThis chapter is the runtime map behind those answers. Node.js is three layers glued together: **V8** runs your JavaScript and manages its heap, **libuv** runs the event loop and a small **threadpool**, and Node's own C++ **bindings** connect the two and expose them as `fs`, `net`, `crypto` and friends. Once you can say which layer a given operation lives in, most \"weird\" production behaviour becomes predictable: tail latency from a blocked loop, a threadpool that is quietly saturated, GC pauses, or `ERR_REQUIRE_ASYNC_MODULE` after a dependency upgrade.\n\nThe versions here are current as of November 2026: Node.js 26 is the Active LTS line, and 24 and 22 are in maintenance."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  JS[\"Your JavaScript + npm packages\"] --> CORE[\"Node core library<br/>fs, net, http, crypto (JS)\"]\n  CORE --> BIND[\"C++ bindings\"]\n  JS --> V8[\"V8: JIT compiler, heap, GC\"]\n  BIND --> V8\n  BIND --> LOOP[\"libuv event loop<br/>main thread\"]\n  LOOP --> KERNEL[\"Kernel readiness API<br/>epoll / kqueue / IOCP<br/>sockets, pipes, timers\"]\n  LOOP --> POOL[\"libuv threadpool<br/>default 4 threads<br/>fs, dns.lookup, crypto, zlib\"]\n  POOL -->|\"completion\"| LOOP\n  KERNEL -->|\"socket readable\"| LOOP",
+      "caption": "A Node.js process. Your code runs on one main thread inside V8. Network I/O goes to the kernel's readiness API (epoll/kqueue/IOCP) without extra threads. File system, dns.lookup, crypto and zlib work goes to libuv's threadpool. Results come back to the main thread as callbacks in loop phases."
+    },
+    {
+      "type": "analogy",
+      "title": "A Hotel With One Receptionist",
+      "content": "Think of a hotel with exactly **one receptionist** (the main thread). The receptionist never leaves the desk and only talks to one guest at a time. That is why the hotel is fast: no meetings, no hand-offs, and no two people arguing over the same booking (no locks).\n\nSome requests are a phone call. \"Tell me when room 12 is free\" goes to the building's sensor system (the kernel's epoll), which rings a bell when it is ready. Any number of these can be pending, and nobody stands around waiting. Other jobs need real hands: carrying luggage, fetching files from the basement archive. For those the hotel has **four porters** (the libuv threadpool). If eight guests want luggage carried, four wait, *and so does the guest who only wanted one small file from the archive*.\n\nAnd if a guest asks the receptionist to personally fill in a 400-page form (a synchronous CPU task), the whole lobby waits: nobody can check in, the phone rings unanswered, and the manager (your Kubernetes liveness probe) concludes the receptionist has died."
+    },
+    {
+      "type": "explanation",
+      "title": "The Three Layers and What \"Single-Threaded\" Really Means",
+      "content": "**V8** is Google's JavaScript engine. It parses and JIT-compiles your code (Ignition interpreter, then the Sparkplug, Maglev and TurboFan tiers for hot functions), runs it on the call stack, and owns the **JavaScript heap** and its garbage collector. V8 knows nothing about files, sockets or timers.\n\n**libuv** is a C library that provides the **event loop**, cross-platform non-blocking I/O, timers, child processes, signals and a **threadpool** for work the OS cannot do asynchronously.\n\n**Node's bindings and core library** connect them. When you call `fs.readFile`, JavaScript in `lib/fs.js` calls a C++ binding, which submits a libuv request. When libuv reports completion, the binding calls back into V8 to run your callback.\n\n\"Node is single-threaded\" means **your JavaScript runs on one thread**. The process itself has many: the main thread, the libuv threadpool (4 threads by default, created on first use), a few V8 platform threads for concurrent GC marking and background compilation (`--v8-pool-size`), plus optional inspector and worker threads. Run `ps -M <pid>` (macOS) or `ls /proc/<pid>/task` (Linux) on an idle server and you will usually see around ten threads.\n\nThe consequence for interviews: concurrency in Node is **cooperative**. Two requests never run JavaScript at the same instant, so you never need a mutex for a plain object. But each callback must finish quickly, because nothing can preempt it."
+    },
+    {
+      "type": "explanation",
+      "title": "Two Kinds of Async: Kernel Readiness vs the Threadpool",
+      "content": "libuv does async work in two very different ways, and knowing which is which explains most capacity problems.\n\n**1. Readiness-based I/O (no extra threads).** TCP and UDP sockets, pipes, TTYs, signals and child process I/O use the OS readiness API: **epoll** on Linux, **kqueue** on macOS/BSD, **IOCP** on Windows. libuv puts the file descriptors in non-blocking mode and asks the kernel \"tell me when any of these 10,000 sockets is readable\". One thread can wait on all of them, which is why a single Node process can hold tens of thousands of idle keep-alive or WebSocket connections.\n\n**2. The threadpool (blocking calls run elsewhere).** Some operations have no portable non-blocking API, so libuv runs the blocking call on a worker thread and notifies the loop when it finishes:\n- **all async `fs` APIs** (callback and `fs.promises`), except file watchers. Regular files are always \"ready\" to epoll, so readiness does not help. libuv has experimental io_uring support on Linux, but Node ships with it disabled by default.\n- **`dns.lookup()`**, which calls the blocking `getaddrinfo()`. This is what `http.get('http://api.example.com')` uses by default. `dns.resolve*()` uses the c-ares library over sockets and does **not** use the pool.\n- **async `crypto`**: `pbkdf2`, `scrypt`, `randomBytes`, `randomFill`, `generateKeyPair`. Native addons such as `bcrypt` usually submit their work to the same pool.\n- **async `zlib`**: gzip, deflate and brotli compression.\n\nThe pool is shared by **everything** in the process. A slow DNS server, a burst of password hashes or a big gzip job can delay unrelated file reads. They do not block the event loop; they wait for a free pool thread. In metrics this looks like \"event loop delay is fine, but some requests are slow\", which is a classic trap in production debugging."
+    },
+    {
+      "type": "explanation",
+      "title": "One Loop Iteration, Precisely",
+      "content": "Each turn of the libuv loop runs these phases in this order (libuv 1.45+, which ships in Node 20 and later):\n\n1. **pending callbacks** — I/O callbacks deferred from the previous iteration (for example some TCP connection errors).\n2. **idle, prepare** — internal hooks. Node uses them for bookkeeping, not your code.\n3. **poll** — compute a timeout, wait in epoll/kqueue for I/O, then run the I/O callbacks that are ready: socket data, completed threadpool jobs, incoming connections. There is a per-iteration limit so poll cannot starve the other phases.\n4. **check** — `setImmediate` callbacks. An immediate scheduled *during* this phase runs in the **next** iteration, so recursive `setImmediate` cannot starve I/O.\n5. **close callbacks** — `'close'` events of handles that were destroyed (`socket.destroy()`, `server.close()`).\n6. **timers** — expired `setTimeout`/`setInterval` callbacks.\n\nTwo details matter. First, since libuv 1.45 (Node 20) timers run **after** poll in each iteration. Before that they ran at the start. For compatibility libuv still runs expired timers once *before* entering the loop. Second, the **poll timeout** decides whether the process sleeps. It is 0 (do not block) if immediates are pending or handles are closing, the time until the nearest timer if there is one, and infinite if there are only open sockets. That is why an idle Node server uses ~0% CPU.\n\n**When does the process exit?** The loop keeps running while there are **referenced** handles or requests: a listening server, an open socket, a pending timer, an in-flight fs request. `timer.unref()` and `socket.unref()` tell libuv \"don't stay alive just for me\". This is useful for a metrics flush interval that should not keep a CLI running forever."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  START([\"process start: run main module, then expired timers once\"]) --> PEND[\"pending callbacks\"]\n  PEND --> PREP[\"idle / prepare (internal)\"]\n  PREP --> TO{\"setImmediate pending<br/>or handles closing?\"}\n  TO -->|\"yes: timeout 0\"| POLL[\"poll: wait for I/O, run I/O callbacks\"]\n  TO -->|\"no: wait until next timer\"| POLL\n  POLL --> CHECK[\"check: setImmediate callbacks\"]\n  CHECK --> CLOSE[\"close callbacks\"]\n  CLOSE --> TIMERS[\"timers: expired setTimeout / setInterval\"]\n  TIMERS --> ALIVE{\"any referenced handles<br/>or requests left?\"}\n  ALIVE -->|\"yes\"| PEND\n  ALIVE -->|\"no\"| EXIT([\"process exits: 'beforeExit', 'exit'\"])",
+      "caption": "One libuv loop iteration (Node 20+). Poll blocks only when nothing else is ready: its timeout is 0 if setImmediate callbacks are pending, otherwise the time until the nearest timer."
+    },
+    {
+      "type": "explanation",
+      "title": "Where process.nextTick and Microtasks Actually Run",
+      "content": "The microtask rules are not a libuv phase. They are a **Node.js convention around every call from C++ into JavaScript**. Each time a loop phase invokes a JS callback (a timer, an I/O completion, an immediate), Node runs `processTicksAndRejections()` when that callback returns:\n\n1. Drain the **`process.nextTick` queue** completely. Ticks added while draining run in the same pass.\n2. Run V8's **microtask queue** (promise reactions, `queueMicrotask`, `await` continuations) completely.\n3. If step 2 queued new ticks, go back to step 1. Stop only when both queues are empty.\n\nOnly then does libuv move on to the next callback in the phase. This \"after every callback\" behaviour dates from Node 11, which aligned Node with browsers. Before that, microtasks ran only between phases, so old blog posts show different orders.\n\nWhy does `nextTick` exist at all if Promises are there? It is older (2010), and core uses it to keep APIs **consistently asynchronous**. An `EventEmitter` created in a constructor can emit `'error'` on the next tick, after the caller had a chance to attach a listener. A function should never sometimes call back synchronously and sometimes asynchronously (the \"releasing Zalgo\" problem). Its danger is the flip side: a recursive `process.nextTick` (or a promise chain that never awaits I/O) **starves the loop**, because it never returns to libuv and poll never runs. The Node docs recommend `queueMicrotask` or `setImmediate` for new code.\n\nRecall from the earlier chapter: at the top level of an **ES module**, the module body itself runs as a microtask, so a Promise callback beats a `nextTick` there. Inside any callback, the order is always ticks first."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Example",
+      "code": "const fs = require('node:fs');\n\nfs.readFile(__filename, () => {\n  // We are inside a poll-phase (I/O) callback, so the order below is deterministic.\n  setTimeout(() => console.log('8  timeout (timers phase, after check)'), 0);\n\n  setImmediate(() => {\n    console.log('5  immediate A');\n    process.nextTick(() => console.log('6  nextTick queued by immediate A'));\n  });\n  setImmediate(() => console.log('7  immediate B'));\n\n  Promise.resolve().then(() => {\n    console.log('2  promise');\n    process.nextTick(() => console.log('4  nextTick queued by a promise'));\n  });\n  process.nextTick(() => {\n    console.log('1  nextTick');\n    Promise.resolve().then(() => console.log('3  promise queued by nextTick'));\n  });\n});\n\n// Output (CommonJS, Node 20+):\n// 1  nextTick\n// 2  promise\n// 3  promise queued by nextTick\n// 4  nextTick queued by a promise\n// 5  immediate A\n// 6  nextTick queued by immediate A\n// 7  immediate B\n// 8  timeout (timers phase, after check)",
+      "explanation": "The ticks-then-microtasks loop is visible in lines 1 to 4. The promise queued *by* a tick (3) runs before the tick queued *by* a promise (4), because Node drains each queue fully before switching. Line 6 shows that the drain happens after **every** immediate, not once per phase: the tick queued inside immediate A runs before immediate B starts. The timeout runs last because we were in poll, check comes next, and timers come at the end of the iteration. The order is deterministic only because everything starts inside an I/O callback."
+    },
+    {
+      "type": "explanation",
+      "title": "setImmediate vs setTimeout(fn, 0): When the Order Is Nondeterministic",
+      "content": "`setTimeout(fn, 0)` is really `setTimeout(fn, 1)`: Node clamps delays below 1 ms (and above 2^31−1 ms, with a `TimeoutOverflowWarning`) to 1 ms. Whether a 1 ms timer has expired depends on the wall clock, not on the loop.\n\n- **From the main module**: both are scheduled before the loop starts. libuv runs expired timers once before entering the loop. If startup took more than 1 ms since the `setTimeout` call, `timeout` prints first. If not, the loop goes to poll (timeout 0, because an immediate is pending), then check, and `immediate` prints first. **The result depends on machine speed and load**, so it is nondeterministic. On a fast laptop you may see the same order 100 times and a different one in CI.\n- **From an I/O callback** (poll phase): check always comes before the timers phase, so `setImmediate` **always** wins.\n- **From a `setImmediate` callback**: the timer may fire in the timers phase at the end of this iteration, if 1 ms has passed. The new immediate waits for the next check phase, so again it depends on timing.\n\nPractical rules: use `setImmediate` to **yield to the loop** (let I/O run, then continue). Use `setTimeout` only when you mean wall-clock time. Never let a test depend on the relative order of the two. And remember that timers are a *minimum* delay: a 10 ms timer on a loop that is blocked for 400 ms fires after 400 ms."
+    },
+    {
+      "type": "explanation",
+      "title": "The libuv Threadpool in Practice",
+      "content": "**Size.** The default is **4 threads**. `UV_THREADPOOL_SIZE` sets it, up to libuv's maximum of 1024. Set it **in the environment when the process starts** (`UV_THREADPOOL_SIZE=16 node server.js`, or in the Dockerfile/K8s env). Assigning `process.env.UV_THREADPOOL_SIZE` inside your code is not guaranteed to work, because the pool may already exist. Worker threads (`worker_threads`) share the same pool.\n\n**Sizing.** The pool runs mostly *blocking* work. For disk and DNS waits, more threads than cores is fine. For CPU work (pbkdf2, scrypt, zlib), threads beyond the core count only time-slice the same CPUs. A common starting point for an API server that hashes passwords or compresses responses is pool size ≈ number of cores, but measure. In a container limited to 2 CPUs, 64 pool threads just add context switches.\n\n**The DNS trap.** Every outgoing HTTP request to a hostname, without a keep-alive connection, runs `dns.lookup` on the pool. If the resolver is slow (a 5 s timeout on a misconfigured `/etc/resolv.conf` or a flooded CoreDNS), four slow lookups occupy the whole pool, and your file reads and password hashes freeze too. Mitigations: **keep-alive agents** (reuse connections, so no lookup per request; the default global agent has keep-alive on since Node 19), a DNS cache (for example `cacheable-lookup`), or a custom `lookup` that uses `dns.resolve4`.\n\n**Not in the pool:** network I/O, timers, and synchronous APIs. `fs.readFileSync`, `crypto.pbkdf2Sync` and `zlib.gzipSync` run **on the main thread** and block the loop for their whole duration."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  MAIN[\"Main thread<br/>submits work requests\"] --> Q[\"libuv work queue (FIFO)\"]\n  Q --> T1[\"thread 1: pbkdf2 #1\"]\n  Q --> T2[\"thread 2: pbkdf2 #2\"]\n  Q --> T3[\"thread 3: pbkdf2 #3\"]\n  Q --> T4[\"thread 4: pbkdf2 #4\"]\n  WAIT[\"still queued:<br/>pbkdf2 #5..#8, fs open, dns.lookup\"] -.->|\"waits for a free thread\"| Q\n  T1 -->|\"done: callback runs in poll\"| MAIN",
+      "caption": "The threadpool is one shared FIFO queue. When four long hashes occupy all threads, a 1 ms file read waits behind them even though the event loop itself is idle."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Example",
+      "code": "// Run twice:  node threadpool-saturation.js\n//             UV_THREADPOOL_SIZE=16 node threadpool-saturation.js\nconst crypto = require('node:crypto');\nconst fs = require('node:fs');\n\nconst start = performance.now();\nconst ms = () => Math.round(performance.now() - start);\nconst size = process.env.UV_THREADPOOL_SIZE || 4;\n\n// 8 CPU-heavy hashes compete for the libuv threadpool...\nfor (let i = 1; i <= 8; i++) {\n  crypto.pbkdf2('secret', 'salt', 300_000, 64, 'sha512', () => {\n    console.log(`pbkdf2 #${i} done at ${ms()} ms`);\n  });\n}\n// ...and so does this tiny, unrelated file read.\nfs.readFile(__filename, () => console.log(`fs.readFile done at ${ms()} ms`));\n\nconsole.log(`pool size ${size}: all work queued at ${ms()} ms`);\n\n// Typical shape with the default pool of 4 (numbers depend on the CPU; order inside a wave varies):\n//   pbkdf2 #1..#4 finish together (~T ms), #5..#8 together (~2T ms).\n//   fs.readFile finishes around 2T: it is several pool jobs (open, fstat, read, close),\n//   and each one queues behind whatever hashes are waiting for a thread.\n// With UV_THREADPOOL_SIZE=16 all eight hashes run at once and fs.readFile completes\n// in a few ms, because it never waits for a thread. The hashes themselves get faster\n// only if there are spare CPU cores: a bigger pool adds threads, not CPUs.",
+      "explanation": "Run it on your own machine with both pool sizes. The two-wave shape with 4 threads is the signature of pool saturation. In production it appears as fs or DNS latency that grows with password-hashing or compression traffic, while event loop delay stays low. Note what a bigger pool does and does not fix: queueing goes away, but CPU-bound hashes still compete for the same cores. If hashing is the real bottleneck, you need more cores or more processes, not more threads."
+    },
+    {
+      "type": "explanation",
+      "title": "Blocking the Event Loop: Causes, Symptoms, Detection",
+      "content": "Anything that keeps a callback running long blocks **every** connection in the process. Common culprits in real services:\n- **`JSON.parse`/`JSON.stringify` on big payloads.** Parsing ~100 MB takes on the order of a second. Watch for \"export all orders as JSON\" endpoints.\n- **Regular expressions with catastrophic backtracking (ReDoS).** For example `/^(a+)+$/` on a long non-matching string, or naive email/URL validators applied to user input.\n- **Sync APIs on hot paths**: `fs.*Sync`, `crypto.*Sync`, `zlib.*Sync`, `child_process.execSync`.\n- **CPU work in JS**: sorting or grouping 1M rows in memory, image or PDF processing, template rendering of huge pages, `bcryptjs` (pure-JS bcrypt).\n- **Unbounded microtask chains** that never yield, as described above.\n\n**Symptoms**: p99 latency of *all* endpoints rises together, timers fire late, health checks time out and the orchestrator restarts pods that are \"fine\", and WebSocket heartbeats drop.\n\n**Detection**, from cheapest to deepest:\n1. `perf_hooks.monitorEventLoopDelay()`: a histogram of how late a sampling timer fires. Export p99 and max to your metrics.\n2. `performance.eventLoopUtilization()` (ELU): the fraction of time the loop was busy rather than idle in poll. ELU near 1 means CPU-bound. It is a better autoscaling signal than CPU% for Node.\n3. `node --trace-sync-io` warns on sync I/O after the first tick. `node --cpu-prof` writes a `.cpuprofile` that you open in Chrome DevTools, and flame graphs (0x, Clinic.js) show which function holds the loop.\n\n**Fixes**: move CPU work to `worker_threads` or a separate service (see the Concurrency & Scaling chapter), break long loops into chunks that yield with `setImmediate`, stream instead of buffering (see the Streams chapter), cap request body sizes, and use safe regexes (RE2, or validate length first)."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Example",
+      "code": "const { monitorEventLoopDelay, performance } = require('node:perf_hooks');\n\nconst h = monitorEventLoopDelay({ resolution: 10 }); // sample every 10 ms\nh.enable();\n\n// A healthy loop: a timer that should tick every 100 ms.\nlet last = performance.now();\nconst ticker = setInterval(() => {\n  const now = performance.now();\n  console.log(`tick after ${Math.round(now - last)} ms`);\n  last = now;\n}, 100);\n\n// At 250 ms, something does 400 ms of synchronous work (think JSON.parse of a\n// 100 MB body, a catastrophic regex, or a sync bcrypt hash).\nsetTimeout(() => {\n  const end = Date.now() + 400;\n  while (Date.now() < end) {} // nothing else can run during this\n}, 250);\n\nsetTimeout(() => {\n  clearInterval(ticker);\n  h.disable();\n  const toMs = (ns) => Math.round(ns / 1e6);\n  console.log(`loop delay p50=${toMs(h.percentile(50))} ms  p99=${toMs(h.percentile(99))} ms  max=${toMs(h.max)} ms`);\n  console.log(`event loop utilization: ${performance.eventLoopUtilization().utilization.toFixed(2)}`);\n}, 1000);\n\n// Typical output:\n// tick after 102 ms\n// tick after 99 ms\n// tick after 450 ms   <- due at 300 ms, but the loop was busy from 250 to 650 ms\n// tick after 100 ms   (and so on)\n// loop delay p50=11 ms  p99=13 ms  max=406 ms\n// event loop utilization: 0.40\n// The reported delay includes the 10 ms sampling interval, so p50 ~ 10-11 ms is \"healthy\".\n// Note p99 hides one 400 ms stall among ~100 samples: alert on max (or p99.9) too.",
+      "explanation": "This is the minimal event-loop health check every Node service should export. The interval timer shows the stall directly: a tick due at 300 ms ran at 650 ms. The histogram's **max** catches the single 400 ms stall that p99 hides. ELU of 0.40 means the loop was busy 40% of the second, which here is almost entirely the busy-wait. In production, wire these into Prometheus or OpenTelemetry metrics and alert when max delay stays above ~100 ms."
+    },
+    {
+      "type": "explanation",
+      "title": "V8 Heap and Garbage Collection",
+      "content": "V8 uses a **generational** heap, based on the observation that most objects die young (request-scoped objects, temporary strings, closures):\n\n- **Young generation (new space)**: two equal **semi-spaces**. New objects are bump-allocated, which is extremely cheap. When the space fills, the **Scavenger** (a minor GC) copies the live objects to the other semi-space and drops the rest. Its cost is proportional to *survivors*, not garbage, so it is fast (typically ~1 ms or less) and runs in parallel on helper threads, but it is still a stop-the-world pause. Objects that survive two scavenges are **promoted** to old space.\n- **Old generation (old space)**: long-lived objects such as caches, module state and connection pools. It is collected by **Mark-Sweep-Compact** (major GC). Modern V8 (the Orinoco project) does most marking **concurrently** on background threads and incrementally, sweeps lazily, and compacts in parallel. The main-thread pause is then usually a few ms rather than hundreds.\n- **Large object space** holds big objects that are never moved. **Buffers and ArrayBuffers store their bytes outside the V8 heap** (counted as `external`/`arrayBuffers` in `process.memoryUsage()`), so RSS can be much larger than `heapUsed`.\n\n**Heap limit.** Without a flag, the default heap limit is derived from available memory: about 4 GB on a 16 GB laptop, and inside a container Node reads the cgroup limit and uses roughly half of it, up to a version-dependent cap of a few GB. That wastes headroom on small pods and changes between versions, so in containers set `--max-old-space-size` (MiB) explicitly, to about **75% of the container memory limit**, leaving room for Buffers, native memory, thread stacks and the code cache. If you set it above the container limit, the kernel's OOM killer `SIGKILL`s the process (exit code 137) with no JS stack trace. If you set it too low, you get the V8 error `FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory`. Newer releases also accept `--max-old-space-size-percentage`.\n\n```bash\nnode --max-old-space-size=768 server.js        # 1 GiB container: ~75% for the JS heap\nnode --max-semi-space-size=64 server.js        # bigger young gen: fewer scavenges for allocation-heavy APIs\nnode --trace-gc server.js                      # one line per GC: type, heap before -> after, pause ms\nnode --heapsnapshot-near-heap-limit=2 server.js  # write heap snapshots just before an OOM\n```\n\nWhen the heap approaches its limit, V8 runs major GCs back to back and frees almost nothing. Latency climbs for minutes **before** the crash, and that \"GC death spiral\" is often the first visible symptom of a leak. Finding the leak (heap snapshots, comparing retainers) is covered in the Debugging Node.js in Production chapter."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  NEW[\"new object\"] --> YG[\"Young gen: semi-space A<br/>bump allocation\"]\n  YG -->|\"space full: Scavenge<br/>copy survivors\"| YG2[\"semi-space B\"]\n  YG2 -->|\"survived 2 scavenges\"| OG[\"Old gen<br/>caches, pools, module state\"]\n  YG -->|\"dead\"| FREE1[\"reclaimed for free\"]\n  OG -->|\"Mark-Sweep-Compact<br/>mostly concurrent\"| FREE2[\"reclaimed\"]\n  OG -->|\"near --max-old-space-size\"| OOM[\"GC thrash, then<br/>heap out of memory\"]\n  BUF[\"Buffer / ArrayBuffer bytes\"] --> EXT[\"external memory<br/>outside the V8 heap, counts in RSS\"]",
+      "caption": "V8's generational heap. Most objects die in the young generation and cost almost nothing. Survivors are promoted, and leaks always show up as old-space growth that major GCs cannot reclaim."
+    },
+    {
+      "type": "explanation",
+      "title": "Module Systems: CommonJS vs ES Modules",
+      "content": "Node has two module systems, and interviewers like the differences because they explain real upgrade pain.\n\n| | CommonJS (`require`) | ES modules (`import`) |\n|---|---|---|\n| Loading | synchronous, evaluated on first `require` | parse → link → evaluate, can be async |\n| Exports | a plain object (`module.exports`), copied at require time | **live bindings**: importers see updated values |\n| Top-level `await` | no | yes |\n| Resolution | extensions and `index.js` optional | full relative paths with extension |\n| Globals | `__dirname`, `__filename`, `require` | `import.meta.dirname`, `import.meta.filename`, `import.meta.url` |\n| File is ESM when | `.cjs`, or `.js` without `\"type\": \"module\"` | `.mjs`, or `.js` under `\"type\": \"module\"` |\n\n**Interop:**\n- **ESM importing CJS** has always worked. The default import is `module.exports`, and named imports work when Node can statically detect them (`exports.x = …` patterns).\n- **CJS requiring ESM** (`require(esm)`) used to throw `ERR_REQUIRE_ESM`, which forced `await import()` everywhere. It is now **enabled by default** (unflagged in 22.12 and 20.19, no warning since 22.13/23.5) and was **marked stable in 25.4**. The one limit: the ESM graph must be **synchronous**. If any module in it uses top-level `await`, `require` throws `ERR_REQUIRE_ASYNC_MODULE` and you must use `import()`. This is why many libraries can now ship ESM-only.\n- **Dual packages** publish both builds through `\"exports\"` conditions (`\"import\"`/`\"require\"`). They risk the **dual package hazard**: the CJS and ESM copies are two separate module instances, so `instanceof` checks and singletons break if both get loaded.\n\nNode also runs TypeScript files directly by **type stripping**: it is on by default since 23.6/22.18 and stable since 25.2/24.12. It only erases types, so `enum`s and other TS-only runtime syntax need a flag or a build step."
+    },
+    {
+      "type": "code_concept",
+      "language": "javascript",
+      "label": "Concept",
+      "code": "// ---- math.mjs (ESM) ----\nexport const add = (a, b) => a + b;\nexport default function mul(a, b) { return a * b; }\n\n// ---- config.mjs (ESM with top-level await) ----\nconst res = await Promise.resolve({ port: 3000 }); // top-level await\nexport default res;\n\n// ---- legacy.cjs (CommonJS) ----\nexports.hello = (n) => `hi ${n}`;\nmodule.exports.version = '1.0';\n\n// ---- app.cjs: CommonJS consuming ESM ----\nconst math = require('./math.mjs');           // require(esm): sync, no flag on 20.19+/22.12+\nconsole.log(math.add(2, 3), math.default(2, 3)); // 5 6  (you get the namespace object)\ntry {\n  require('./config.mjs');                    // ESM with top-level await\n} catch (e) {\n  console.log(e.code);                        // ERR_REQUIRE_ASYNC_MODULE\n}\nimport('./config.mjs').then((m) => console.log(m.default.port)); // 3000\n\n// ---- app.mjs: ESM consuming CommonJS ----\nimport legacy, { hello } from './legacy.cjs'; // named import works: static analysis of exports.x\nconsole.log(hello('esm'), legacy.version);     // hi esm 1.0\nconsole.log(typeof require, import.meta.dirname !== undefined); // undefined true\n\n// Run: node app.cjs && node app.mjs   (Node 20.19+ / 22.12+ / 24 / 26)",
+      "explanation": "The four interop facts to know cold: `require(esm)` returns the **module namespace** (named exports plus `default`), it fails with `ERR_REQUIRE_ASYNC_MODULE` only when top-level `await` is involved, ESM can import CJS including detectable named exports, and ESM has no `require`/`__dirname`. Use `import.meta.dirname` (Node 20.11+) or `createRequire(import.meta.url)` when you need them."
+    },
+    {
+      "type": "explanation",
+      "title": "Node.js Versions in Late 2026",
+      "content": "Node publishes a release schedule (github.com/nodejs/Release). As of November 2026:\n\n| Line | Codename | Status | End of life |\n|---|---|---|---|\n| **26** | Lithium | **Active LTS** since 2026-10-28 | 2029-04-30 |\n| **24** | Krypton | Maintenance LTS since 2026-10-20 | 2028-04-30 |\n| **22** | Jod | Maintenance LTS | 2027-04-30 |\n| 20 | Iron | **end of life** since 2026-04-30 | — |\n\nThe schedule itself is changing. Node 26 is the last line under the old \"two majors a year, even numbers become LTS\" model. From **Node 27**, there is **one major per year**: an alpha channel opens in October, the release ships in April, and *every* major becomes LTS in October (Node 27: April 2027, LTS October 2027). Version numbers will line up with the release year.\n\nWhat to say in an interview: production should run an **Active or Maintenance LTS** line (today 26, or 24 for conservative shops), upgrade on a schedule before EOL (Node 20 services are now unsupported), and test upgrades for V8 and OpenSSL changes. Features worth naming: `require(esm)` and TypeScript type stripping (both recently marked stable), the built-in test runner (`node --test`), the `fetch` and `WebSocket` globals, `--watch`, and `--env-file`."
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "content": "**Runtime mistakes that show up in code reviews and incidents:**\n- **\"It's async, so it won't block.\"** `fs.readFileSync`, `JSON.parse` of a huge body and `crypto.pbkdf2Sync` all run on the main thread. Wrapping CPU work in a Promise does not move it off the loop.\n- **Raising `UV_THREADPOOL_SIZE` from inside the app.** Set it in the environment at startup. It doesn't add CPU, it only removes queueing.\n- **Assuming DNS is free.** Without keep-alive, every outgoing request calls `dns.lookup` on the pool, and a slow resolver stalls fs and crypto too.\n- **Recursive `process.nextTick` or endless promise chains**, which starve I/O. Use `setImmediate` to yield.\n- **`--max-old-space-size` larger than the container.** The OOM killer sends SIGKILL with no stack trace. Keep it around 75% of the memory limit.\n- **Testing `setTimeout(0)` vs `setImmediate` order** from the main module. It is nondeterministic."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "**\"Is Node.js single-threaded?\"** A mid-level answer: \"Yes, it uses an event loop.\" A senior answer: \"*JavaScript execution* is single-threaded per isolate. The process has a libuv threadpool (4 by default) for fs, dns.lookup, crypto and zlib, V8 background threads for GC and compilation, and kernel-level async for sockets. Concurrency is cooperative, so one slow callback delays everyone.\"\n\n**\"Walk me through the event loop phases.\"** Name timers, pending, poll, check and close. Explain that poll blocks only when nothing is ready, and that nextTick and then microtasks drain after *every* callback. Bonus points: since Node 20 (libuv 1.45) timers run after poll, which is why `setImmediate` wins inside I/O callbacks.\n\n**\"Our API gets slow when many users log in at once, but CPU is only 40% and event loop delay is fine. Why?\"** This is threadpool saturation: bcrypt/scrypt jobs queue for 4 threads, and fs and DNS work queues behind them. Fix: right-size `UV_THREADPOOL_SIZE` to the cores, move hashing to a worker pool, or scale out. Prove it with a test like the pbkdf2 one.\n\n**\"How would you detect and prevent event loop blocking?\"** Name `monitorEventLoopDelay` and ELU as metrics, `--cpu-prof` and flame graphs to find the culprit, then the fixes: workers, chunking, streaming, ReDoS-safe regexes, body limits.\n\n**\"A pod is OOMKilled. What do you check?\"** Compare `heapUsed` vs RSS (Buffers live outside the heap), check `--max-old-space-size` against the container limit, look for GC thrash in `--trace-gc`, and take heap snapshots near the limit.\n\n**\"Can CommonJS code use an ESM-only package?\"** Yes on Node 20.19+/22.12+, via `require(esm)`, unless the package uses top-level await. Otherwise use `await import()`. Mention the dual package hazard."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "Node = **V8** (JS execution, heap, GC) + **libuv** (event loop, threadpool, OS I/O) + **C++ bindings**. Your JS runs on one thread, but the process has many.",
+        "**Sockets use kernel readiness** (epoll/kqueue/IOCP) with no extra threads. **fs, `dns.lookup`, async crypto and zlib use the threadpool** (default 4, `UV_THREADPOOL_SIZE` at startup, max 1024). `dns.resolve*` does not.",
+        "Loop phases: **pending → poll → check (`setImmediate`) → close → timers**. Since Node 20 / libuv 1.45 timers run after poll, plus once before the loop starts.",
+        "After **every** JS callback, Node drains `process.nextTick` fully, then microtasks fully, and repeats until both are empty. Recursive nextTick starves I/O, while recursive `setImmediate` does not.",
+        "`setTimeout(fn, 0)` is 1 ms. Its order against `setImmediate` is **nondeterministic from the main module**, but **`setImmediate` always wins inside an I/O callback**.",
+        "A saturated threadpool shows up as slow fs/DNS/crypto while event loop delay looks fine. A blocked loop shows up as *everything* slow. Measure with `monitorEventLoopDelay` (watch max) and ELU.",
+        "V8 GC is generational: cheap **scavenges** in the young generation, mostly concurrent **mark-compact** in the old generation. Buffers live outside the heap. Set `--max-old-space-size` to ~75% of the container limit.",
+        "`require(esm)` is on by default (22.12+/20.19+) and stable since 25.4. It fails only for ESM graphs with **top-level await** (`ERR_REQUIRE_ASYNC_MODULE`).",
+        "Versions (Nov 2026): **26 Active LTS**, 24 and 22 Maintenance, 20 EOL. From Node 27 there is one major per year and every release becomes LTS."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Which of these operations does NOT use the libuv threadpool?",
+      "type": "mcq",
+      "options": [
+        "`fs.promises.readFile('a.txt')`",
+        "`dns.lookup('api.example.com')`",
+        "Reading data from an open TCP socket",
+        "`crypto.scrypt(password, salt, 64, cb)`"
+      ],
+      "correct": 2,
+      "explanation": "Sockets are non-blocking file descriptors watched by epoll/kqueue/IOCP, so no pool thread is needed. Async fs, dns.lookup (blocking getaddrinfo) and async crypto all run on the threadpool."
+    },
+    {
+      "id": "q2",
+      "question": "A CommonJS service runs `setTimeout(() => log('T'), 0); setImmediate(() => log('I'));` at the top level of its main file. What is guaranteed?",
+      "type": "mcq",
+      "options": [
+        "The order can differ between runs, depending on how fast the process reached the loop",
+        "T always prints before I",
+        "I always prints before T",
+        "Neither runs until an I/O event arrives"
+      ],
+      "correct": 0,
+      "explanation": "From the main module, the 1 ms timer may or may not have expired when libuv first checks timers, so the order depends on timing. Only inside an I/O callback is setImmediate guaranteed to run first."
+    },
+    {
+      "id": "q3",
+      "question": "Inside an `fs.readFile` callback you schedule a nextTick, a resolved-promise `.then`, a `setImmediate` and a `setTimeout(fn, 0)`. What order do they run in?",
+      "type": "mcq",
+      "options": [
+        "nextTick, promise, setImmediate, setTimeout",
+        "promise, nextTick, setTimeout, setImmediate",
+        "nextTick, promise, setTimeout, setImmediate",
+        "setImmediate, nextTick, promise, setTimeout"
+      ],
+      "correct": 0,
+      "explanation": "When the callback returns, Node drains the nextTick queue and then the microtask queue. The loop then continues from poll to check (setImmediate) and only later reaches the timers phase."
+    },
+    {
+      "id": "q4",
+      "question": "During a login spike, password hashing with `bcrypt` slows down unrelated `fs.readFile` calls, but event loop delay stays low. What is the most likely cause?",
+      "type": "mcq",
+      "options": [
+        "The event loop is blocked by bcrypt",
+        "V8 garbage collection pauses",
+        "The shared libuv threadpool is saturated, so fs jobs queue behind the hashes",
+        "epoll cannot watch files"
+      ],
+      "correct": 2,
+      "explanation": "The bcrypt addon runs its work on the libuv threadpool, which fs also uses. With 4 threads busy, the file read waits for a free thread. The loop itself is not blocked, which is why loop delay looks healthy."
+    },
+    {
+      "id": "q5",
+      "question": "What is the correct way to give a Node process a threadpool of 16 threads?",
+      "type": "mcq",
+      "options": [
+        "Call `process.env.UV_THREADPOOL_SIZE = 16` at the end of your server file",
+        "Start the process with the environment variable `UV_THREADPOOL_SIZE=16`",
+        "Pass `--max-old-space-size=16`",
+        "Spawn 16 worker_threads, each with its own pool"
+      ],
+      "correct": 1,
+      "explanation": "The pool is created when the runtime first needs it. Setting the variable in the environment at launch is the documented method. Setting it from inside the process is not guaranteed to work, and worker threads share the same pool."
+    },
+    {
+      "id": "q6",
+      "question": "Why can recursive `process.nextTick` calls freeze a server while recursive `setImmediate` calls cannot?",
+      "type": "mcq",
+      "options": [
+        "nextTick callbacks run on a separate thread",
+        "setImmediate has a hard limit of 1000 callbacks",
+        "nextTick is deprecated and leaks memory",
+        "The nextTick queue is drained completely before the loop continues, so I/O never gets a turn, while an immediate scheduled during the check phase waits for the next iteration"
+      ],
+      "correct": 3,
+      "explanation": "Node keeps draining ticks (and microtasks) until both queues are empty before returning to libuv. Immediates added during check are deferred to the next iteration, so poll still runs in between."
+    },
+    {
+      "id": "q7",
+      "question": "A service runs in a container with a 1 GiB memory limit. Which setting is most sensible?",
+      "type": "mcq",
+      "options": [
+        "`--max-old-space-size=4096`, so the heap never fills",
+        "`--max-old-space-size=768`, leaving headroom for Buffers, native memory and stacks",
+        "`--max-old-space-size=1024`, to match the limit exactly",
+        "`UV_THREADPOOL_SIZE=768`, so allocations happen off the main thread"
+      ],
+      "correct": 1,
+      "explanation": "Buffers and native allocations live outside the V8 heap but count toward RSS. A heap limit at or above the container limit gets the process SIGKILLed by the OOM killer. The default (about half the cgroup limit) leaves memory unused. About 75% is the usual starting point."
+    },
+    {
+      "id": "q8",
+      "question": "In V8's generational GC, what happens to most short-lived request objects?",
+      "type": "mcq",
+      "options": [
+        "They are promoted to old space and collected by mark-compact",
+        "They die in the young generation, and the scavenger reclaims them cheaply because its cost depends on survivors",
+        "They are reference-counted and freed immediately",
+        "They are stored outside the heap like Buffers"
+      ],
+      "correct": 1,
+      "explanation": "The Scavenger copies only the live objects between semi-spaces, so dead young objects cost almost nothing. Only objects that survive two scavenges are promoted to old space."
+    },
+    {
+      "id": "q9",
+      "question": "A CommonJS app on Node 22.12+ calls `require('esm-only-lib')`, and it throws `ERR_REQUIRE_ASYNC_MODULE`. Why?",
+      "type": "mcq",
+      "options": [
+        "require(esm) is still behind a flag on Node 22",
+        "The package is missing a `main` field",
+        "CommonJS can never load ES modules",
+        "The ESM graph contains top-level await, which a synchronous `require` cannot wait for"
+      ],
+      "correct": 3,
+      "explanation": "require(esm) is enabled by default since 22.12 and 20.19, but only for synchronous module graphs. With top-level await, use `await import()` instead."
+    },
+    {
+      "id": "q10",
+      "question": "Which Node.js line should a new production service target in November 2026?",
+      "type": "mcq",
+      "options": [
+        "Node 20, because it has the longest track record",
+        "Node 25, because it is the newest",
+        "Node 26, the Active LTS line",
+        "Node 27, because every release is now LTS"
+      ],
+      "correct": 2,
+      "explanation": "Node 26 entered Active LTS on 2026-10-28 and is supported until April 2029. Node 20 reached EOL in April 2026, 25 was a short-lived odd release, and 27 is only in alpha until its April 2027 release."
+    }
+  ]
+}

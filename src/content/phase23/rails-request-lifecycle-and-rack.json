@@ -1,0 +1,293 @@
+{
+  "id": "phase23_rails-request-lifecycle-and-rack",
+  "title": "Rails Request Lifecycle & Rack",
+  "phase": 23,
+  "week": 66,
+  "icon": "code",
+  "tagline": "Follow one HTTP request from the socket through Puma, Rack middleware, the router and a controller, and back out as a response.",
+  "readTime": "~24 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "\"Walk me through what happens when a request hits a Rails app\" is one of the most common Rails interview openers, because the answer shows whether you have only written controllers or actually understand the machine around them. A strong answer names every layer, says what each one is responsible for, and knows where to hook in when something has to change: authentication, rate limiting, request tracing, a slow endpoint, a thread-safety bug.\n\nUnder every Rails app sits **Rack**, a tiny contract: an object with a `call(env)` method that returns `[status, headers, body]`. Puma speaks Rack, every middleware speaks Rack, the router is a Rack app, and even a single controller action can be turned into a Rack endpoint. Once you see that, the whole stack is just nested `call`s.\n\nThis chapter follows one request end to end:\n- **Rack**: the interface, and how to write a middleware with nothing but plain Ruby,\n- **Puma**: workers, threads, and why the database pool size has to match,\n- the **middleware stack** (`bin/rails middleware`) and what each important layer does,\n- the **router**, **controller callbacks**, **strong parameters** (including Rails 8's `params.expect`) and rendering,\n- **concerns**, **Zeitwerk** autoloading and **eager loading** in production,\n- the **boot process** and initializers, **API-only** apps, and **request IDs** for logging and tracing.\n\nVersions: Rails 8.1 is the current release line (8.1.4.x in November 2026), on Rack 3.x and Puma. Code is idiomatic Rails 8. SQL and database theory live in the phase 7 chapters. This one is about the HTTP side of Rails."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  C[\"Client\"] --> P[\"Proxy / LB: Nginx, Thruster, ALB\"]\n  P --> PU[\"Puma worker thread\"]\n  PU --> MW[\"Rack middleware stack\"]\n  MW --> R[\"Router: config/routes.rb\"]\n  R --> CT[\"Controller instance\"]\n  CT --> CB[\"before_action / around_action\"]\n  CB --> A[\"Action method\"]\n  A --> RE[\"render / redirect_to / head\"]\n  RE --> RS[\"Rack triplet: status, headers, body\"]\n  RS -->|\"unwinds back up\"| MW\n  MW --> PU\n  PU --> C",
+      "caption": "The request path. Every box from Puma down is a Rack call: Puma calls the outermost middleware, each middleware calls the next, the router is the last Rack app, and the response travels back up through the same middleware in reverse order."
+    },
+    {
+      "type": "analogy",
+      "title": "The Office Building Mailroom",
+      "content": "Think of a Rails app as an office building receiving letters. **Puma** is the loading dock: it accepts deliveries and hands each one to a free clerk (a thread). The letter then passes a row of desks, the **middleware**: security checks the address is really this building (HostAuthorization), someone stamps a tracking number on the envelope (RequestId), someone writes it into the logbook (Logger), someone opens the session folder that came with it (Cookies, Session). Each desk can pass the letter on, add something to it, or send it straight back (\"wrong building\").\n\nThe **router** is the reception directory: \"invoices go to Accounts, room 3\". The **controller** is the department that does the work: before acting, it checks your badge (`before_action`), only accepts the fields on its own form (strong parameters), and finally writes a reply (`render`). The reply goes back past the same desks in reverse order, and some of them add to it on the way out (an ETag stamp, a timing header, a cookie)."
+    },
+    {
+      "type": "explanation",
+      "title": "Rack: The Contract Under Everything",
+      "content": "Rack (2007) solved a combinatorial problem: N Ruby web servers × M frameworks. Instead of every framework writing an adapter for every server, both sides agree on one interface:\n\n- The app is any object that responds to **`call(env)`**.\n- `env` is a **Hash** describing the request: CGI-style keys such as `REQUEST_METHOD`, `PATH_INFO`, `QUERY_STRING`, `SERVER_NAME`, request headers as `HTTP_*` (`HTTP_AUTHORIZATION`, `HTTP_X_REQUEST_ID`), plus Rack keys such as `rack.input` (the body stream) and `rack.url_scheme`. Middleware and frameworks add their own keys (`action_dispatch.request_id`, `rack.session`).\n- The return value is a three-element array **`[status, headers, body]`**: an Integer status, a Hash of headers, and a body that responds to `each` and yields Strings (an Array of strings is the simplest valid body).\n\n**Rack 3** (2022, supported since Rails 7.1) tightened the spec: response header names must be **lowercase** (`content-type`, not `Content-Type`), header values may be Arrays for multi-value headers, and streaming bodies may respond to `call(stream)` instead of `each`. If a middleware replaces the body, it must call `close` on the original (use `Rack::BodyProxy`) so resources such as database connections or file handles are released.\n\nA **middleware** is just a Rack app that wraps another Rack app: it receives the next app in `initialize(app)`, and its `call(env)` can inspect or modify `env`, call `@app.call(env)`, modify the response on the way out, or **short-circuit** by returning a response without calling the inner app at all (a rate limiter returning 429, a health check returning 200). Because each layer only knows the next one, layers compose like an onion."
+    },
+    {
+      "type": "code_concept",
+      "language": "ruby",
+      "label": "Pure Rack",
+      "code": "# A complete Rack app and middleware in plain Ruby (no gems needed to run the classes).\nclass App\n  def call(env)\n    body = \"Hello from #{env[\"REQUEST_METHOD\"]} #{env[\"PATH_INFO\"]}\\n\"\n    [200, { \"content-type\" => \"text/plain\" }, [body]]   # Rack 3: lowercase header names\n  end\nend\n\nclass Timing\n  def initialize(app)   # built ONCE at boot, then shared by every thread\n    @app = app\n  end\n\n  def call(env)         # called for EVERY request: keep per-request state in locals\n    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)\n    status, headers, body = @app.call(env)\n    ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round(1)\n    headers[\"server-timing\"] = \"app;dur=#{ms}\"\n    [status, headers, body]\n  end\nend\n\n# No server needed: a Rack app is just an object you call with a Hash.\napp = Timing.new(App.new)\nstatus, headers, body = app.call(\"REQUEST_METHOD\" => \"GET\", \"PATH_INFO\" => \"/hi\")\np status          # => 200\np headers.keys    # => [\"content-type\", \"server-timing\"]\nbody.each { |chunk| print chunk }   # => Hello from GET /hi\n\n# In a config.ru, the same thing served by Puma (needs the rack gem):\n#   use Timing\n#   run App.new",
+      "explanation": "This runs as-is with `ruby` (2.7+). The output in the comments is real. Two details matter in interviews. First, the middleware object is created once and reused for every request on every thread, so anything stored in an instance variable during `call` is shared state and a race condition. Second, the timing here measures only until the inner app *returns* the body. If the body streams lazily, the work done while Puma iterates it is not counted."
+    },
+    {
+      "type": "explanation",
+      "title": "Puma: Workers, Threads and the Connection Pool",
+      "content": "**Puma** is the default Rails web server. It accepts TCP connections, parses HTTP, builds the `env` Hash and calls the Rack app. Its concurrency has two dimensions:\n\n- **Threads** per process: each thread serves one request at a time. Rails 7.2+ generates `config/puma.rb` with `threads_count = ENV.fetch(\"RAILS_MAX_THREADS\", 3)` (it used to be 5). Threads help because most request time is I/O (database, Redis, HTTP calls) and Ruby releases the GVL while waiting on I/O. CPU-bound Ruby code does not run in parallel across threads in one process (see the Ruby concurrency chapter).\n- **Workers** (cluster mode): forked OS processes, set with `WEB_CONCURRENCY` (`auto` = one per CPU). Each has its own GVL, so workers give real CPU parallelism at the cost of memory. With `preload_app!`, the app is loaded once in the parent and then forked, so workers share memory pages via copy-on-write until they write to them.\n\nCapacity is roughly **workers × threads** concurrent requests per machine. Two sizing rules come up again and again:\n1. **The Active Record connection pool must be ≥ Puma threads** in each process (`pool: <%= ENV.fetch(\"RAILS_MAX_THREADS\") { 5 } %>` in `database.yml`). Otherwise threads wait for a connection and eventually raise `ActiveRecord::ConnectionTimeoutError`. Any extra threads that use the DB (for example `load_async`) need extra connections.\n2. **Total connections across all processes** must fit the database: 10 servers × 4 workers × 3 threads = 120 connections, before Sidekiq or Solid Queue. Past that, put PgBouncer in front of PostgreSQL.\n\nIn front of Puma there is usually a reverse proxy: Nginx, a cloud load balancer, or **Thruster**, the small Go proxy that Rails 8's generated Dockerfile starts in front of Puma (`bin/thrust`) to add HTTP/2, gzip, asset caching and `X-Sendfile`. The proxy terminates TLS and buffers slow clients so Puma threads are not tied up by a phone on a 3G connection."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  LB[\"Load balancer / Thruster\"] --> M[\"Puma master process\"]\n  M -->|\"fork, preload_app!\"| W1[\"Worker 1\"]\n  M -->|fork| W2[\"Worker 2\"]\n  W1 --> T1[\"3 threads\"]\n  W2 --> T2[\"3 threads\"]\n  T1 --> P1[\"AR pool: 3 connections\"]\n  T2 --> P2[\"AR pool: 3 connections\"]\n  P1 --> DB[(\"PostgreSQL\")]\n  P2 --> DB",
+      "caption": "Puma cluster mode: the master forks workers (true parallelism, separate GVLs), each worker runs a thread pool, and each worker has its own Active Record connection pool sized to its thread count. This box serves 2 × 3 = 6 requests at once and holds up to 6 database connections."
+    },
+    {
+      "type": "explanation",
+      "title": "The Middleware Stack, Layer by Layer",
+      "content": "`bin/rails middleware` prints the stack in order, outermost first. A fresh Rails 8.1 app in development shows (abridged):\n\n```text\nuse ActionDispatch::HostAuthorization\nuse Rack::Sendfile\nuse ActionDispatch::Static\nuse ActionDispatch::Executor\nuse ActionDispatch::ServerTiming\nuse ActiveSupport::Cache::Strategy::LocalCache::Middleware\nuse Rack::Runtime\nuse Rack::MethodOverride\nuse ActionDispatch::RequestId\nuse ActionDispatch::RemoteIp\nuse Rails::Rack::Logger\nuse ActionDispatch::ShowExceptions\nuse ActionDispatch::DebugExceptions\nuse ActionDispatch::ActionableExceptions\nuse ActionDispatch::Reloader\nuse ActionDispatch::Callbacks\nuse ActiveRecord::Migration::CheckPending\nuse ActionDispatch::Cookies\nuse ActionDispatch::Session::CookieStore\nuse ActionDispatch::Flash\nuse ActionDispatch::ContentSecurityPolicy::Middleware\nuse Rack::Head\nuse Rack::ConditionalGet\nuse Rack::ETag\nuse Rack::TempfileReaper\nrun MyApp::Application.routes\n```\n\nThe ones worth explaining in an interview:\n- **HostAuthorization**: rejects requests whose `Host` header is not in `config.hosts` (DNS-rebinding protection).\n- **Static**: serves files from `public/` when `config.public_file_server.enabled`, before any Ruby routing runs.\n- **Executor**: wraps the request in the Rails executor. When the request completes it returns Active Record connections to the pool, clears the query cache and resets `ActiveSupport::CurrentAttributes` (`Current.user`). This is why per-request globals in `Current` are safe and plain class variables are not.\n- **RequestId**: reuses an incoming `X-Request-Id` or generates a UUID, exposes it as `request.request_id` and returns it in the response header.\n- **RemoteIp**: computes `request.remote_ip` from `X-Forwarded-For` while ignoring trusted proxies, and raises on obvious IP spoofing. `request.ip` (raw Rack) is not the same thing.\n- **ShowExceptions / DebugExceptions**: turn an exception into a 500 page (or the dev error page) and log it. Middleware *above* ShowExceptions sees exceptions as raised errors, middleware *below* it sees an ordinary 500 response.\n- **Reloader** (development): reloads changed code between requests.\n- **Cookies, Session::CookieStore, Flash**: the session is an encrypted, signed cookie (about 4 KB limit), so it is stateless on the server.\n- **ConditionalGet + ETag**: `Rack::ETag` hashes the body to produce an ETag, and `ConditionalGet` turns a matching `If-None-Match` into `304 Not Modified`. This saves **bandwidth, not CPU**: the view was still rendered. Use `stale?` / `fresh_when` in the controller to skip rendering.\n\nChange the stack in `config/application.rb` with `config.middleware.use`, `insert_before`, `insert_after`, `swap`, `move_before`, `move_after` and `delete`. The stack is built once at boot, so changes need a restart."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant Pu as Puma\n  participant RI as RequestId\n  participant Lg as Rails Logger\n  participant SE as ShowExceptions\n  participant Ck as Cookies and Session\n  participant Et as ConditionalGet and ETag\n  participant Rt as Router\n  Pu->>RI: call(env)\n  RI->>Lg: env gets request_id\n  Lg->>SE: logs Started GET /orders/7\n  SE->>Ck: rescues anything raised below\n  Ck->>Et: session loaded into env\n  Et->>Rt: call(env)\n  Rt-->>Et: 200, headers, body\n  Et-->>Ck: adds ETag or turns into 304\n  Ck-->>SE: writes set-cookie\n  SE-->>Lg: passes response through\n  Lg-->>RI: request finished\n  RI-->>Pu: adds x-request-id header",
+      "caption": "The onion in motion (a subset of the real stack). Each middleware does work on the way in, calls the next layer, then does work on the way out in reverse order. A layer can also answer early without calling the next one."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Custom middleware",
+      "code": "# lib/middleware/slow_request_logger.rb\nclass SlowRequestLogger\n  def initialize(app, threshold_ms = 500)\n    @app = app\n    @threshold_ms = threshold_ms   # read-only config: safe to share across threads\n  end\n\n  def call(env)\n    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)\n    status, headers, body = @app.call(env)\n    elapsed = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round\n\n    if elapsed > @threshold_ms\n      request = ActionDispatch::Request.new(env)\n      Rails.logger.warn(\n        \"slow_request request_id=#{request.request_id} method=#{request.request_method} \" \\\n        \"path=#{request.path} status=#{status} ms=#{elapsed}\"\n      )\n    end\n\n    [status, headers, body]\n  end\nend\n\n# A middleware that answers early, without touching the router or the database:\nclass HealthCheck\n  def initialize(app)\n    @app = app\n  end\n\n  def call(env)\n    return [200, { \"content-type\" => \"text/plain\" }, [\"ok\"]] if env[\"PATH_INFO\"] == \"/healthz\"\n    @app.call(env)\n  end\nend\n\n# config/application.rb (after require \"rails/all\" and Bundler.require)\nrequire_relative \"../lib/middleware/slow_request_logger\"\nrequire_relative \"../lib/middleware/health_check\"\n\nmodule MyApp\n  class Application < Rails::Application\n    config.load_defaults 8.1\n    # lib/middleware is required explicitly at boot, so keep Zeitwerk away from it\n    config.autoload_lib(ignore: %w[assets tasks middleware])\n\n    config.middleware.insert_after ActionDispatch::RequestId, SlowRequestLogger, 300\n    config.middleware.insert_before ActionDispatch::HostAuthorization, HealthCheck\n  end\nend",
+      "explanation": "`SlowRequestLogger` sits right after `RequestId`, so `request.request_id` is already set. `HealthCheck` sits before `HostAuthorization` so load-balancer probes that use an internal IP as the Host still pass, and it never touches the database or the logger. (Rails 7.1+ also generates a `/up` route via `Rails::HealthController`, which runs the full stack. Pick one deliberately.) Middleware is referenced in `application.rb`, *before* autoloading is set up, so it cannot live in an autoloaded, reloadable directory: require it explicitly and exclude the folder from `autoload_lib`. Rails 8's built-in `ActionDispatch::ServerTiming` already emits a `server-timing` header in development, so a custom middleware like this is for production logging."
+    },
+    {
+      "type": "explanation",
+      "title": "The Router: From Path to Controller Action",
+      "content": "The last entry in the stack, `run MyApp::Application.routes`, is the router. It is a Rack app built from `config/routes.rb`, which Rails compiles into a matcher (the Journey engine). For each request it matches the HTTP verb and path, extracts path parameters (`/orders/:id` → `params[:id]`), checks constraints, and dispatches.\n\nDispatching to `orders#show` means calling `OrdersController.action(:show)`, which returns a **Rack endpoint**: a lambda that instantiates a **new controller object for this request**, runs the action and returns the Rack triplet. Because the controller is new each time, its instance variables are per-request and thread-safe, unlike middleware.\n\nUseful facts:\n- `resources :orders, only: %i[index show create]` generates RESTful routes. `bin/rails routes -g order` (or `-c OrdersController`) greps them.\n- Routes are matched **top to bottom**, first match wins, so a catch-all at the top shadows everything below it.\n- **Constraints** route by subdomain, format or a custom object (`constraints: ->(req) { req.subdomain == \"api\" }`).\n- You can **mount any Rack app**: `mount Sidekiq::Web => \"/sidekiq\"`, a Sinatra app, or an engine. Mounted apps get the request after the middleware stack but bypass controllers, so wrap them in an authentication constraint.\n- A route that matches nothing raises `ActionController::RoutingError`, which `ShowExceptions` turns into a 404."
+    },
+    {
+      "type": "explanation",
+      "title": "Controllers: Callbacks, Halting and Errors",
+      "content": "Inside the controller, Rails runs **action callbacks** around the action:\n- `before_action` runs before the action. If a before callback calls `render`, `redirect_to` or `head`, the chain **halts**: the action and later callbacks do not run. This is how authentication filters work.\n- `around_action` wraps the action and must `yield` (useful for timing, `Time.use_zone`, or switching tenants).\n- `after_action` runs after the action has rendered. It does **not** run if the action raised.\n- Callbacks run in declaration order, parents first. `only:` / `except:` scope them, and `skip_before_action :require_authentication, only: :index` removes an inherited one.\n\nOther controller building blocks:\n- **`rescue_from`** maps exceptions to responses (`ActiveRecord::RecordNotFound` → 404 JSON) for that controller and its subclasses. Unrescued exceptions bubble up to `ShowExceptions`.\n- **`rate_limit`** (Rails 7.2+): `rate_limit to: 10, within: 3.minutes, only: :create` counts requests in `Rails.cache` and responds 429 when exceeded. Fine for login forms. For a public API, a dedicated limiter (Rack::Attack, the gateway) is usually better, see the Rate Limiting chapter.\n- **`allow_browser versions: :modern`** (7.2+, generated into `ApplicationController` for new full-stack apps) rejects old browsers with 406.\n- **Implicit rendering**: if the action does not render, Rails renders the template `orders/show` for the request format. With no template, an `ActionController::API` controller (or a non-browser request) gets `204 No Content`.\n- **Rendering more than once** in one action raises `AbstractController::DoubleRenderError`. Write `render ... and return` or return early."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  D[\"Router calls OrdersController.action(:show)\"] --> N[\"New controller instance\"]\n  N --> B1[\"before_action :require_authentication\"]\n  B1 -->|\"rendered or redirected\"| H[\"Chain halted: response returned\"]\n  B1 -->|ok| B2[\"before_action :set_order\"]\n  B2 -->|\"RecordNotFound raised\"| RF[\"rescue_from renders 404\"]\n  B2 --> AR[\"around_action enters, yields\"]\n  AR --> ACT[\"show: render json\"]\n  ACT --> AF[\"after_action, around_action exits\"]\n  AF --> T[\"Response to middleware\"]\n  H --> T\n  RF --> T",
+      "caption": "Action callbacks. A before_action that renders or redirects halts the chain, an exception skips straight to rescue_from (or up to ShowExceptions), and after_action only runs when the action completed without raising."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Controller",
+      "code": "class Api::V1::OrdersController < ApplicationController\n  include Authentication                 # concern from the Rails 8 authentication generator\n  before_action :set_order, only: %i[show update]\n  rate_limit to: 20, within: 1.minute, only: :create\n\n  rescue_from ActiveRecord::RecordNotFound do\n    render json: { error: \"not_found\" }, status: :not_found\n  end\n\n  def show\n    render json: @order if stale?(@order)   # 304 without rendering when the ETag matches\n  end\n\n  def create\n    order = Current.user.orders.build(order_params)\n    if order.save\n      render json: order, status: :created, location: api_v1_order_url(order)\n    else\n      render json: { errors: order.errors }, status: :unprocessable_content   # 422\n    end\n  end\n\n  def update\n    if @order.update(order_params)\n      render json: @order\n    else\n      render json: { errors: @order.errors }, status: :unprocessable_content\n    end\n  end\n\n  private\n\n  def set_order\n    @order = Current.user.orders.find(params.expect(:id))   # scoped: no IDOR\n  end\n\n  # Rails 8: params.expect replaces params.require(:order).permit(...)\n  # Double brackets = an array of hashes.\n  def order_params\n    params.expect(order: [:note, :shipping_address_id, line_items: [[:product_id, :quantity]]])\n  end\nend",
+      "explanation": "`Current.user.orders.find` scopes the lookup to the signed-in user, so guessing another order id gives 404 instead of someone else's data (an IDOR bug, see the security chapter). `stale?` sets the ETag and Last-Modified headers from the record and returns false when the client's copy is fresh, so the JSON is never built. `:unprocessable_content` is the Rack 3.1+ name for 422 (older apps use `:unprocessable_entity`). With `params.expect`, a request whose `order` key is missing or is a String instead of a Hash gets a 400 Bad Request, not a 500."
+    },
+    {
+      "type": "explanation",
+      "title": "Strong Parameters and params.expect",
+      "content": "**Mass assignment** is passing a request hash straight into `Model.new(params)`. In 2012 a GitHub user exploited exactly this in a Rails app to add his SSH key to the Rails organisation, by sending a `public_key[user_id]` field the form never showed. Strong parameters (Rails 4) made the controller declare which keys are allowed: `ActionController::Parameters` refuses to mass-assign until you call `permit`.\n\n- `params.require(:order).permit(:note, line_items: [:product_id, :quantity])`: `require` raises `ActionController::ParameterMissing` (→ 400) if the key is absent, and `permit` drops everything not listed.\n- **Rails 8.0 added `params.expect`**, which does both and also checks the **shape**: `params.expect(order: [:note])` returns 400 if `order` is a String or Array rather than a Hash. With `require.permit`, a malformed request such as `?order=oops` raised `NoMethodError` → 500, which pages the on-call for a client mistake. Arrays of hashes use double brackets: `items: [[:product_id, :quantity]]`.\n- Unpermitted keys are silently dropped by default. Set `config.action_controller.action_on_unpermitted_parameters = :raise` in development and test to catch typos.\n- **Never** `params.permit!`. Never permit `:role`, `:admin`, `:user_id` or prices from user input. Set them from `Current.user` or the server.\n- Strong params protect assignment only. **Authorization** (may this user edit this order?) is a separate check: scoped queries, or Pundit / Action Policy."
+    },
+    {
+      "type": "explanation",
+      "title": "Rendering and the Way Back Out",
+      "content": "When the action finishes, the controller's `response` object becomes the Rack triplet. `render json: order` calls `order.as_json` → `to_json` (fine for small payloads; for complex APIs use a serializer such as Alba, Blueprinter or jbuilder views, and watch for N+1 queries hidden inside serializers). `head :no_content` sends only a status. `redirect_to` sets `location` and 302 (or `status: :see_other` / 303 after a non-GET from Turbo).\n\nOn the way back out the response passes the middleware in reverse: the session and flash are written to the `set-cookie` header, `Rack::ETag` and `ConditionalGet` may turn it into a 304, `Rails::Rack::Logger` finishes the log line, `RequestId` adds `x-request-id`, and Puma writes bytes to the socket. Only then is the Puma thread free for the next request, which is why a slow client is handled by the proxy's buffering, not by Puma.\n\nA typical log for one request shows the layers:\n\n```text\nStarted GET \"/api/v1/orders/7\" for 203.0.113.9 at 2026-11-22 10:00:00 +0700\nProcessing by Api::V1::OrdersController#show as JSON\n  Parameters: {\"id\"=>\"7\"}\n  Order Load (0.4ms)  SELECT \"orders\".* FROM \"orders\" WHERE \"orders\".\"user_id\" = $1 AND \"orders\".\"id\" = $2 LIMIT $3\nCompleted 200 OK in 6ms (Views: 0.2ms | ActiveRecord: 0.4ms (1 query, 0 cached) | GC: 0.0ms)\n```\n\n\"Started\" comes from the Rails logger middleware, \"Processing by\" and \"Completed\" from Action Controller instrumentation, and the SQL line from Active Record. The time between \"Started\" and \"Completed\" that is not Views or ActiveRecord is your own Ruby code, middleware, or waiting on other services."
+    },
+    {
+      "type": "explanation",
+      "title": "Concerns: Sharing Behaviour Without Inheritance",
+      "content": "A **concern** is a module that extends `ActiveSupport::Concern`, which gives three conveniences over a plain module: an `included do ... end` block that runs in the context of the including class (so you can declare `before_action`, `has_many`, `scope`, validations), a `class_methods do ... end` block, and correct handling of concerns that depend on other concerns. Rails generates `app/models/concerns` and `app/controllers/concerns`, and both are autoload roots, so `app/models/concerns/archivable.rb` defines `Archivable`, not `Concerns::Archivable`.\n\n```ruby\nmodule Archivable\n  extend ActiveSupport::Concern\n\n  included do\n    scope :active, -> { where(archived_at: nil) }\n  end\n\n  class_methods do\n    def archive_all! = update_all(archived_at: Time.current)\n  end\n\n  def archive! = update!(archived_at: Time.current)\nend\n```\n\nGood concerns are **cohesive roles** (`Archivable`, `Searchable`, `Authentication`) that several classes genuinely share. Bad concerns are a 600-line model cut into six files: the class is still 600 lines, now harder to read, with hidden dependencies between modules that call each other's private methods. Senior answer: concerns are for horizontal reuse. When a model has too many responsibilities, extract a separate object (service, query object, form object, value object) instead."
+    },
+    {
+      "type": "explanation",
+      "title": "Zeitwerk: Autoloading and Eager Loading",
+      "content": "Rails apps have no `require` statements for app code. **Zeitwerk** (the only autoloader since Rails 7.0) maps file paths to constant names by convention: `app/models/user.rb` → `User`, `app/services/payments/refund_issuer.rb` → `Payments::RefundIssuer`. Each directory directly under `app/` (`models`, `controllers`, `services`, `jobs`, ...) is a **root**, so its name is not part of the namespace. Acronyms need an inflection (`inflect.acronym \"API\"` makes `api_client.rb` → `APIClient`), otherwise Zeitwerk expects `ApiClient`.\n\nIn **development**, Zeitwerk sets up `autoload` for each constant so files load on first use, and the Reloader unloads and reloads changed code between requests. Consequences:\n- Don't capture a reloadable class in something that survives reloads (an initializer, a constant in `lib/`, a gem's config). You get stale classes or \"A copy of X has been removed from the module tree but is still active\". Use `Rails.application.config.to_prepare { ... }` for code that must re-run after each reload.\n- Don't reference app constants at boot in `config/initializers`. Wrap framework configuration in **lazy load hooks**: `ActiveSupport.on_load(:active_record) { ... }`. Touching `ActiveRecord::Base` early forces it to load before its configuration is applied and slows boot.\n\nIn **production**, `config.eager_load = true` loads every file at boot. Reasons:\n1. **Thread safety**: autoloading in the middle of a multi-threaded request is a source of races. With everything loaded up front, nothing autoloads at runtime.\n2. **Copy-on-write**: code loaded in the Puma master before forking is shared by all workers.\n3. **Fail fast**: a typo in a rarely used file breaks the deploy at boot, not a customer's request at 3 a.m.\n\nRun **`bin/rails zeitwerk:check`** in CI: it eager-loads the app and reports any file whose name doesn't match the constant it defines. Since Rails 7.1, `config.autoload_lib(ignore: %w[assets tasks])` makes `lib/` autoloadable, and autoload paths are no longer added to `$LOAD_PATH` by default, so `require \"user\"` for app code no longer works (and shouldn't be needed)."
+    },
+    {
+      "type": "explanation",
+      "title": "How Rails Boots: From config.ru to Ready",
+      "content": "When Puma starts it loads `config.ru`, and the chain is:\n1. **`config.ru`** requires `config/environment.rb`, then `run Rails.application` and `Rails.application.load_server`.\n2. **`config/environment.rb`** requires `config/application.rb` and calls **`Rails.application.initialize!`**.\n3. **`config/application.rb`** first requires **`config/boot.rb`** (sets up Bundler with `bundler/setup` and **Bootsnap**, which caches compiled Ruby and path lookups for faster boots), then `require \"rails/all\"` (or only the frameworks you use), `Bundler.require(*Rails.groups)` to load gems, and defines `class Application < Rails::Application` with `config.load_defaults 8.1`.\n4. **`initialize!`** runs the **initializers** in order: framework railties' initializers (Active Record, Action Controller, gems such as Sidekiq), `config/environments/production.rb`, your `config/initializers/*.rb` in **alphabetical order** (prefix with numbers if order matters), then the finisher sets up autoloading, builds the middleware stack, eager-loads in production, and runs `config.after_initialize` blocks.\n5. Puma forks workers (with `preload_app!`) and starts accepting connections.\n\n`config.load_defaults 8.1` matters: it turns on the framework defaults of that version. When upgrading, Rails generates `config/initializers/new_framework_defaults_8_1.rb` so you can flip new defaults one by one and only then bump `load_defaults`."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  CR[\"config.ru\"] --> EN[\"config/environment.rb\"]\n  EN --> AP[\"config/application.rb\"]\n  AP --> BO[\"config/boot.rb: Bundler + Bootsnap\"]\n  BO --> RA[\"require rails/all, Bundler.require\"]\n  RA --> INIT[\"Rails.application.initialize!\"]\n  INIT --> FW[\"Framework and gem initializers\"]\n  FW --> ENV[\"config/environments/production.rb\"]\n  ENV --> CI[\"config/initializers/*.rb, alphabetical\"]\n  CI --> FIN[\"Finisher: autoloaders, middleware, eager_load, after_initialize\"]\n  FIN --> RUN[\"Puma forks workers and serves\"]",
+      "caption": "Rails boot order. Gems are loaded before your initializers run, and eager loading happens after them, which is why initializers should not reference application classes directly."
+    },
+    {
+      "type": "explanation",
+      "title": "API-Only Apps: ActionController::API",
+      "content": "`rails new shop --api` sets `config.api_only = true` and makes `ApplicationController < ActionController::API`. Compared with `ActionController::Base`, an API controller leaves out browser concerns: layouts and template rendering helpers, cookies, flash, CSRF protection (`protect_from_forgery`), and HTTP Basic/Digest helpers. The middleware stack drops browser middleware such as `Rack::MethodOverride`, `ActionDispatch::Cookies`, `ActionDispatch::Session::CookieStore` and `ActionDispatch::Flash`. Generators also skip views and assets.\n\nThe result is a smaller per-request footprint and fewer accidental features. When you need one back, add it explicitly: for example a first-party SPA on the same site that authenticates with a session cookie needs `config.middleware.use ActionDispatch::Cookies`, `config.middleware.use ActionDispatch::Session::CookieStore`, and `include ActionController::Cookies` in the controller, plus a CSRF strategy for state-changing requests. Token-based clients (mobile apps, server-to-server) use `Authorization: Bearer ...` headers instead and need no cookies.\n\nInterview angle: `ActionController::API` is not \"faster Rails\". Most of the time in a typical request is still the database and serialization. The win is a smaller attack surface and less configuration, and the trade-off is re-adding pieces carefully when a browser client appears."
+    },
+    {
+      "type": "explanation",
+      "title": "Request IDs, Logging and Tracing",
+      "content": "`ActionDispatch::RequestId` gives every request an id: it keeps an incoming `X-Request-Id` (after sanitizing it to safe characters, at most 255) or generates a UUID, stores it in `request.request_id`, and returns it as `x-request-id`. The proxy or load balancer should generate the id at the edge, so the same id appears in the proxy log, the Rails log and the client's error report.\n\nTo make the id useful:\n- **Tag log lines**: Rails 8's generated `production.rb` sets `config.log_tags = [:request_id]` and logs to STDOUT, so every line from one request starts with `[1f6c...]` and you can grep one request out of interleaved threads.\n- **Propagate it**: put it in `Current.request_id` (a `CurrentAttributes` attribute set in a `before_action`), pass it to background jobs as an argument or job metadata, and forward it as a header on outgoing HTTP calls, so one id follows the work across services. For real distributed tracing, use OpenTelemetry and W3C `traceparent` headers (see the tracing chapter). The request id is the cheap first step.\n- **Structured logs**: single-line JSON (`lograge`, `rails_semantic_logger`, or Rails 8.1's structured event reporter `Rails.event`) is easier to query than the default multi-line format.\n- **Filter secrets**: `config.filter_parameters` (generated with `:passw, :email, :secret, :token, :_key, :crypt, :salt, :certificate, :otp, :ssn, :cvv, :cvc`) replaces those values with `[FILTERED]` in logs. Add your own sensitive fields."
+    },
+    {
+      "type": "explanation",
+      "title": "Common Mistakes",
+      "content": "- **Per-request state in middleware instance variables or class variables.** The middleware object is shared by all threads, so `@current_user = ...` inside `call` leaks one user's data into another request. Use locals, `env`, or `Current`.\n- **Puma threads > connection pool.** Symptoms: `ActiveRecord::ConnectionTimeoutError` under load while the database itself is idle.\n- **Slow I/O in a `before_action` applied to every action**, for example calling an external auth service on each request without caching.\n- **`request.ip` instead of `request.remote_ip` behind a proxy**, or trusting `X-Forwarded-For` without configuring trusted proxies, so rate limits and audit logs record the load balancer's IP or an attacker-chosen value.\n- **Referencing app classes in initializers**, which breaks reloading in development or loads frameworks too early. Use `to_prepare` or `on_load`.\n- **File name doesn't match the constant** (`app/services/pdf_exporter.rb` defining `PDFExporter` without an inflection). It works in development until eager loading in production raises `Zeitwerk::NameError` at boot. `zeitwerk:check` in CI catches it.\n- **`params.permit!` or permitting `role`/`admin`**, and confusing strong params with authorization.\n- **Relying on `Rack::ETag` for performance.** It still renders the full response. Use `stale?` / `fresh_when`.\n- **Replacing a response body in middleware without closing the original**, which leaks resources. Wrap it in `Rack::BodyProxy`."
+    },
+    {
+      "type": "callout",
+      "title": "Middleware is a singleton, controllers are not",
+      "variant": "warning",
+      "content": "Rails builds each middleware **once** at boot and every Puma thread calls the same object, so treat it like a shared global: only read-only configuration in instance variables, everything per-request in local variables or `env`. Controllers are the opposite: a new instance per request, so `@order` in a controller is safe. If an interviewer asks \"is this middleware thread-safe?\", look for instance variables assigned inside `call`, memoization with `||=`, and mutable class-level caches."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "**\"Walk me through a request in Rails.\"**\n- Mid-level: router → controller → model → view.\n- Senior: proxy → Puma (worker process, thread) → Rack middleware stack (name 4–5 layers and what they do: HostAuthorization, RequestId, Logger, ShowExceptions, Cookies/Session, ETag) → router → new controller instance → callbacks and halting → strong params → model/DB → render → response unwinds through the middleware → executor returns the DB connection and resets `Current`. Then mention where you'd hook in for logging, auth and caching.\n\n**\"What is Rack? Write a middleware.\"** Give the `call(env)` → `[status, headers, body]` contract, write the timing middleware from memory, and volunteer the thread-safety rule and where you'd insert it (`insert_after ActionDispatch::RequestId`).\n\n**\"Middleware or `before_action`?\"** Middleware runs for every request including mounted apps and static files, before routing, without a controller. Good for cross-cutting, cheap, framework-agnostic concerns (health checks, request ids, IP blocking, Rack::Attack). `before_action` knows the route, the controller and the current user. Good for authentication and authorization per action.\n\n**\"How do you size Puma and the DB pool?\"** Threads for I/O concurrency, workers for CPU and isolation. Pool ≥ threads per process. Total connections across all processes and job workers must fit the database or go through PgBouncer. Measure: if CPU is saturated add workers or machines, if threads wait on the DB, fix queries before adding threads.\n\n**\"Why eager loading in production?\"** Thread safety, copy-on-write memory sharing, failing fast at boot. Know `zeitwerk:check`.\n\n**\"How would you trace one failing request across services?\"** Request id generated at the edge, log tags, propagated to jobs and outgoing calls, then OpenTelemetry for full traces.\n\nStrong answers name concrete classes and config keys, and explain trade-offs, not just definitions."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Rack contract:** an app is any object with `call(env)` returning `[status, headers, body]`. Middleware wraps the next app, can modify the request and response, or short-circuit. Rack 3 requires lowercase header names.",
+        "**Path of a request:** proxy (Nginx/Thruster/LB) → Puma worker thread → middleware stack → router → new controller instance → callbacks → action → render → response unwinds through the middleware in reverse.",
+        "**Puma:** threads (default 3 since Rails 7.2) give I/O concurrency, workers (forked processes, `WEB_CONCURRENCY`) give CPU parallelism. AR pool ≥ threads per process. Total connections must fit the database, otherwise use PgBouncer.",
+        "**Key middleware:** HostAuthorization, Static, Executor (returns connections, resets `Current`), RequestId, RemoteIp, ShowExceptions, Cookies/Session (signed, encrypted cookie, ~4 KB), ConditionalGet + ETag (saves bandwidth, not rendering). Inspect with `bin/rails middleware`.",
+        "**Middleware is built once and shared by all threads:** no per-request instance variables. Controllers are instantiated per request.",
+        "**Controllers:** before_action halts the chain if it renders or redirects, after_action skips on exceptions, `rescue_from` maps errors to responses, `rate_limit` (7.2+) for simple throttling, `stale?` to skip rendering.",
+        "**Strong params:** Rails 8 `params.expect(order: [:note, items: [[:id, :qty]]])` checks shape and returns 400 on malformed input. Never `permit!`. Strong params are not authorization.",
+        "**Zeitwerk:** file path = constant name, app subdirectories are roots. Production eager-loads at boot for thread safety, copy-on-write and fail-fast. Run `bin/rails zeitwerk:check` in CI. Use `to_prepare` / `on_load` instead of touching app classes in initializers.",
+        "**Boot:** config.ru → environment.rb → application.rb (boot.rb with Bundler + Bootsnap, `Bundler.require`) → `initialize!` → framework initializers → environment file → `config/initializers` alphabetically → eager load → `after_initialize`.",
+        "**Observability:** `X-Request-Id` from the edge, `config.log_tags = [:request_id]`, propagate the id to jobs and outbound calls, filter secrets with `filter_parameters`. `ActionController::API` drops cookies, session, flash and CSRF for a smaller surface."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Which return value is a valid Rack 3 response from `call(env)`?",
+      "type": "mcq",
+      "options": [
+        "`{ status: 200, body: \"ok\" }`",
+        "`[200, { \"content-type\" => \"text/plain\" }, [\"ok\"]]`",
+        "`[200, \"ok\"]`",
+        "`\"200 OK\\r\\n\\r\\nok\"`"
+      ],
+      "correct": 1,
+      "explanation": "A Rack response is a three-element array: an Integer status, a Hash of headers (lowercase names in Rack 3), and a body that responds to `each` and yields Strings. An Array of strings is the simplest valid body. Puma turns that triplet into HTTP bytes."
+    },
+    {
+      "id": "q2",
+      "question": "A middleware does `@user_id = env[\"HTTP_X_USER_ID\"]` at the top of `call` and later logs `@user_id`. Under Puma with 5 threads, what is the problem?",
+      "type": "mcq",
+      "options": [
+        "Nothing, Rails creates a new middleware instance for every request",
+        "Instance variables are not allowed in middleware, so it raises NoMethodError",
+        "The middleware instance is shared by all threads, so concurrent requests can overwrite each other's `@user_id` and log the wrong user",
+        "The GVL prevents two requests from ever being inside the same middleware at once"
+      ],
+      "correct": 2,
+      "explanation": "Rails builds the middleware stack once at boot and every thread calls the same object, so instance variables written in `call` are shared mutable state. The GVL does not help: threads switch while one is waiting on I/O inside the inner app. Use local variables, `env`, or `Current` attributes."
+    },
+    {
+      "id": "q3",
+      "question": "Puma runs 4 workers with 5 threads each on one server, and `database.yml` has `pool: 3`. What happens under full load?",
+      "type": "mcq",
+      "options": [
+        "Each worker can only run 3 DB-using requests at once. The other threads wait for a connection and may raise `ActiveRecord::ConnectionTimeoutError`",
+        "Rails automatically raises the pool size to match the thread count",
+        "The 4 workers share one pool of 3 connections for the whole server",
+        "Puma lowers the thread count to 3 to match the pool"
+      ],
+      "correct": 0,
+      "explanation": "Each forked worker has its own connection pool, here 3 connections for 5 threads. Threads that need the database queue for a connection and time out after `checkout_timeout` (5 s by default). Set the pool to at least the thread count, and check that 4 × 5 connections per server, times the number of servers, fits the database."
+    },
+    {
+      "id": "q4",
+      "question": "What does adding `Rack::ETag` and `Rack::ConditionalGet` (both in the default stack) save when a client sends a matching `If-None-Match`?",
+      "type": "mcq",
+      "options": [
+        "The database queries made by the action",
+        "The time spent rendering the view",
+        "Nothing, they only add headers",
+        "The bytes of the response body sent over the network, because the response becomes a 304"
+      ],
+      "correct": 3,
+      "explanation": "`Rack::ETag` computes the ETag from the already-rendered body, so the controller, queries and view all ran. `ConditionalGet` then replaces the body with an empty 304. To skip the work itself, call `stale?` or `fresh_when` in the controller, which compare the ETag/Last-Modified before rendering."
+    },
+    {
+      "id": "q5",
+      "question": "A `before_action :require_authentication` calls `redirect_to new_session_path` for a signed-out user. What runs next?",
+      "type": "mcq",
+      "options": [
+        "The action runs, then the redirect is sent",
+        "The remaining before callbacks and the action are skipped, and the redirect response is returned",
+        "Rails raises `DoubleRenderError` because the action also renders",
+        "The after_action callbacks run first, then the action"
+      ],
+      "correct": 1,
+      "explanation": "If a before callback renders or redirects, Action Controller halts the callback chain: later before callbacks and the action do not run, so there is no double render. This is the standard pattern for authentication filters."
+    },
+    {
+      "id": "q6",
+      "question": "What does Rails 8's `params.expect(order: [:note, :quantity])` do when the request sends `order=oops` (a String instead of a Hash)?",
+      "type": "mcq",
+      "options": [
+        "Returns `{}` and the record is saved with no attributes",
+        "Raises `NoMethodError`, which becomes a 500",
+        "Raises `ActionController::ParameterMissing`, which Rails turns into a 400 Bad Request",
+        "Permits the String as `order` and passes it to the model"
+      ],
+      "correct": 2,
+      "explanation": "`expect` checks both presence and shape. A missing key or the wrong type (String or Array where a Hash is expected) raises `ParameterMissing`, mapped to 400. The older `params.require(:order).permit(...)` would call `permit` on a String and raise `NoMethodError`, which shows up as a 500 and pages someone for a client error."
+    },
+    {
+      "id": "q7",
+      "question": "Why do production Rails apps set `config.eager_load = true`?",
+      "type": "mcq",
+      "options": [
+        "It loads all application code at boot, which avoids autoloading during multi-threaded requests, lets forked workers share code via copy-on-write, and surfaces load errors at deploy time",
+        "It preloads all database records into memory so the first requests are fast",
+        "It enables code reloading so deploys don't need a restart",
+        "It makes Active Record use `eager_load` for every association"
+      ],
+      "correct": 0,
+      "explanation": "Eager loading requires every file at boot. Nothing autoloads at runtime (thread safety), code loaded in the Puma master before forking is shared by workers (memory), and a broken file fails the boot instead of a customer request. It has nothing to do with records or association loading."
+    },
+    {
+      "id": "q8",
+      "question": "`app/services/pdf_exporter.rb` defines `class PDFExporter` and there is no inflection rule for \"PDF\". What happens?",
+      "type": "mcq",
+      "options": [
+        "Nothing, Zeitwerk finds the class by scanning file contents",
+        "It only fails in development, because production does not use Zeitwerk",
+        "Zeitwerk expects `PdfExporter` from that file name. Referencing `PDFExporter` fails, and eager loading in production raises `Zeitwerk::NameError` at boot",
+        "Rails renames the class to `PdfExporter` automatically"
+      ],
+      "correct": 2,
+      "explanation": "Zeitwerk derives the constant name from the file name (`pdf_exporter.rb` → `PdfExporter`) and expects the file to define it. Either rename the class or add an inflection (`inflect.acronym \"PDF\"` or `Rails.autoloaders.main.inflector.inflect(\"pdf_exporter\" => \"PDFExporter\")`). `bin/rails zeitwerk:check` catches this in CI."
+    },
+    {
+      "id": "q9",
+      "question": "Where should a check that rejects requests from a blocked IP range, including requests to a mounted Sidekiq Web UI, live?",
+      "type": "mcq",
+      "options": [
+        "A `before_action` in `ApplicationController`",
+        "A model validation",
+        "A route constraint on each controller route",
+        "A Rack middleware inserted near the top of the stack"
+      ],
+      "correct": 3,
+      "explanation": "Mounted Rack apps like Sidekiq Web never go through `ApplicationController`, so a before_action would miss them. A middleware near the top runs for every request, before routing, and can return 403 without touching the router or the database. Rack::Attack is a common ready-made middleware for this."
+    },
+    {
+      "id": "q10",
+      "question": "What does `ActionDispatch::Executor` do at the end of each request that makes `Current.user` safe to use in a multi-threaded server?",
+      "type": "mcq",
+      "options": [
+        "It forks a new process per request",
+        "It completes the executor run, which resets `ActiveSupport::CurrentAttributes`, clears the query cache and returns Active Record connections to the pool",
+        "It reloads all code so state is cleared",
+        "It deletes the session cookie"
+      ],
+      "correct": 1,
+      "explanation": "The executor wraps each unit of work (a request, a job). On completion it resets `CurrentAttributes`, which are stored per thread or fiber, returns database connections and clears per-request caches. That is why `Current` is safe and a class variable is not."
+    }
+  ]
+}

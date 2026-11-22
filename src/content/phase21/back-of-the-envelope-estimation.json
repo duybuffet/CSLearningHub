@@ -1,0 +1,284 @@
+{
+  "id": "phase21_back-of-the-envelope-estimation",
+  "title": "Back-of-the-Envelope Estimation",
+  "phase": 21,
+  "week": 62,
+  "icon": "gear",
+  "tagline": "Latency numbers, powers of two, QPS, storage, bandwidth, cache memory and server counts — the arithmetic that turns \"design X\" into concrete architectural decisions in five minutes.",
+  "readTime": "~24 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Back-of-the-envelope estimation is the five minutes of arithmetic that decides the next forty minutes of a system design interview. \"Design a chat app\" tells you nothing. \"700,000 message writes per second at peak, 4 PB per year with replication, 150 million open connections\" tells you almost everything: you cannot use one database, bandwidth is not the problem, and the gateway fleet that holds the connections is.\n\nThe goal is **order-of-magnitude correctness**, not precision. If your answer is within 2–3× of reality, the architecture is usually the same. A 10× error changes it: 3 servers versus 30, one Postgres primary versus a sharded cluster, RAM versus SSD. So the skill is not doing long division in your head. It is knowing a small set of anchor numbers, keeping units explicit, and choosing round assumptions out loud so the interviewer can follow and correct you.\n\nThe System Design Interview Framework chapter shows *where* estimation fits (step 2) and the basic DAU → QPS loop. This chapter goes deeper: the latency numbers every engineer should know (updated for 2026 hardware and cloud networks), powers of two and data sizes, time-conversion shortcuts, average versus peak QPS, storage over N years with replication, bandwidth, cache memory, server counts with Little's law, three fully worked examples (chat, photo storage, URL shortener), sanity checks, and the exact way to narrate it in an interview."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n    A[\"Assumptions<br/>DAU, actions per user, object size\"] --> B[\"Daily volume<br/>reads and writes\"]\n    B --> C[\"Average QPS<br/>÷ 86,400\"]\n    C --> D[\"Peak QPS<br/>× peak factor\"]\n    B --> E[\"Storage<br/>writes × size × days\"]\n    E --> F[\"× replication<br/>+ indexes\"]\n    D --> G[\"Bandwidth<br/>QPS × bytes × 8\"]\n    D --> H[\"Servers<br/>peak ÷ safe capacity\"]\n    B --> I[\"Cache RAM<br/>hot set × size\"]\n    F --> J[\"Architecture decisions\"]\n    G --> J\n    H --> J\n    I --> J",
+      "caption": "Every estimate starts from a few stated assumptions and fans out into four numbers — peak QPS, storage, bandwidth and memory — that together pick the architecture."
+    },
+    {
+      "type": "analogy",
+      "title": "Estimating Like a Builder",
+      "content": "A builder quoting a house does not count bricks one by one. They know a few anchors by heart — roughly 50–60 bricks per square metre of wall, a crew lays a few hundred an hour — and multiply. In ten minutes they can tell you whether the job takes a week or a season and whether you need one truck or ten. If they are off by 15%, nobody cares. If they confuse square metres with square feet, the quote is off by 10× and the project fails.\n\nSystem estimation works the same way. Your anchors are latency numbers, data sizes, 86,400 seconds per day and a handful of per-server capacities. Your multiplications are DAU × actions, × size, × days, × copies. Your \"square metres versus square feet\" is bits versus bytes, KB versus MB, per day versus per second. Get the anchors and units right and the rest is rounding."
+    },
+    {
+      "type": "explanation",
+      "title": "Latency Numbers Every Engineer Should Know (2026 Edition)",
+      "content": "The original list comes from Peter Norvig's essay \"Teach Yourself Programming in Ten Years\" (2001) and was popularised by Jeff Dean in his talks at Google (around 2009). Colin Scott's interactive version extrapolates the same numbers by year. Hardware has moved since: SSDs replaced spinning disks, NVMe made random reads ~10× faster than SATA SSDs, data-centre NICs went from 1 to 25–100 Gbps. But some numbers barely moved: DRAM latency is still ~100 ns and the speed of light has not improved. Treat these as **orders of magnitude**, not benchmarks:\n\n| Operation | Typical (2026) |\n|---|---|\n| L1 cache reference | ~1 ns |\n| Branch mispredict | ~3 ns |\n| L2 cache reference | ~4 ns |\n| Uncontended mutex lock/unlock | ~20 ns |\n| Main memory (DRAM) reference | ~100 ns |\n| Compress 1 KB (Snappy/LZ4-class) | ~1–2 µs |\n| Send 1 KB on a 10 Gbps NIC (serialisation only) | ~1 µs |\n| Read 1 MB sequentially from RAM | ~10–50 µs |\n| Random 4 KB read, local NVMe SSD | ~20–100 µs |\n| Round trip inside one data centre / AZ | ~0.1–0.5 ms |\n| Read 1 MB sequentially from NVMe SSD | ~0.2–0.5 ms |\n| Redis GET from an app server in the same AZ | ~0.2–1 ms |\n| Round trip between AZs in one cloud region | ~1–2 ms (AWS documents \"single-digit ms\") |\n| Simple indexed SQL query, including the network | ~1–5 ms |\n| HDD seek | ~5–10 ms |\n| Read 1 MB sequentially from HDD | ~5 ms |\n| Round trip US East ↔ US West | ~60–80 ms |\n| Round trip California ↔ Netherlands | ~150 ms |\n\n**What the table teaches:**\n- **Memory is ~1,000× faster than an SSD random read, which is ~100× faster than an HDD seek.** That is why caches exist and why random I/O on spinning disks is a design smell.\n- **Sequential beats random** on every medium. Log-structured storage (Kafka, LSM-trees) exploits this.\n- **A network hop inside the data centre is cheap but not free.** At ~0.5 ms, an N+1 query pattern that makes 100 round trips adds ~50 ms — more than the queries themselves.\n- **Light in fibre travels ~200,000 km/s**: roughly **1 ms of round trip per 100 km**. A chatty service that makes 5 sequential cross-region calls at 70 ms each burns 350 ms before doing any work. No amount of hardware fixes physics — only fewer round trips or data closer to the user (CDN, regional replicas).\n- **Compression is cheap compared to the network.** Compressing 1 KB costs ~2 µs; sending it across a region costs milliseconds."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n    A[\"~1 ns<br/>L1 cache\"] --> B[\"~100 ns<br/>DRAM\"]\n    B --> C[\"~1–2 µs<br/>compress 1 KB\"]\n    C --> D[\"~20–100 µs<br/>NVMe random read\"]\n    D --> E[\"~0.5 ms<br/>round trip in a DC\"]\n    E --> F[\"~1–5 ms<br/>indexed DB query\"]\n    F --> G[\"~5–10 ms<br/>HDD seek\"]\n    G --> H[\"~70 ms<br/>cross-country RTT\"]\n    H --> I[\"~150 ms<br/>intercontinental RTT\"]",
+      "caption": "The latency ladder. Each step down is roughly 10–100× slower. Design so the hot path stays as high on the ladder as possible."
+    },
+    {
+      "type": "explanation",
+      "title": "Powers of Two, Data Sizes and Time Shortcuts",
+      "content": "**Powers of two.** For estimation, treat 2¹⁰ = 1,024 as 1,000. The error is 2.4% at KB and ~10% at TB — irrelevant at this precision.\n\n| Power | Exact | Approx. | Unit |\n|---|---|---|---|\n| 2¹⁰ | 1,024 | thousand (10³) | KB |\n| 2²⁰ | 1,048,576 | million (10⁶) | MB |\n| 2³⁰ | ~1.07 billion | billion (10⁹) | GB |\n| 2⁴⁰ | ~1.1 trillion | trillion (10¹²) | TB |\n| 2⁵⁰ | ~1.13 × 10¹⁵ | quadrillion | PB |\n\nUseful: 2³² ≈ 4.3 billion (the int32 / IPv4 limit — why auto-increment `INT` ids run out), 2⁶³ ≈ 9.2 × 10¹⁸ (`BIGINT`), 62⁷ ≈ 3.5 trillion (7-char Base62 codes).\n\n**Typical sizes.**\n\n| Thing | Size |\n|---|---|\n| ASCII char / Vietnamese char in UTF-8 | 1 B / 1–3 B |\n| int32 / int64 / timestamp | 4 B / 8 B / 8 B |\n| UUID binary / as text | 16 B / 36 B |\n| Short text row (chat message, tweet) with metadata | ~200 B – 1 KB |\n| Typical JSON API response | ~1–10 KB |\n| Compressed phone photo | ~2–4 MB |\n| 1 min of 1080p video at ~5 Mbps | ~40 MB |\n| Per-row overhead in Postgres (tuple header) | ~24 B + index entries |\n\n**Time shortcuts.**\n- 1 day = **86,400 s ≈ 10⁵ s**. Dividing by 10⁵ instead of 86,400 gives QPS ~14% low — fine, but say so.\n- 1 month ≈ 2.6 × 10⁶ s, 1 year ≈ 3.15 × 10⁷ s (≈ π × 10⁷).\n- **1 request/s ≈ 86,400/day ≈ 2.6M/month ≈ 31.5M/year.**\n- 1M per day ≈ 12/s. 100M per day ≈ 1,160/s. 1B per day ≈ 11,600/s.\n\n**Availability nines** (often asked alongside estimation):\n\n| SLA | Downtime per year | Per month (30 d) |\n|---|---|---|\n| 99% | ~3.65 days | ~7.2 h |\n| 99.9% | ~8.76 h | ~43 min |\n| 99.99% | ~52.6 min | ~4.3 min |\n| 99.999% | ~5.3 min | ~26 s |"
+    },
+    {
+      "type": "explanation",
+      "title": "QPS: Average Versus Peak",
+      "content": "Average QPS = daily requests ÷ 86,400. It is the number that sizes your **monthly bill**. Peak QPS is the number that sizes your **fleet**, because systems fail at the peak, not on average.\n\n**Where the peak factor comes from:**\n- **Diurnal pattern.** Traffic follows waking hours. A single-country product (a Vietnamese e-wallet, a food-delivery app) concentrates most of its traffic into ~12–16 hours with sharp lunch and evening peaks, so peak/average of **2–4×** is common. A global product spreads load across time zones and is flatter.\n- **Events.** Flash sales, Black Friday, Tết, a viral post, a live sports final. These can push **10× or more** for minutes. Say whether you design for that with headroom, autoscaling, or by shedding load (queues, rate limits — see the Rate Limiting chapter).\n- **Bursts within a second.** Even at a \"steady\" 1,000 QPS, arrivals are random. Queues form when a server runs near 100% utilisation, which is why you plan for ~50–70% utilisation at peak.\n\n**Split reads and writes.** They hit different components. A URL shortener at 100:1 read:write is a caching problem. A logging pipeline at 1:0 is a write-throughput problem. A chat app is roughly 1 write to N deliveries (fan-out). State the ratio explicitly, because it decides whether you need read replicas and a cache or a write-optimised store and a queue.\n\n**Rule-of-thumb thresholds** (planning numbers, depends heavily on query cost):\n- Under ~1k QPS: a single well-indexed relational primary plus a replica is usually fine.\n- ~10k QPS: cache in front of the DB, read replicas, stateless app tier behind a load balancer.\n- ~100k+ QPS: cache as the main read path, sharding or a distributed store, async pipelines for writes."
+    },
+    {
+      "type": "explanation",
+      "title": "Storage Over N Years, and Bandwidth",
+      "content": "**Storage** is driven by the **write** rate, never the read rate:\n\n`storage = writes/day × bytes per write × 365 × years × copies (+ indexes)`\n\nThings candidates forget:\n- **Replication.** Three replicas is the classic default (Cassandra RF=3, HDFS, Kafka replication factor 3). Object stores often use erasure coding, at roughly 1.2–1.5× overhead instead of 3×. Name which one you assume.\n- **Indexes and overhead.** Secondary indexes in a relational DB can add 30–100% on top of the table. A safe planning multiplier is 1.5–2× the raw row size.\n- **Metadata versus blobs.** Photos and videos go to object storage (S3, GCS). Only a small metadata row (~0.5–1 KB) goes to the database. Separate the two numbers — they have different growth rates and different stores.\n- **Retention.** Is data kept forever, for 30 days (logs), or only until delivered (some chat systems)? Retention can change the answer by 100×.\n- **Derivatives.** Thumbnails, transcoded video renditions and search indexes multiply blob storage.\n\n**Bandwidth** = QPS × bytes per request. Two traps:\n- **Bits versus bytes.** Network links are quoted in bits per second. **1 Gbps = 125 MB/s.** Multiply bytes by 8.\n- **Ingress versus egress.** Uploads (ingress) and downloads (egress) differ by orders of magnitude for media apps. Egress is also what cloud providers charge for, which is the real reason media systems put a CDN in front.\n\nAnchors: a server NIC is commonly 10–25 Gbps in the cloud, up to 100 Gbps on large instances. If your egress estimate is ~1 Tbps, that is \"CDN, not origin servers\" by itself."
+    },
+    {
+      "type": "explanation",
+      "title": "Memory for Caches and the Number of Servers",
+      "content": "**Cache memory.** Size the cache from the **working set**, not the whole dataset. The classic heuristic: request popularity is skewed (often Zipf-like), so caching the hottest ~20% of items serves most reads. A quick upper bound is `daily reads × 20% × object size` — it over-counts because the same hot key appears many times in a day's requests, which makes it safe for sizing. Then add:\n- **Per-key overhead** in Redis/Memcached — tens of bytes per key (commonly ~50–100 B). For tiny values (counters, short ids) the overhead can exceed the data.\n- **Replicas** (a Redis primary + replica doubles RAM) and **headroom** (do not run Redis near `maxmemory` — eviction churn and fork-based persistence need spare RAM).\nA single cache node with 32–128 GB of RAM is normal. 100 GB of hot data is \"a few nodes\", 10 TB is \"a large cluster — or reconsider what you cache\".\n\n**Servers.** `servers = peak QPS ÷ (per-server capacity × target utilisation) + spare`. The spare (N+1 or N+2) covers a failed instance and rolling deploys, and in a multi-AZ setup you need enough capacity left when a whole AZ is down.\n\nPer-server capacity is something you should **measure** with a load test. In an interview, state a planning number and its assumptions: a stateless Node.js or Puma (Rails) instance doing a cache lookup and a small JSON response — low thousands of requests/s per core-ish process; heavy business logic or server-side rendering — hundreds. A single Redis node handles on the order of 100k simple ops/s. A relational primary handles thousands to tens of thousands of simple indexed queries/s depending on hardware and query shape.\n\n**Little's law** links throughput and latency: `in-flight requests = arrival rate × time in system`. At 10,000 QPS and 50 ms per request, there are ~500 requests in flight. That number sizes **connection pools, thread pools and Puma threads**. If each in-flight request holds a DB connection, you need ~500 connections — far beyond a comfortable Postgres `max_connections`, which is a signal to add a pooler (PgBouncer) or shorten the time each request holds a connection."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n    A[\"Peak QPS\"] --> B[\"÷ per-server capacity<br/>from a load test\"]\n    B --> C[\"÷ target utilisation<br/>0.5–0.7\"]\n    C --> D[\"+ spare<br/>N+2 for failures, deploys\"]\n    D --> E{\"Survive losing<br/>one AZ?\"}\n    E -->|\"yes, 3 AZs\"| F[\"× 1.5<br/>so 2 AZs carry the peak\"]\n    E -->|\"not required\"| G[\"Fleet size\"]\n    F --> G",
+      "caption": "Server count is peak demand divided by safe per-server capacity, plus headroom for failures. Multi-AZ resilience can add another 1.5× on top."
+    },
+    {
+      "type": "code_concept",
+      "language": "javascript",
+      "label": "Concept",
+      "code": "// The whole method in eight lines. Write units next to every number.\nconst avgQps     = (dau, actionsPerUser) => (dau * actionsPerUser) / 86_400; // ≈ ÷ 1e5\nconst peakQps    = (avg, factor = 3) => avg * factor;                         // 2–10× by product\nconst storage    = (writesPerDay, bytes, days, copies = 3) => writesPerDay * bytes * days * copies;\nconst bandwidth  = (qps, bytes) => qps * bytes * 8;                           // bits/s — ×8!\nconst cacheBytes = (readsPerDay, bytes, hotShare = 0.2) => readsPerDay * hotShare * bytes;\nconst servers    = (peak, perServer, util = 0.6, spare = 2) => Math.ceil(peak / (perServer * util)) + spare;\nconst inFlight   = (qps, latencySec) => qps * latencySec;                     // Little's law\n\nconsole.log(Math.round(avgQps(1e6, 10)));                 // 116  — 1M DAU × 10 actions\nconsole.log(peakQps(116));                                // 348\nconsole.log(storage(1e6, 1e3, 365) / 1e12, 'TB');         // 1.095 TB  — 1M × 1 KB/day for a year, 3 copies\nconsole.log(bandwidth(1_000, 1e6) / 1e9, 'Gbps');         // 8 Gbps    — 1,000 req/s of 1 MB\nconsole.log(cacheBytes(1e9, 500) / 1e9, 'GB');            // 100 GB\nconsole.log(servers(60_000, 5_000));                      // 22\nconsole.log(inFlight(10_000, 0.05));                      // 500 concurrent requests",
+      "explanation": "Seven one-line formulas cover almost every estimation question. Keep the units in the variable names or comments. Defaults encode the usual assumptions: peak 3×, 3 copies, 20% hot set, 60% target utilisation, 2 spare servers. Say each one out loud when you use it."
+    },
+    {
+      "type": "explanation",
+      "title": "Worked Example 1: Chat App",
+      "content": "**Assumptions** (state them, then compute): 500M DAU, each sends 40 messages/day, ~200 B per stored message (~100 B text plus sender, conversation id, timestamp, status). Peak factor 3×. Messages stored forever with 3 replicas.\n\n1. **Write volume:** 500M × 40 = **2 × 10¹⁰ messages/day**.\n2. **Average QPS:** 2 × 10¹⁰ ÷ 86,400 ≈ **230k writes/s**. Peak ≈ **700k/s**.\n3. **Storage:** 2 × 10¹⁰ × 200 B = **4 TB/day** raw → ~1.5 PB/year → **~4.4 PB/year with 3 replicas**. That rules out a single relational DB and points to a wide-column store partitioned by conversation id (Cassandra/ScyllaDB-style; Discord famously moved its messages to ScyllaDB).\n4. **Bandwidth:** 230k/s × 200 B ≈ 46 MB/s ≈ **0.4 Gbps ingress**. Tiny. Group fan-out multiplies egress, but text is still cheap.\n5. **Connections — the real constraint:** if 30% of DAU are online at the peak hour, that is **150M concurrent WebSocket connections**. At a planning number of ~200k connections per tuned gateway server (bounded by memory per connection and file descriptors), that is **~750 gateway servers** before headroom.\n\n**Conclusion to say out loud:** \"Bandwidth is not the problem. Write throughput needs a horizontally partitioned store, and the hard part is the connection layer: hundreds of gateway servers and a way to route a message to the gateway that holds the recipient's connection.\" That last sentence is what earns the deep dive (see the chat case study in System Design Case Studies)."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Example",
+      "code": "// Tiny estimation toolkit: keep units explicit and round only at the end.\nconst SEC_PER_DAY = 86_400;\nconst KB = 1e3, MB = 1e6, GB = 1e9, TB = 1e12, PB = 1e15; // decimal units are fine for estimates\n\nconst qps = (perDay) => perDay / SEC_PER_DAY;\nconst fmtBytes = (b) => {\n  for (const [u, v] of [['PB', PB], ['TB', TB], ['GB', GB], ['MB', MB], ['KB', KB]]) {\n    if (b >= v) return `${(b / v).toFixed(1)} ${u}`;\n  }\n  return `${b} B`;\n};\nconst fmtBits = (bytesPerSec) => `${((bytesPerSec * 8) / 1e9).toFixed(1)} Gbps`;\n\n// ── Worked example 1: chat app ───────────────────────────────────\nconst dau = 500e6;\nconst msgsPerUserPerDay = 40;\nconst bytesPerMsg = 200;          // ~100 B text + ids, timestamps, status\nconst peakFactor = 3;\nconst replication = 3;\n\nconst msgsPerDay = dau * msgsPerUserPerDay;          // 2e10\nconst avgQps = qps(msgsPerDay);\nconst peakQps = avgQps * peakFactor;\nconst storagePerDay = msgsPerDay * bytesPerMsg;\nconst storagePerYearReplicated = storagePerDay * 365 * replication;\n\nconsole.log('messages/day      ', msgsPerDay.toExponential(1));             // 2.0e+10\nconsole.log('avg write QPS     ', Math.round(avgQps));                      // 231481\nconsole.log('peak write QPS    ', Math.round(peakQps));                     // 694444\nconsole.log('storage/day (raw) ', fmtBytes(storagePerDay));                 // 4.0 TB\nconsole.log('storage/yr (x3)   ', fmtBytes(storagePerYearReplicated));      // 4.4 PB\nconsole.log('ingress avg       ', fmtBits(avgQps * bytesPerMsg));           // 0.4 Gbps\n\n// The real constraint: concurrent connections, not bytes\nconst concurrentShare = 0.3;       // 30% of DAU online at the peak hour\nconst connsPerServer = 200_000;    // planning number for a tuned WebSocket gateway\nconst connections = dau * concurrentShare;\nconsole.log('peak connections  ', connections.toExponential(1));            // 1.5e+8\nconsole.log('gateway servers   ', Math.ceil(connections / connsPerServer)); // 750",
+      "explanation": "Run with `node`. Notice that the code keeps the raw multipliers separate (`peakFactor`, `replication`, `concurrentShare`) — in an interview each one is an assumption the interviewer may change, so you want to recompute one factor, not redo the whole calculation."
+    },
+    {
+      "type": "explanation",
+      "title": "Worked Example 2: Photo Storage",
+      "content": "**Assumptions:** 500M DAU. 10% of them upload 2 photos/day → **10⁸ uploads/day**. Original ~2 MB, plus ~300 KB of resized renditions (thumbnail, feed, full-screen). Each DAU views ~100 feed-sized images (~200 KB) per day. Keep everything for 5 years.\n\n1. **Upload QPS:** 10⁸ ÷ 86,400 ≈ **1,160/s**, peak ~3,500/s. Low for request handling — the cost is in bytes.\n2. **Upload bandwidth:** 1,160/s × 2 MB ≈ 2.3 GB/s ≈ **18.5 Gbps** average ingress. Spread across a fleet, ideally with clients uploading **directly to object storage** via pre-signed URLs, so app servers never proxy the bytes.\n3. **Blob storage:** 10⁸ × 2.3 MB = **230 TB/day** → **84 PB/year**. Over 5 years with 3 full replicas that is **~1.26 EB**; with ~1.5× erasure coding, ~630 PB. That number alone justifies erasure coding, tiering cold photos to cheaper storage classes, and questioning whether you must keep full-resolution originals forever.\n4. **Read path:** 500M × 100 = 5 × 10¹⁰ views/day ≈ **580k image reads/s**. × 200 KB ≈ **~0.9 Tbps average egress**. No origin fleet serves that economically — this is a **CDN** problem, and the cache hit ratio at the edge becomes the key metric.\n5. **Metadata:** 10⁸ rows/day × ~500 B ≈ 50 GB/day ≈ **18 TB/year** — fits a sharded relational database or a key-value store comfortably.\n\n**Sanity check:** Instagram's publicly reported upload volume has been on the order of 100 million photos and videos per day, so 10⁸ is the right order of magnitude."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Example",
+      "code": "// ── Worked example 2: photo storage (Instagram-like) ─────────────\nconst MB = 1e6, KB = 1e3, PB = 1e15, TB = 1e12;\nconst SEC_PER_DAY = 86_400;\n\nconst dau = 500e6;\nconst uploadsPerDay = dau * 0.1 * 2;        // 10% of DAU post 2 photos → 1e8/day\nconst originalBytes = 2 * MB;               // compressed phone JPEG/HEIC\nconst derivativesBytes = 300 * KB;          // thumbnail + feed + full-screen renditions\nconst perPhoto = originalBytes + derivativesBytes;\n\nconst uploadQps = uploadsPerDay / SEC_PER_DAY;\nconst ingressGbps = (uploadQps * originalBytes * 8) / 1e9;\n\nconst rawPerDay = uploadsPerDay * perPhoto;\nconst rawPerYear = rawPerDay * 365;\nconst fiveYearsReplicated = rawPerYear * 5 * 3;      // 3 full copies\nconst fiveYearsErasureCoded = rawPerYear * 5 * 1.5;  // e.g. a 1.5x erasure-coding overhead\n\n// Reads: each DAU scrolls ~100 feed-sized images (~200 KB)\nconst viewsPerDay = dau * 100;\nconst viewQps = viewsPerDay / SEC_PER_DAY;\nconst egressTbps = (viewQps * 200 * KB * 8) / 1e12;\n\n// Metadata row per photo (ids, owner, caption, timestamps, storage keys)\nconst metaPerYear = uploadsPerDay * 500 * 365;\n\nconsole.log('upload QPS avg/peak(x3)', Math.round(uploadQps), Math.round(uploadQps * 3)); // 1157 3472\nconsole.log('upload ingress avg     ', ingressGbps.toFixed(1), 'Gbps');                 // 18.5 Gbps\nconsole.log('blob/day               ', (rawPerDay / TB).toFixed(0), 'TB');              // 230 TB\nconsole.log('blob/year              ', (rawPerYear / PB).toFixed(1), 'PB');             // 84.0 PB\nconsole.log('5y x3 replicas         ', (fiveYearsReplicated / PB).toFixed(0), 'PB');    // 1259 PB\nconsole.log('5y erasure coded       ', (fiveYearsErasureCoded / PB).toFixed(0), 'PB');  // 630 PB\nconsole.log('view QPS               ', Math.round(viewQps));                            // 578704\nconsole.log('feed egress avg        ', egressTbps.toFixed(2), 'Tbps');                  // 0.93 Tbps\nconsole.log('metadata/year          ', (metaPerYear / TB).toFixed(0), 'TB');            // 18 TB",
+      "explanation": "The output makes the split obvious: request QPS for uploads is small (~1k/s), metadata is moderate (18 TB/year), but blob storage (tens of PB/year) and feed egress (~1 Tbps) dominate. Those two numbers decide the architecture: object storage with erasure coding and a CDN."
+    },
+    {
+      "type": "explanation",
+      "title": "Worked Example 3: URL Shortener — Cache, Key Space, Servers",
+      "content": "The System Design Case Studies chapter estimates a large shortener's storage. Here we use a smaller one and focus on what follows from the numbers.\n\n**Assumptions:** 10M new links/day, 100:1 reads to writes, ~500 B per row including index share, 5-year retention, peak factor 5× (links go viral).\n\n1. **QPS:** writes 10⁷ ÷ 86,400 ≈ **116/s**. Reads 10⁹/day ≈ **11.6k/s**, peak ≈ **58k/s**. Clearly read-heavy → cache-first.\n2. **Storage:** 10⁷ × 365 × 5 ≈ 1.8 × 10¹⁰ rows × 500 B ≈ **9 TB** after 5 years. One large Postgres can hold it, but a key→value lookup at this size and read rate fits DynamoDB/Cassandra-style stores very naturally. Either answer is fine if you justify it.\n3. **Key space:** 7 Base62 characters = 62⁷ ≈ 3.5 × 10¹². After 5 years we use ~0.5% of it. 6 characters (~5.7 × 10¹⁰) would also last, but leaves less margin for growth.\n4. **Cache:** 10⁹ reads × 20% × 500 B ≈ **100 GB** (upper bound). That is two or three Redis nodes, plus replicas.\n5. **App servers:** at a measured ~5k redirects/s per instance, 60% target utilisation and N+2: 58k ÷ 3k ≈ 20, + 2 = **22 instances**.\n6. **Little's law:** 58k/s × 20 ms ≈ **1,200 requests in flight** across the fleet, ~55 per instance — easy for an event-loop server, and a hint for Redis client pool sizes."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Example",
+      "code": "// ── Worked example 3: URL shortener — cache, key space, servers ──\nconst SEC_PER_DAY = 86_400, GB = 1e9, TB = 1e12;\n\nconst writesPerDay = 10e6;\nconst readsPerDay = writesPerDay * 100;      // 100:1 read:write\nconst rowBytes = 500;                        // code + long URL + owner + timestamps + index share\nconst years = 5;\n\nconst writeQps = writesPerDay / SEC_PER_DAY;\nconst readQps = readsPerDay / SEC_PER_DAY;\nconst peakReadQps = readQps * 5;             // links go viral → generous peak factor\n\nconst rows = writesPerDay * 365 * years;\nconst storage = rows * rowBytes;\n\n// Key space: 7 Base62 characters\nconst keySpace = 62 ** 7;\n\n// Cache: hold the hot 20% of one day's requests (an upper bound — repeats of\n// the same hot link are counted many times, so the real working set is smaller)\nconst cacheBytes = readsPerDay * 0.2 * rowBytes;\n\n// Servers: capacity per instance × safe utilisation, plus N+2 for failures/deploys\nconst perServerQps = 5_000;                  // measured planning number, not a law\nconst targetUtilisation = 0.6;\nconst servers = Math.ceil(peakReadQps / (perServerQps * targetUtilisation)) + 2;\n\n// Little's law: in-flight requests = arrival rate × time in system\nconst latencySec = 0.02;                      // 20 ms per redirect, incl. cache lookup\nconst inFlight = peakReadQps * latencySec;\n\nconsole.log('write QPS             ', Math.round(writeQps));                 // 116\nconsole.log('read QPS avg / peak   ', Math.round(readQps), Math.round(peakReadQps)); // 11574 57870\nconsole.log('rows after 5y         ', rows.toExponential(2));                // 1.83e+10\nconsole.log('storage after 5y      ', (storage / TB).toFixed(1), 'TB');      // 9.1 TB\nconsole.log('key space used        ', ((rows / keySpace) * 100).toFixed(2), '%'); // 0.52 %\nconsole.log('cache upper bound     ', (cacheBytes / GB).toFixed(0), 'GB');   // 100 GB\nconsole.log('app servers           ', servers);                              // 22\nconsole.log('in-flight at peak     ', Math.round(inFlight));                 // 1157",
+      "explanation": "The cache estimate is deliberately an upper bound: it counts every hot request, not unique hot keys. In an interview say \"worst case 100 GB, probably much less — either way it fits in a small Redis cluster\". Being explicit about whether a number is an upper or lower bound is a senior-level habit."
+    },
+    {
+      "type": "explanation",
+      "title": "Sanity Checks and Talking It Through",
+      "content": "**Sanity checks** take ten seconds and catch the 1,000× mistakes:\n- **Compare with something you know.** \"230k writes/s for 500M DAU — WhatsApp has reported around 100 billion messages a day with roughly four times the users, so my 20 billion is the right ballpark.\"\n- **Per-user check.** Divide back: 4 PB/year ÷ 500M users = 8 MB per user per year of text. Plausible. If you get 8 GB per user for a text app, a unit is wrong.\n- **Per-server check.** If your plan needs 0.3 servers or 300,000 servers, re-read the units.\n- **Physical limits.** 1 Tbps from one data centre to users, a 10 TB Redis node, 1M writes/s to one Postgres primary — these should trigger \"that cannot be one box\".\n\n**How to narrate it:**\n1. Ask for or propose the inputs: \"Can I assume 500M DAU and about 40 messages per user per day?\"\n2. Write each number with its unit on the board, one line per step.\n3. Round aggressively and say so: \"86,400 — I will call it 10⁵ — so about 200k/s.\"\n4. After each number, **state what it implies**: \"...so writes need a partitioned store.\"\n5. Stop when the numbers stop changing decisions. The goal is a design, not a spreadsheet."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n    participant C as Candidate\n    participant I as Interviewer\n    C->>I: Assume 500M DAU and 40 messages per user per day?\n    I->>C: Sure, go with that\n    C->>I: 2e10 per day / 1e5 is about 200k writes per second, 600k at peak\n    C->>I: So one SQL primary is out - partitioned store by conversation\n    C->>I: Storage about 4 TB per day, 4 PB per year with 3 replicas\n    I->>C: What if only undelivered messages are stored?\n    C->>I: Then retention drops to days - storage falls 100x or more\n    C->>I: Connections dominate - 150M sockets, about 750 gateways",
+      "caption": "A good estimation dialogue: state assumptions, compute in rounded steps, attach a design consequence to every number, and recompute only the factor the interviewer changes."
+    },
+    {
+      "type": "explanation",
+      "title": "Common Mistakes",
+      "content": "- **Unit errors.** Bits vs bytes (8×), KB vs MB (1,000×), per day vs per second (86,400×), ms vs µs. Write the unit after every number.\n- **Using the read rate for storage.** Storage grows with writes. Reads size caches, replicas and bandwidth.\n- **Forgetting replication and indexes.** Raw size × 3 replicas × 1.5 for indexes is 4.5× the naive number.\n- **Designing for average.** The fleet must survive the peak — and, ideally, losing a node or an AZ during the peak.\n- **Planning for 100% utilisation.** Latency explodes as utilisation nears 100% (queueing). Plan for ~50–70%.\n- **False precision.** \"231,481.48 QPS\" wastes time and signals you missed the point. \"About 230k\" is better.\n- **Estimating things that do not matter.** If the design is the same whether storage is 5 TB or 50 TB, move on.\n- **Silent assumptions.** If the interviewer cannot see your peak factor, they cannot correct it — or give you credit for it.\n- **Treating latency numbers as exact.** They are orders of magnitude. \"Cross-AZ is about a millisecond, so synchronous replication across AZs is acceptable, but across continents it is not\" is the useful level."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "Estimation almost never appears as a standalone question at mid–senior level. It is embedded in system design, and sometimes in behavioural or debugging questions (\"why was the cache not enough?\").\n\n**Typical prompts:**\n- \"Before you design, how big is this?\" (the standard step 2)\n- \"How many servers do we need for 50k QPS?\"\n- \"How much RAM would the cache need?\"\n- \"Can a single Postgres handle this?\"\n- \"Why is this API slow? It makes 30 calls to another service.\" (latency numbers: 30 × 1 ms = 30 ms just in round trips)\n- \"Estimate the storage for 5 years of order history.\" (business systems — orders, payments, logs — are common for backend roles)\n\n**What a mid-level answer does:** computes average QPS and storage correctly with stated assumptions and gets the order of magnitude right.\n\n**What a senior answer adds:**\n- Separates reads from writes and average from peak, and names the peak factor's source (diurnal curve, events).\n- Includes replication, indexes, retention and derivatives — and says which dominates.\n- Picks out the **binding constraint** (connections for chat, egress for media, write throughput for logging) instead of computing everything.\n- Uses Little's law to size pools and spots knock-on limits (DB connections, file descriptors).\n- Sanity-checks against a real-world figure or a per-user number.\n- Ties each number to a decision and to cost (\"1 Tbps of egress is why the CDN is non-negotiable\")."
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "content": "**The 8× and 1,000× traps.** The most common estimation failure is a unit slip, not a bad assumption. \"We serve 2 GB/s, so a 10 Gbps NIC is enough\" is wrong: 2 GB/s = 16 Gbps. \"1 million users × 1 KB = 1 GB\" is right, but \"1 million users × 1 MB = 1 GB\" is off by 1,000×. Write units after every number and do a per-user sanity check at the end."
+    },
+    {
+      "type": "callout",
+      "variant": "info",
+      "content": "**Where the numbers come from.** The latency list began with Peter Norvig's \"Teach Yourself Programming in Ten Years\" (2001) and was spread widely by Jeff Dean's talks on building large systems at Google (around 2009). Colin Scott's \"Latency Numbers Every Programmer Should Know\" page extrapolates them by year from hardware trend data. Inter-AZ latency comes from AWS's fault-isolation whitepaper, which describes AZs up to ~100 km apart with single-digit-millisecond latency. Your own load tests and cloud metrics always beat any table."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Order of magnitude is the goal**: within 2–3× is fine, 10× changes the architecture. State assumptions out loud and round aggressively.",
+        "**Latency anchors**: L1 ~1 ns, DRAM ~100 ns, NVMe random read ~20–100 µs, DC round trip ~0.5 ms, cross-AZ ~1–2 ms, HDD seek ~5–10 ms, cross-country ~70 ms, intercontinental ~150 ms. Fibre ≈ 1 ms RTT per 100 km.",
+        "**Time and size shortcuts**: 86,400 s/day ≈ 10⁵. 1 req/s ≈ 2.6M/month. 1M/day ≈ 12/s, 1B/day ≈ 11.6k/s. 2¹⁰ ≈ 10³. 1 Gbps = 125 MB/s.",
+        "**QPS**: average sizes the bill, peak sizes the fleet. Peak factor 2–4× for diurnal traffic, 10×+ for events. Always split reads from writes.",
+        "**Storage = writes/day × size × days × copies (+ indexes)** — driven by writes, multiplied by 3 for replicas (or ~1.5 with erasure coding). Separate blobs from metadata.",
+        "**Bandwidth = QPS × bytes × 8**. Separate ingress from egress. ~1 Tbps of egress means CDN.",
+        "**Cache RAM ≈ daily reads × 20% × object size** (upper bound) + per-key overhead + replicas + headroom.",
+        "**Servers = peak ÷ (measured capacity × 0.6) + N+2**. Little's law (in-flight = QPS × latency) sizes connection and thread pools.",
+        "**Find the binding constraint**: connections for chat, egress and blob storage for photos, read QPS and cache for a URL shortener.",
+        "**Sanity-check every result** per user, per server, and against a known real-world figure — and attach a design decision to every number."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "A service handles 100 million requests per day. Roughly what is its average QPS?",
+      "type": "mcq",
+      "options": [
+        "~120",
+        "~1,200",
+        "~12,000",
+        "~100,000"
+      ],
+      "correct": 1,
+      "explanation": "10⁸ ÷ 86,400 ≈ 1,157, so about 1,200 requests per second. A quick shortcut: 1M/day ≈ 12/s, so 100M/day ≈ 1,200/s."
+    },
+    {
+      "id": "q2",
+      "question": "Your service sends 2 GB/s of responses. Is a single 10 Gbps network interface enough?",
+      "type": "mcq",
+      "options": [
+        "Yes — 2 GB/s is well under 10 Gbps",
+        "Yes, with 80% headroom",
+        "No — 2 GB/s is 16 Gbps, which exceeds the link",
+        "It depends only on the number of TCP connections"
+      ],
+      "correct": 2,
+      "explanation": "Network links are quoted in bits per second. 2 GB/s × 8 = 16 Gbps, more than a 10 Gbps link can carry. Bits versus bytes is the classic 8× unit error."
+    },
+    {
+      "id": "q3",
+      "question": "When estimating storage growth for a system, which rate should you start from?",
+      "type": "mcq",
+      "options": [
+        "The write rate — new data per day — times object size and retention",
+        "The read rate, because reads dominate most systems",
+        "Peak QPS, because storage must survive the peak",
+        "The number of servers times their disk size"
+      ],
+      "correct": 0,
+      "explanation": "Storage grows only when data is written. Reads drive caches, replicas and bandwidth. Then multiply by retention, replication and index overhead."
+    },
+    {
+      "id": "q4",
+      "question": "Roughly how does a random 4 KB read from a local NVMe SSD compare with a main-memory reference?",
+      "type": "mcq",
+      "options": [
+        "They are about the same, ~100 ns",
+        "The SSD is about 10× slower",
+        "The SSD is about 1,000,000× slower",
+        "The SSD is roughly 200–1,000× slower (tens of µs vs ~100 ns)"
+      ],
+      "correct": 3,
+      "explanation": "DRAM is ~100 ns. An NVMe random read is ~20–100 µs, i.e. a few hundred to a thousand times slower. That gap is why caching hot data in memory matters even with fast SSDs."
+    },
+    {
+      "id": "q5",
+      "question": "An API handles 10,000 requests/s at a peak, and each request spends 50 ms in the system holding a DB connection. About how many DB connections are in use at once?",
+      "type": "mcq",
+      "options": [
+        "50",
+        "500",
+        "10,000",
+        "200,000"
+      ],
+      "correct": 1,
+      "explanation": "Little's law: in-flight = arrival rate × time in system = 10,000/s × 0.05 s = 500. That number sizes connection pools and is a signal to add a pooler such as PgBouncer."
+    },
+    {
+      "id": "q6",
+      "question": "In the chat-app estimate (500M DAU, 40 messages per user per day, ~200 B per message), which resource turned out to be the binding constraint?",
+      "type": "mcq",
+      "options": [
+        "Ingress bandwidth for message text",
+        "CPU for JSON serialisation",
+        "Concurrent connections at the gateway layer",
+        "Disk seeks on the database"
+      ],
+      "correct": 2,
+      "explanation": "Text ingress was only ~0.4 Gbps. Storage was large but solvable with a partitioned store. The hard part was ~150M concurrent WebSocket connections needing hundreds of gateway servers and routing between them."
+    },
+    {
+      "id": "q7",
+      "question": "Your raw data estimate is 10 TB per year. The store keeps 3 replicas and secondary indexes add about 50%. What should you plan for per year?",
+      "type": "mcq",
+      "options": [
+        "10 TB",
+        "15 TB",
+        "30 TB",
+        "About 45 TB"
+      ],
+      "correct": 3,
+      "explanation": "10 TB × 3 replicas × 1.5 for indexes = 45 TB. Forgetting replication and index overhead is one of the most common estimation mistakes."
+    },
+    {
+      "id": "q8",
+      "question": "Peak read QPS is 60,000, a load test shows one instance handles 5,000 requests/s, and you target 60% utilisation with 2 spare instances. How many instances?",
+      "type": "mcq",
+      "options": [
+        "12",
+        "14",
+        "22",
+        "34"
+      ],
+      "correct": 2,
+      "explanation": "60,000 ÷ (5,000 × 0.6) = 20, plus 2 spare = 22. Planning for 100% utilisation (12) leaves no room for queueing bursts, failures or deploys."
+    },
+    {
+      "id": "q9",
+      "question": "Which statement about a 99.99% availability SLA is correct?",
+      "type": "mcq",
+      "options": [
+        "It allows roughly 52 minutes of downtime per year",
+        "It allows roughly 8.8 hours of downtime per year",
+        "It allows roughly 5 minutes of downtime per year",
+        "It allows roughly 4 seconds of downtime per month"
+      ],
+      "correct": 0,
+      "explanation": "0.01% of 525,600 minutes ≈ 52.6 minutes per year (about 4.3 minutes per month). 8.8 hours is 99.9%, and about 5 minutes is 99.999%."
+    },
+    {
+      "id": "q10",
+      "question": "For a photo app, the estimate shows ~1,200 uploads/s but ~0.9 Tbps of average feed egress. What is the most important design consequence?",
+      "type": "mcq",
+      "options": [
+        "Shard the metadata database by photo id",
+        "Add more app servers to handle the upload QPS",
+        "Store photos in the relational database for consistency",
+        "Serve images through a CDN, with object storage behind it"
+      ],
+      "correct": 3,
+      "explanation": "~1,200 uploads/s is modest for request handling. ~1 Tbps of egress cannot be served economically from origin servers, so a CDN in front of object storage is the decision the numbers force."
+    }
+  ]
+}

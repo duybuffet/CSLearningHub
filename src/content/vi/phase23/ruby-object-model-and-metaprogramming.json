@@ -1,0 +1,241 @@
+{
+  "sourceHash": "fc1800a2adb5",
+  "title": "Object model & metaprogramming trong Ruby",
+  "tagline": "Singleton class, chuỗi ancestors và các hook mà Rails dùng để viết method vào model của bạn",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Rails đọc giống như một ngôn ngữ cấu hình — `has_many :comments`, `validates :email, presence: true`, `before_action :authenticate!` — nhưng mỗi dòng đó đều là một **lời gọi method bình thường, được thực thi trong lúc class body chạy**, và mỗi lời gọi lại *viết thêm code vào class của bạn*. Hiểu vì sao điều đó khả thi là khác biệt giữa debug Rails bằng cách đoán và debug Rails bằng lập luận.\n\nChương này nói về bộ máy bên dưới: **class là object**, mỗi object có thể có **singleton class** của riêng nó, lời gọi method được phân giải bằng cách đi dọc một **chuỗi ancestors** mà `include`, `prepend` và `extend` sắp xếp lại, và Ruby cho bạn các hook (`included`, `inherited`, `method_missing`) cùng các công cụ (`define_method`, `class_eval`, `send`) để thay đổi tất cả những thứ đó lúc runtime. Sau đó chương chỉ ra Rails xây dựng trên đúng những mảnh ghép này ra sao — `ActiveSupport::Concern`, association macro, attribute method — và metaprogramming phải trả giá thế nào về hiệu năng, khả năng grep và rủi ro khi upgrade.\n\nCác ý tưởng OOP chung (encapsulation, inheritance và composition, polymorphism, dynamic dispatch ở các ngôn ngữ khác) nằm trong chương Object-Oriented Programming, còn các idiom ở mức giá trị (block, proc, equality) nằm trong Ruby Core Idioms. Ở đây ta chỉ ở bên trong object model của Ruby. Code là Ruby thuần, chạy trên 3.x và 4.0; phần nội bộ của Rails được mô tả theo Rails 8."
+    },
+    {
+      "type": "diagram",
+      "caption": "Một class là instance của `Class`, và class method của nó nằm trong singleton class của chính nó. Các singleton class phản chiếu chuỗi kế thừa, nên `Post.where` (định nghĩa trên singleton class của ActiveRecord::Base) gọi được từ `Post`."
+    },
+    {
+      "type": "analogy",
+      "title": "Danh bạ công ty và những tờ ghi chú riêng",
+      "content": "Hãy hình dung một công ty nơi mỗi nhân viên (object) thuộc một phòng ban (class), và các phòng ban gộp lại thành khối (superclass). Khi ai đó nhờ một nhân viên làm việc gì (gửi message), nhân viên đó kiểm tra theo thứ tự: **giấy nhớ của riêng mình** (singleton method), **tập quy định kẹp phía trước sổ tay phòng ban** (prepended module), **chính sổ tay phòng ban**, **các tập kẹp phía sau nó** (included module), rồi sổ tay của khối, và cứ thế lên tới sổ tay chung của công ty (`Object`, `Kernel`, `BasicObject`). Trang đầu tiên mô tả việc đó sẽ thắng. Nếu không sổ tay nào nói tới, yêu cầu được chuyển tới **bàn tiếp nhận mọi thứ** (`method_missing`), và nếu bàn đó cũng không xử lý, bạn nhận được một lời từ chối lịch sự (`NoMethodError`).\n\nĐiểm khiến Ruby khác biệt: **phòng ban cũng là nhân viên.** Bản thân phòng Sales cũng nhận yêu cầu được (\"tuyển người\"), có giấy nhớ riêng (class method trong singleton class của nó), và trang sổ tay mới có thể được in bất cứ lúc nào — kể cả bởi chính một trang trong sổ tay (\"mỗi khi ai đó ghi `has_many :comments` vào sổ tay của chúng ta, hãy in thêm ba trang về comment\"). Đó chính là metaprogramming: code viết ra các cuốn sổ tay."
+    },
+    {
+      "type": "explanation",
+      "title": "Class là object, và self di chuyển",
+      "content": "`class Post < ApplicationRecord ... end` không phải một khai báo được xử lý lúc compile. Nó là code: Ruby tạo (hoặc mở lại) một object `Class`, gán nó cho constant `Post`, và **thực thi phần body với `self` là class đó**. Mọi thứ trong body đều là lời gọi method trên `Post`:\n\n- `has_many :comments` gọi `Post.has_many(:comments)`, một class method kế thừa từ `ActiveRecord::Base`.\n- `attr_accessor :title` gọi `Module#attr_accessor`, định nghĩa hai instance method.\n- `private` không có argument là một method thay đổi visibility mặc định của các `def` phía sau; `private def foo` chạy được vì `def` trả về tên method dưới dạng Symbol (2.1+).\n- `def self.find_recent` định nghĩa method trên object mà `self` đang trỏ tới — chính class — tức là trong singleton class của nó.\n\nVậy `self` là chìa khóa để đọc Ruby: ở top level nó là `main` (một `Object`), trong class body nó là class, trong instance method nó là receiver, trong `class << self` nó là singleton class. `def` luôn định nghĩa vào \"class hiện tại\" (*definee*), thường nhưng không phải lúc nào cũng là class của `self` — `class_eval` và `instance_eval` thay đổi nó, như ta sẽ thấy sau.\n\nCác quan hệ tạo thành một vòng khép kín nhỏ: `Post.class` là `Class`; `Class.superclass` là `Module`; `Module.superclass` là `Object`; `Object.superclass` là `BasicObject`. **Module** là một túi chứa method và constant, không thể tạo instance hay kế thừa; **class** là một module có thể tạo instance và có superclass. Cả hai đều là object có method, instance variable và singleton class riêng.\n\nVì class là object, chúng có thể giữ **instance variable ở mức class** (`@count` bên trong `def self.x`) — riêng cho từng class và *không* chia sẻ với subclass — trong khi **class variable** (`@@count`) được chia sẻ trên toàn bộ cây subclass. `class_attribute` của Rails cho bạn giá trị theo từng class mà subclass kế thừa và override được mà không rò ngược lên trên; `cattr_accessor`/`mattr_accessor` được xây trên `@@` và dùng chung. Tất cả những thứ này là state toàn cục của process, được mọi thread của Puma dùng chung."
+    },
+    {
+      "type": "explanation",
+      "title": "Singleton class (eigenclass)",
+      "content": "Mọi object đều có thể có những method chỉ thuộc về riêng nó. `def post.preview; end` hay `post.define_singleton_method(:preview) {}` hoạt động bằng cách tạo một class ẩn — **singleton class** (còn gọi là eigenclass hay metaclass) — chèn nó vào giữa object và class thật của nó, rồi đặt method vào đó. `obj.singleton_class` trả về class này, `obj.singleton_methods` liệt kê các method của nó, còn `obj.class` bỏ qua nó (chỉ báo class thật).\n\n**Class method chỉ là singleton method của một class object.** Ba cách sau là tương đương:\n\n```ruby\nclass Post\n  def self.published; end\n  class << self          # opens Post's singleton class\n    def drafts; end\n  end\nend\ndef Post.archived; end\n```\n\n`class << self` là cách idiomatic để định nghĩa nhiều class method, đặt một số thành private (`private` bên trong nó), hoặc dùng `attr_accessor` ở mức class.\n\nSingleton class của các class tạo thành một cây kế thừa song song: superclass của `#<Class:Post>` là `#<Class:ApplicationRecord>`. Đó là cách class method được kế thừa — `Post.where` được tìm thấy bằng cách đi lên chuỗi singleton class tới singleton class của `ActiveRecord::Base` (nơi `where` được delegate sang một relation).\n\n**`extend` là `include` vào singleton class.** `obj.extend(Mod)` làm các instance method của `Mod` dùng được trên đúng object đó; `Post.extend(Mod)` biến chúng thành class method của `Post`. Extend từng object lúc runtime khá tiện (pattern DCI, decorate một record) nhưng mỗi object được extend lại có singleton class riêng, tốn bộ nhớ và làm cache method kém hiệu quả hơn."
+    },
+    {
+      "type": "explanation",
+      "title": "Method lookup: ancestors, include, prepend, extend",
+      "content": "Khi bạn gọi `record.save`, Ruby đi dọc một danh sách tuyến tính và gọi `save` **đầu tiên** nó tìm thấy. Với một instance của `Record`, danh sách đó là `Record.ancestors`, đứng trước là singleton class của object nếu nó có:\n\n1. **Singleton class** của object (và các module được `extend` vào object, mới nhất trước).\n2. Các module được **prepend** vào `Record` (prepend sau cùng đứng trước).\n3. Chính `Record`.\n4. Các module được **include** vào `Record` (include sau cùng đứng trước).\n5. `Record.superclass` cùng các prepend/include của nó, rồi lên tiếp qua `Object`, `Kernel` và `BasicObject`.\n\nNếu không có gì khớp, Ruby đi lại từ đầu để tìm **`method_missing`**; `BasicObject#method_missing` raise `NoMethodError`.\n\n**`super`** tiếp tục cuộc tìm kiếm từ mục *kế tiếp* sau module hay class đã định nghĩa method hiện tại — nó không có nghĩa là \"class cha\". Đó là lý do `prepend` là cách sạch sẽ để bọc một method: `save` của module được prepend chạy trước rồi gọi `super` để tới `save` của chính class. Trước khi có `prepend` (Ruby 2.0), Rails dùng `alias_method_chain` (`save_without_audit`/`save_with_audit`), thứ bị deprecate ở Rails 5 vì các chuỗi từ những gem khác nhau giẫm chân lên nhau.\n\nHai điểm tinh tế:\n- Một module xuất hiện **nhiều nhất một lần** trong chuỗi ancestors. Include lại nó (hoặc include trong một subclass vốn đã có nó qua class cha) không có tác dụng gì với chuỗi đó.\n- Thứ tự `include` có ý nghĩa: với `include A; include B`, `B` đứng trước trong lookup, nên `B#x` thắng và `super` của nó tới được `A#x`.\n\nReflection cho bạn sự thật khi bị lạc: `Record.ancestors`, `obj.method(:save).owner` (module nào định nghĩa phiên bản sẽ chạy), `.source_location` (file và dòng), và `.super_method` (method kế tiếp trong chuỗi). Trong Rails console, `Post.instance_method(:comments).owner` cho bạn thấy generated module mà `has_many` đã viết vào."
+    },
+    {
+      "type": "diagram",
+      "caption": "Ruby gọi method khớp đầu tiên theo thứ tự này; `super` tiếp tục từ mục kế tiếp. `prepend` đặt module trước class (để bọc), `include` đặt phía sau (hành vi mặc định mà class có thể override), `extend` đặt vào singleton class."
+    },
+    {
+      "type": "code_example",
+      "explanation": "`Record.ancestors` bắt đầu bằng `[Auditing, Record, Persistence, Object]`, nên `save` chạy Auditing trước, `super` của nó tới Record, và `super` của Record tới Persistence. `extend` đặt `Finders` vào singleton class của Record, biến `find_all` thành class method. Một singleton method trên một instance override mọi thứ, nhưng chỉ cho object đó. Lưu ý `superclass` bỏ qua module còn `ancestors` thì liệt kê chúng. Output đã kiểm tra với CRuby.",
+      "label": "Chuỗi lookup"
+    },
+    {
+      "type": "explanation",
+      "title": "Hook và cách ActiveSupport::Concern hoạt động",
+      "content": "Ruby gọi các **hook method** trên module và class khi cấu trúc thay đổi, và framework dùng chúng để chạy code \"lúc khai báo\":\n\n- `Module#included(base)` / `extended(base)` / `prepended(base)` — sau khi một module được mix vào. Pattern kinh điển là `def self.included(base) = base.extend(ClassMethods)`, để một lần `include` thêm được cả instance method lẫn class method.\n- `Class#inherited(subclass)` — khi một subclass được định nghĩa. Rails dùng nó để theo dõi descendant và khởi tạo state riêng cho từng subclass.\n- `Module#method_added`, `const_missing`, `append_features` (method mà `include` thật sự gọi để chèn module) và nhiều nữa.\n\nPattern `included` viết tay có hai vấn đề mà **`ActiveSupport::Concern`** giải quyết:\n\n1. **Boilerplate.** Concern cho phép bạn viết `included do ... end` (một block sẽ được `class_eval` trong class include nó, nên `has_many`, `scope`, `validates` và callback chạy được ở đó) và `class_methods do ... end` (hoặc một module `ClassMethods` lồng bên trong), được extend tự động. Rails 6.1 thêm `prepended do ... end` và hỗ trợ `prepend` cho concern.\n2. **Phụ thuộc giữa các module.** Nếu concern `Taggable` include concern `Searchable`, mà block `included` của `Searchable` gọi `scope`, thì bản Ruby thuần sẽ chạy block đó với `base = Taggable` — một module không có method `scope` — và crash. `Concern` override `append_features`: khi base bản thân là một concern, nó **ghi lại phụ thuộc và hoãn lại**; khi cuối cùng được include vào một class thật, nó include các phụ thuộc trước rồi chạy mọi block `included` đã hoãn trên class đó.\n\nConcern là mixin, không phải kiến trúc: chúng chia một model lớn ra nhiều file nhưng vẫn là một class, một namespace cho method và một bộ callback. Hai concern định nghĩa cùng một method sẽ âm thầm override nhau theo thứ tự include. Concern tốt là một vai trò gắn kết, tự chứa (`SoftDeletable`, `Publishable`) với test riêng; \"concern làm ngăn kéo tạp nham\" là lời phàn nàn phổ biến khi code review."
+    },
+    {
+      "type": "diagram",
+      "caption": "`include` gọi `append_features` rồi gọi hook `included`. Concern tận dụng thời điểm đó để extend class method và evaluate các block `included` đã lưu bên trong class thật, sau khi đã include những concern mà nó phụ thuộc."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "`MiniConcern` lưu các block `included do` và, bên trong `append_features`, extend `ClassMethods` rồi `class_eval` các block với `self` = class include nó — phần lõi của `ActiveSupport::Concern`, chỉ thiếu xử lý phụ thuộc. `def` bên trong `class_eval` định nghĩa instance method; bên trong `instance_eval` trên một class thì định nghĩa singleton (class) method. Refinement chỉ thêm `String#blank?` sau `using`, và chỉ trong file này. Output đã kiểm tra với CRuby.",
+      "label": "Concern 20 dòng, eval và refinement"
+    },
+    {
+      "type": "explanation",
+      "title": "Dynamic dispatch: send, public_send, method_missing",
+      "content": "**`send(:name, *args)`** gọi method theo tên và **bỏ qua visibility**, nên nó với tới được cả private method. **`public_send`** tôn trọng visibility và là thứ bạn cần khi tên method đến từ bất cứ đâu gần input của user — kết hợp với allowlist. `params[:sort].then { |col| relation.public_send(col) }` mà không có allowlist sẽ cho user gọi `destroy_all`; `send` còn cho họ gọi cả private method, như các helper bọc `system`. `__send__` tồn tại cho những object tự định nghĩa lại `send` (socket, mailer).\n\n**`method_missing(name, *args, &block)`** chạy khi lookup thất bại. Nó là nền cho proxy, delegator và DSL. Quy tắc để làm đúng:\n- **Gọi `super`** cho những tên bạn không xử lý, để lỗi gõ nhầm vẫn raise `NoMethodError` với thông báo hữu ích thay vì trả về `nil`.\n- **Định nghĩa `respond_to_missing?`** cho khớp. Khi đó `respond_to?`, `method(:name)` và các kiểm tra duck typing mới chạy đúng; quên nó là comment review phổ biến nhất với code dùng `method_missing`.\n- **Forward keyword và block.** Từ 3.0, một proxy `method_missing(name, *args)` âm thầm biến keyword thành Hash. Dùng `(name, *args, **kwargs, &block)` hoặc `ruby2_keywords`.\n- **Ưu tiên định nghĩa method ở lần dùng đầu.** Một ghost method phải trả giá một lần lookup thất bại ở mỗi lời gọi. Dynamic finder của Rails (`find_by_email`) đi qua `method_missing` một lần rồi định nghĩa một method thật, nên các lời gọi sau là dispatch bình thường.\n\n**`define_method(name) { |args| ... }`** tạo một method thật từ một block. Block là closure, nên nó capture được biến vòng lặp và cấu hình — đúng thứ mà một macro như `attribute :title` cần. Cách thay thế, `class_eval`/`module_eval` dạng string với `__FILE__, __LINE__ + 1`, compile source Ruby thật; Rails dùng nó rất nhiều (ví dụ `delegate`, attribute method) vì method sinh ra trông như viết tay trong backtrace và trước đây chạy nhanh hơn method dựa trên closure. Đừng bao giờ nội suy input không tin cậy vào một string được eval: đó là code injection.\n\n**`instance_variable_get/set`** đọc và ghi state của object khác, đi vòng qua interface của nó. Chúng ổn bên trong macro của chính bạn (như ví dụ dưới đây) và trong serializer hay test helper, còn ở chỗ khác là smell. `instance_variable_defined?` phân biệt \"chưa gán\" với \"nil\"."
+    },
+    {
+      "type": "diagram",
+      "caption": "`method_missing` chỉ chạy sau một lần lookup thất bại trọn vẹn, nên mỗi lời gọi ghost đều trả giá đó. Hãy đi kèm `respond_to_missing?`, fallback về `super`, và định nghĩa method thật khi đã biết tên."
+    },
+    {
+      "type": "code_example",
+      "explanation": "`attribute` là một macro ở mức class (được thêm bởi hook `included`) viết ra reader, writer và predicate bằng `define_method` vào một generated module ẩn danh được include vào class — đúng bố cục Rails dùng, nên `Post#title` có thể override reader sinh ra và gọi `super`. `Settings` trả lời ghost method qua `method_missing`, khai báo chúng qua `respond_to_missing?`, và gọi `super` cho tên lạ để lỗi gõ nhầm vẫn là `NoMethodError` thật. `send` bỏ qua `private`; `public_send` thì không. Output đã kiểm tra với CRuby.",
+      "label": "Macro và ghost method"
+    },
+    {
+      "type": "explanation",
+      "title": "class_eval, instance_eval và những người bạn",
+      "content": "Các method này chạy một block (hoặc string) với `self` khác *và* definee khác:\n\n| Method | `self` bên trong | `def` định nghĩa | Dùng điển hình |\n|---|---|---|---|\n| `Klass.class_eval { }` (alias `module_eval`) | `Klass` | instance method của `Klass` | Mở lại một class mà bạn chỉ có trong một biến, chạy các block `included` |\n| `obj.instance_eval { }` | `obj` | singleton method của `obj` | Block DSL (`configure { port 80 }`), đọc nội bộ trong test |\n| `Klass.instance_eval { }` | `Klass` | class (singleton) method | Hiếm; thường `class << self` rõ ràng hơn |\n| `instance_exec(*args) { }`, `class_exec` | như trên | như trên | Giống các dạng `_eval` nhưng truyền được argument vào block |\n\nCác DSL builder (routes trong `config/routes.rb`, định nghĩa FactoryBot, block `describe` của RSpec) dùng `instance_eval`/`instance_exec` để bạn có thể viết tên method trần bên trong block. Cái giá: trong block đó, `self` không còn là object của bạn, nên helper method và instance variable của bạn không ở chỗ bạn nghĩ. Vì thế nhiều library yield builder ra thay vào đó (`Rails.application.configure do |config|` — bạn viết `config.x`), hoặc truyền nó khi block có khai báo parameter.\n\n`Module#define_method`, `attr_accessor`, `alias_method`, `remove_method` (chỉ xóa khỏi class này) và `undef_method` (chặn lookup hoàn toàn, kể cả bản kế thừa) hoàn thiện bộ công cụ. `Module.new { }` và `Class.new(Base) { }` tạo module và class ẩn danh — Rails dùng module ẩn danh cho các method sinh ra, và test thường dùng `Class.new(ApplicationRecord) { self.table_name = \"posts\" }`."
+    },
+    {
+      "type": "explanation",
+      "title": "Open class, monkey patching và refinement",
+      "content": "Class trong Ruby là **open**: `class String; def shout = upcase + \"!\"; end` ở bất cứ đâu trong process cũng thay đổi `String` cho tất cả. Các core extension của ActiveSupport (`blank?`, `1.day.ago`, `\"post\".pluralize`) là những monkey patch thành công nhất của hệ sinh thái. Rủi ro là có thật và đã cắn mọi codebase lớn:\n\n- **Xung đột.** Hai gem cùng thêm `String#to_slug` với quy tắc khác nhau; gem nào load sau thì thắng, tùy thứ tự trong Gemfile.\n- **Core đuổi kịp.** Ruby sau này thêm một method trùng tên với ngữ nghĩa khác. Ví dụ thật: `Array#sum` xuất hiện ở Ruby 2.4 trong khi ActiveSupport đã có bản riêng; `Hash#except` xuất hiện ở Ruby 3.0 sau nhiều năm là extension của ActiveSupport. Các library phải phát hiện và nhường cho bản của core.\n- **Tác động từ xa khó hiểu.** Một patch trong initializer thay đổi hành vi của code chẳng hề nhắc tới nó, và stack trace chỉ vào patch chứ không phải caller.\n- **Hỏng khi upgrade.** Patch một private method của gem (`SomeGem::Client.prepend(Fix)`) trói bạn vào nội bộ của nó; patch có thể âm thầm ngừng tác dụng sau một bản minor.\n\n**Cách giảm thiểu:** ưu tiên composition (một module function `Slug.call(str)`) hoặc một wrapper object; nếu buộc phải patch, dùng **`prepend`** với module có tên (hiện ra trong `ancestors`, gọi được `super`), gom mọi patch vào một thư mục (`config/initializers/patches/`) kèm comment dẫn link issue upstream và version của gem, và thêm một test sẽ fail khi upstream đã sửa.\n\n**Refinement** (stable từ Ruby 2.1) là monkey patch có phạm vi: `module StringBlank; refine String do ... end; end`, rồi `using StringBlank` kích hoạt patch theo **phạm vi từ vựng (lexical)** — chỉ cho phần còn lại của file đó (hoặc của module body chứa `using`). Code ở nơi khác, kể cả các gem bạn gọi, thấy class chưa bị patch. Giới hạn của chúng giải thích vì sao chúng hiếm gặp trong app Rails: việc kích hoạt là theo từng file, nên patch dùng khắp nơi thì cần `using` khắp nơi; và các lời gọi gián tiếp chỉ được hỗ trợ dần dần (`send` và `&:sym` tôn trọng refinement từ 2.4, `public_send` và `respond_to?` từ 2.6), nên một số đường reflection và dynamic vẫn có thể đi vòng qua chúng. Ruby 4.0 còn giới thiệu **Ruby::Box** (experimental, bật bằng `RUBY_BOX=1`), cô lập các định nghĩa — kể cả monkey patch — giữa các box; chưa phải thứ để dựa vào trên production."
+    },
+    {
+      "type": "explanation",
+      "title": "Rails dùng tất cả những thứ này ra sao",
+      "content": "**`has_many :comments`** chạy trong lúc body của `Post` được thực thi. Nó tạo một **reflection** cho association (`Post.reflect_on_association(:comments)` — metadata cho join, preload và `inverse_of`), định nghĩa `comments`, `comments=`, `comment_ids` và `comment_ids=` bên trong **generated association methods module** của model (một module ẩn danh được include vào `Post`), và đăng ký callback cho các option như `dependent: :destroy`. Vì các method nằm trong một module được include chứ không nằm trên chính `Post`, bạn có thể override chúng và gọi `super`: `def comments = super.where(hidden: false)` — dù thường thì một scope rõ ràng hơn.\n\n**Attribute method** hoàn toàn không do bạn viết. Rails đọc các cột của bảng từ schema và định nghĩa một cách lazy `title`, `title=`, `title?`, `title_changed?`, `title_was`, `saved_change_to_title?` và các method tương tự vào một **generated attribute methods module**, ở lần đầu tiên cần tới (muộn nhất là khi instance đầu tiên được tạo). Trước đó, `method_missing` và `respond_to?` lấp chỗ trống. Đó là lý do một cột được thêm bởi migration trong lúc console đang mở sẽ chưa thấy cho tới khi bạn `reload!` hoặc gọi `reset_column_information`.\n\n**Những cách dùng khác** bạn gặp hằng ngày:\n- `validates`, `before_save`, `after_commit` nối thêm vào chuỗi callback của từng class, lưu bằng `class_attribute`, nên subclass kế thừa mà không làm thay đổi class cha.\n- `scope :published, -> { where(published: true) }` định nghĩa một class method trả về relation, và cho phép relation cũng respond với nó.\n- `delegate :name, to: :author, prefix: true, allow_nil: true` sinh ra `author_name` bằng `module_eval`.\n- `enum :status, { draft: 0, published: 1 }` sinh predicate, bang method và scope cho từng giá trị.\n- `ActiveSupport::CurrentAttributes`, `Rails.application.configure`, DSL của router và việc `ActiveRecord::Relation` delegate method lạ sang class method của model đều dùng cùng các công cụ đó.\n- Autoloading: Zeitwerk (autoloader duy nhất từ Rails 7) ánh xạ tên file sang constant và dùng `Module#autoload` thay cho hook `const_missing` cũ, nên tên file phải khớp chính xác với tên constant."
+    },
+    {
+      "type": "diagram",
+      "caption": "Một macro của Rails là class method chạy lúc định nghĩa class và viết method vào các generated module. Giữ chúng ngoài bản thân class chính là điều giúp override bằng `super` khả thi."
+    },
+    {
+      "type": "explanation",
+      "title": "Cái giá về hiệu năng và khả năng debug",
+      "content": "Metaprogramming chuyển độ phức tạp từ code *của bạn* sang *runtime*. Những cái giá nên nêu trong interview:\n\n- **Tốc độ gọi.** CRuby cache kết quả method lookup theo từng call site (inline cache theo class của receiver) và YJIT chuyên biệt hóa code đã compile theo các class đó. `method_missing` phải trả một lần lookup thất bại trọn vẹn ở mỗi lời gọi; method tạo bằng `define_method` phải gọi một block, rẻ hơn trước đây nhưng vẫn chưa bằng `def` thường; dùng `extend` nhiều trên từng object riêng lẻ tạo ra nhiều singleton class và khiến call site trở thành polymorphic, thứ mà cache và JIT xử lý kém hơn.\n- **Thời gian boot và bộ nhớ.** Mỗi method sinh ra là một method object thật; app lớn với hàng trăm model và association định nghĩa hàng chục nghìn method lúc boot. Eager loading (`config.eager_load = true` trên production) làm việc này một lần trước khi fork các worker Puma, để bộ nhớ được chia sẻ copy-on-write.\n- **Khả năng grep.** `grep -rn \"def comment_ids\"` không tìm thấy gì. Engineer cần biết dùng `Post.instance_method(:comment_ids).source_location`, `owner`, `ancestors`, `show_source` trong IRB hoặc `show-source` trong Pry. \"Go to definition\" của IDE không chạy với code sinh ra.\n- **Dễ đọc và onboarding.** Một DSL ba dòng rất dễ chịu cho tới khi nó chạy sai và lời giải thích nằm trong `method_missing` của framework.\n- **Mong manh.** Monkey patch và `send` vào private API âm thầm hỏng khi upgrade; `eval` string có nội suy là rủi ro code injection.\n\nNguyên tắc ngón tay cái cho code ứng dụng: **viết bản tường minh trước**; dùng `define_method` khi bạn sẽ phải copy cùng một method từ 5 lần trở lên, gần như không bao giờ dùng `method_missing` (dùng `define_method`, `delegate` hoặc `SimpleDelegator`), và giữ metaprogramming ở một vài chỗ mang tính framework, được test kỹ."
+    },
+    {
+      "type": "explanation",
+      "title": "Những lỗi thường gặp",
+      "content": "- **`method_missing` mà không có `respond_to_missing?`** hoặc không gọi `super` cho tên lạ (gõ nhầm trả về `nil` thay vì raise).\n- **Proxy làm rơi keyword hoặc block** sau khi Ruby 3.0 tách keyword (`def method_missing(name, *args)`).\n- **Dùng `send` với input của user**, hoặc không có allowlist. Dùng `public_send` cộng một danh sách tường minh các tên được phép.\n- **Đặt state vào `@@class_variables`** ở base class rồi ngạc nhiên khi mọi subclass dùng chung và ghi đè nó. Dùng `class_attribute` hoặc instance variable ở mức class.\n- **Tưởng `super` nghĩa là \"class cha\"**: nó là \"mục kế tiếp trong `ancestors`\", có thể là một module.\n- **Monkey patch bằng `class Foo; def bar` đè lên method có sẵn**, làm mất bản gốc. Dùng `prepend` + `super`, và ghi lại lý do.\n- **Override association hoặc attribute method sinh ra trên class mà không gọi `super`**, rồi thắc mắc vì sao dirty tracking hay preload bị hỏng.\n- **Metaprogramming chỉ để tiết kiệm ba dòng.** Code tường minh đọc, grep và chạy đều nhanh hơn."
+    },
+    {
+      "type": "callout",
+      "content": "**Bảo mật:** `send`, `constantize`, `instance_variable_get` và `class_eval` dạng string biến dữ liệu thành đường đi của code. `params[:type].constantize.new` cho client tạo instance của bất kỳ class nào trong process; `obj.send(params[:method])` cho họ gọi `destroy` hay private method. Luôn ánh xạ giá trị từ bên ngoài qua allowlist (`{ \"csv\" => CsvExport, \"pdf\" => PdfExport }.fetch(params[:format])`). Brakeman phát hiện phần lớn các pattern này."
+    },
+    {
+      "type": "explanation",
+      "title": "Chủ đề này xuất hiện thế nào trong interview",
+      "content": "Các câu hỏi điển hình, kèm câu trả lời mức mid và phần câu trả lời senior bổ sung:\n\n**1. \"`include`, `extend` và `prepend` khác nhau thế nào?\"**\nMid: include thêm instance method, extend thêm class method. Senior: vẽ chuỗi ancestors — prepend đứng trước class (nên bọc được bằng `super`), include đứng sau, extend vào singleton class của receiver (bất kỳ object nào, không chỉ class) — và nhắc rằng một module chỉ xuất hiện một lần trong mỗi chuỗi.\n\n**2. \"Class method nằm ở đâu?\"** Trong singleton class của class; các singleton class phản chiếu cây kế thừa, đó là cách `Post.where` được phân giải. Điểm cộng: `class << self` và private class method.\n\n**3. \"`has_many` hoạt động thế nào?\"** Nó là class method chạy lúc định nghĩa class; nó tạo reflection, định nghĩa method trong một generated module (để bạn override bằng `super`) và đăng ký callback. Attribute method được sinh lazy từ schema.\n\n**4. \"Giải thích `ActiveSupport::Concern`. Sao không chỉ dùng `self.included`?\"** Block `included do` được evaluate trong class chủ, `class_methods`, và xử lý phụ thuộc giữa các concern qua `append_features`.\n\n**5. \"Khi nào bạn dùng `method_missing`? Còn phải implement gì nữa?\"** Hiếm khi; `respond_to_missing?`, `super` cho tên lạ, forward keyword, và tốt nhất là định nghĩa method ở lần gọi đầu.\n\n**6. \"`send` và `public_send`?\"** Visibility; rồi tới góc nhìn bảo mật với input của user.\n\n**7. \"Refinement là gì và vì sao hiếm khi được dùng?\"** Patch có phạm vi lexical; kích hoạt theo từng file và giới hạn với lời gọi gián tiếp.\n\n**8. \"Kể một lần metaprogramming làm khổ bạn.\"** Hãy có một câu chuyện thật: một monkey patch hỏng khi upgrade, một proxy `method_missing` nuốt lỗi gõ nhầm, hay một class variable bị dùng chung giữa các subclass. Giải thích bạn tìm ra nó thế nào (`ancestors`, `source_location`) và đã thay bằng gì.\n\nCâu trả lời tốt cho bất kỳ câu nào ở trên đều phác ra chuỗi lookup trên bảng. Interviewer chủ yếu muốn thấy bạn lập luận được từ \"một lời gọi method là một lần đi dọc `ancestors`\" tới hành vi đang thấy trước mặt."
+    },
+    {
+      "type": "callout",
+      "content": "**Bộ công cụ debug nên nêu tên:** `obj.class.ancestors`, `obj.singleton_class.ancestors`, `obj.method(:x).owner`, `.source_location`, `.super_method`, `Klass.instance_methods(false)`, `obj.singleton_methods`, và `show_source Post#comments` trong IRB. Với chúng, bạn trả lời được câu \"method này từ đâu ra?\" trong vài giây ở bất kỳ Rails console nào."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Class body là code được thực thi với `self` = class.** `has_many`, `validates`, `attr_accessor` và `private` là các lời gọi method bình thường trên class. Class là instance của `Class` (`Class < Module < Object < BasicObject`).",
+        "**Singleton class:** mọi object đều có thể có method riêng trong một class ẩn nằm giữa nó và class thật. Class method là singleton method của class object; singleton class phản chiếu cây kế thừa, nên class method được kế thừa. `class << self` mở nó ra.",
+        "**Method lookup** đi qua: singleton class (và module được extend) → prepended module → class → included module (sau cùng trước) → superclass … → `Object`, `Kernel`, `BasicObject` → rồi `method_missing`. `super` nghĩa là \"mục kế tiếp trong `ancestors`\", không phải \"class cha\".",
+        "**`prepend` để bọc, `include` để cung cấp mặc định, `extend` để thêm vào singleton class của một object.** `prepend` + `super` đã thay thế `alias_method_chain`.",
+        "**Hook** (`included`, `extended`, `prepended`, `inherited`, `method_added`) chạy lúc khai báo. **`ActiveSupport::Concern`** thêm `included do`/`class_methods do` và xử lý phụ thuộc giữa các concern bằng cách hoãn block `included` cho tới khi một class thật include chúng.",
+        "**`method_missing`** phải gọi `super` cho tên lạ, đi kèm `respond_to_missing?`, forward `**kwargs` và `&block`, và lý tưởng là định nghĩa method thật ở lần dùng đầu. Nó trả giá một lần lookup thất bại cho mỗi lời gọi.",
+        "**`define_method`** tạo method thật từ closure; `class_eval` dạng string với `__FILE__, __LINE__` tạo method trông như viết tay (Rails dùng cả hai). **`send` bỏ qua visibility, `public_send` tôn trọng nó**; đừng bao giờ truyền input của user mà không có allowlist.",
+        "**`class_eval`** (definee = class, `def` tạo instance method) và **`instance_eval`** (definee = singleton class của receiver); DSL dùng `instance_eval`/`instance_exec` và trả giá bằng một `self` gây bất ngờ.",
+        "**Monkey patching** có rủi ro xung đột, core thêm method trùng tên về sau (`Array#sum` ở 2.4, `Hash#except` ở 3.0) và hỏng khi upgrade; dùng `prepend` với module có tên, gom tập trung và test các patch. **Refinement** có phạm vi lexical theo `using` và hiếm được dùng vì phải kích hoạt theo từng file.",
+        "**Rails** viết association và attribute method vào generated module (override bằng `super`), lưu callback trong `class_attribute`, và Zeitwerk dùng `Module#autoload`. **Cái giá:** ghost call chậm hơn, tốn bộ nhớ lúc boot, khó grep — debug bằng `ancestors`, `owner`, `source_location`."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Cho `class Record; include A; prepend B; end`, phần đầu của `Record.ancestors` là gì?",
+      "options": [
+        "`[Record, A, B, Object]`",
+        "`[A, Record, B, Object]`",
+        "`[B, Record, A, Object]`",
+        "`[Record, B, A, Object]`"
+      ],
+      "explanation": "Module được prepend đứng trước class và module được include đứng sau, nên lookup kiểm tra `B`, rồi `Record`, rồi `A`. `B#m` có thể bọc `Record#m` bằng cách gọi `super`."
+    },
+    {
+      "id": "q2",
+      "question": "Ruby lưu method được định nghĩa bằng `def self.recent` bên trong `class Post` ở đâu?",
+      "options": [
+        "Trong `Post` dưới dạng private instance method",
+        "Trong singleton class của `Post`",
+        "Trong `Class`, nên mọi class đều có nó",
+        "Trong `Object`"
+      ],
+      "explanation": "Trong class body `self` là `Post`, nên `def self.recent` định nghĩa một singleton method trên object `Post`, tức trong `Post.singleton_class`. Subclass gọi được nó vì singleton class phản chiếu cây kế thừa."
+    },
+    {
+      "id": "q3",
+      "question": "`obj.extend(Mod)` làm gì?",
+      "options": [
+        "Thêm method của `Mod` vào mọi instance của `obj.class`",
+        "Copy vĩnh viễn method của `Mod` vào `obj.class`",
+        "Biến `Mod` thành subclass của `obj.class`",
+        "Include `Mod` vào singleton class của `obj`, nên chỉ `obj` có thêm các method đó"
+      ],
+      "explanation": "`extend` là `include` vào singleton class của receiver. Nếu receiver là class, các method trở thành class method; nếu là object thường, chỉ object đó có thêm chúng."
+    },
+    {
+      "id": "q4",
+      "question": "Một proxy dùng `method_missing` chạy được, nhưng `proxy.respond_to?(:region)` trả về `false`. Còn thiếu gì?",
+      "options": [
+        "`respond_to_missing?` trả về true cho những tên mà nó xử lý",
+        "Một lời gọi `super` bên trong `method_missing`",
+        "Định nghĩa `public_send`",
+        "Gọi `define_method` trong `initialize`"
+      ],
+      "explanation": "`respond_to?` hỏi `respond_to_missing?` với những method chưa được định nghĩa. Thiếu nó, kiểm tra duck typing và `method(:region)` sẽ fail dù lời gọi vẫn chạy."
+    },
+    {
+      "id": "q5",
+      "question": "Vì sao `ActiveSupport::Concern` override `append_features` thay vì chỉ dựa vào `self.included`?",
+      "options": [
+        "Để biến method của concern thành private",
+        "Để ngăn concern bị prepend",
+        "Để hoãn các block `included` và phụ thuộc của concern cho tới khi nó được include vào một class thật, chứ không phải vào một concern khác",
+        "Vì `self.included` không tồn tại trong Ruby 3"
+      ],
+      "explanation": "Nếu concern A include concern B, block `included` của B lẽ ra sẽ chạy với `base = A`, một module không có `scope`, `has_many`... Concern ghi lại phụ thuộc và chạy các block khi A được include vào một class."
+    },
+    {
+      "id": "q6",
+      "question": "Khác biệt then chốt giữa `send` và `public_send` là gì?",
+      "options": [
+        "`send` nhanh hơn vì bỏ qua method lookup",
+        "`public_send` raise `NoMethodError` với private và protected method, còn `send` thì gọi được chúng",
+        "`send` chỉ nhận Symbol, `public_send` nhận cả String",
+        "`public_send` không forward block"
+      ],
+      "explanation": "Cả hai đều thực hiện lookup bình thường và nhận Symbol hoặc String. `send` bỏ qua visibility nên với tới được private method; `public_send` tôn trọng nó, vì thế là lựa chọn an toàn hơn với input từ bên ngoài (vẫn cần allowlist)."
+    },
+    {
+      "id": "q7",
+      "question": "Bên trong `Comment.instance_eval do def table_name = \"comments\" end`, `def` định nghĩa cái gì?",
+      "options": [
+        "Một instance method trên `Comment`",
+        "Một method trên `Object`",
+        "Không gì cả — `def` không được phép bên trong `instance_eval`",
+        "Một singleton (class) method trên `Comment`"
+      ],
+      "explanation": "`instance_eval` đặt cả `self` lẫn definee thành singleton class của receiver, nên `def` tạo ra `Comment.table_name`. `class_eval` thì sẽ tạo instance method."
+    },
+    {
+      "id": "q8",
+      "question": "Refinement được kích hoạt thế nào?",
+      "options": [
+        "Theo phạm vi lexical, bằng `using`, cho phần còn lại của file hoặc module body đó",
+        "Toàn cục, ngay khi file định nghĩa chúng được require",
+        "Theo từng thread, bằng `Thread.current[:refinements]`",
+        "Theo từng object, bằng `extend`"
+      ],
+      "explanation": "Refinement được kích hoạt bằng `using` và áp dụng theo phạm vi lexical từ điểm đó tới cuối file (hoặc module body). Code ở file khác, kể cả gem, vẫn thấy class gốc."
+    },
+    {
+      "id": "q9",
+      "question": "Vì sao một model Rails có thể override `def comments` và gọi `super`?",
+      "options": [
+        "Vì `has_many` định nghĩa `comments` trong một generated module được include vào model, đứng sau model trong `ancestors`",
+        "Vì `super` luôn gọi `ActiveRecord::Base`",
+        "Vì Rails dùng `method_missing` cho association",
+        "Vì `has_many` dùng `prepend`"
+      ],
+      "explanation": "Association method nằm trong một generated module ẩn danh được include vào model. Method định nghĩa trên chính model đứng trước trong lookup, và `super` tới được bản sinh ra."
+    },
+    {
+      "id": "q10",
+      "question": "Ở base class, `@@cache = {}` được gán, và mỗi subclass gán `@@cache = ...` với dữ liệu riêng. Điều gì xảy ra?",
+      "options": [
+        "Mỗi subclass có bản copy riêng",
+        "Ruby raise vì class variable là read-only",
+        "Mọi subclass và base dùng chung một class variable, nên chúng ghi đè lên nhau",
+        "Chỉ subclass được load sau cùng đọc được nó"
+      ],
+      "explanation": "Class variable được dùng chung trên toàn bộ cây kế thừa. Muốn giá trị riêng cho từng class thì dùng instance variable ở mức class hoặc `class_attribute` của Rails, thứ mà subclass override được mà không ảnh hưởng class cha."
+    }
+  ]
+}

@@ -1,0 +1,279 @@
+{
+  "id": "phase22_nodejs-streams-buffers-backpressure",
+  "title": "Streams, Buffers & Backpressure",
+  "phase": 22,
+  "week": 64,
+  "icon": "code",
+  "tagline": "Move gigabytes through a Node.js service with flat memory: Buffers and encodings, the four stream types, backpressure, and pipeline() done right.",
+  "readTime": "~27 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Most Node.js memory incidents have the same root cause: some code held a whole thing in memory when it only needed a piece at a time. A CSV import reads a 2 GB file with `fs.readFile`. An upload endpoint collects the request body into one Buffer before sending it to S3. An export endpoint builds a 500 MB JSON string. Each works in development with a 3 MB sample and crashes the pod in production.\n\n**Streams** are Node's answer. They process data chunk by chunk, so memory depends on the chunk size, not the data size. They also give you **backpressure**: a slow consumer automatically slows down a fast producer, all the way back to the TCP socket. Underneath streams are **Buffers**, Node's raw byte arrays. Most encoding bugs come from treating them like strings.\n\nThis chapter covers what interviewers probe and what production punishes: byte-vs-character pitfalls, the four stream types, what `highWaterMark` really means, the `write()`/`'drain'` contract, why `pipeline()` replaced `.pipe()`, object-mode and async-generator transforms, Web Streams interop, and three real designs (CSV import, upload proxy to S3, streaming HTTP exports)."
+    },
+    {
+      "type": "analogy",
+      "title": "A Bottling Line With Sensors",
+      "content": "Picture a bottling plant. Bottles move on a conveyor from the **filling machine** (Readable) through a **labeller** (Transform) to the **packing station** (Writable). Between machines there is a small **buffer table** that holds a few bottles. Its size is the `highWaterMark`.\n\nWhen the packing station falls behind and its table fills, a sensor turns on a red light (`write()` returns `false`). A well-run line stops the labeller, then the filler. The filler stops pulling from the warehouse (the TCP socket stops reading, and the sender slows down). When the table empties, a green light (`'drain'`) restarts everything. Nothing piles up, and the floor never needs more than a few tables' worth of space.\n\nA badly run line ignores the red light. Bottles keep coming and get stacked on the floor around the packer. The plant works until the floor is full, and then everything stops at once. That is a Node process growing to its heap limit because someone ignored `write()`'s return value."
+    },
+    {
+      "type": "explanation",
+      "title": "Buffers: Bytes, Not Characters",
+      "content": "A **`Buffer`** is a fixed-length sequence of bytes. It is a subclass of `Uint8Array` whose memory lives **outside the V8 heap** (it shows up as `arrayBuffers`/`external` in `process.memoryUsage()`). Sockets and files deliver Buffers. Strings appear only when you decode them.\n\nThe rules that prevent real bugs:\n- **Length is not size.** `'chào'.length` is 4 (UTF-16 code units), but it is 5 bytes in UTF-8. An emoji is 2 code units and 4 bytes. Use `Buffer.byteLength(str)` for `Content-Length` and for size limits.\n- **Encodings**: `utf8` (default), `base64`, `base64url` (URL-safe, used in JWTs), `hex`, `latin1`, `ascii`, `utf16le`. `Buffer.from(str, enc)` encodes and `buf.toString(enc)` decodes.\n- **Chunks split characters.** A network chunk can end in the middle of a multi-byte character. Decoding each chunk separately produces `U+FFFD` replacement characters (the \"Vietnamese text sometimes shows �\" bug). Use `readable.setEncoding('utf8')` or a `StringDecoder`, which holds incomplete bytes until the next chunk arrives.\n- **`subarray()` is a view, not a copy.** Writes show through, and keeping a 10-byte view of a 50 MB Buffer keeps all 50 MB alive. Use `Buffer.from(view)` to copy what you keep. (`buf.slice()` behaves like `subarray()` and is deprecated.)\n- **`Buffer.alloc(n)` is zero-filled. `Buffer.allocUnsafe(n)` is not**, and small unsafe allocations come from a shared 8 KiB pool. Never send an `allocUnsafe` buffer before you have overwritten every byte, or you may leak another request's data.\n- **Limits**: a single string can hold at most about 512 MiB of characters (`buffer.constants.MAX_STRING_LENGTH` is 536,870,888 on 64-bit V8). `buf.toString()` on a 1 GB file throws, even if memory is free."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Example",
+      "code": "const { StringDecoder } = require('node:string_decoder');\n\n// 1. Characters are not bytes.\nconst s = 'Xin chào 👋';\nconst buf = Buffer.from(s, 'utf8');\nconsole.log(s.length, buf.length);            // 11 14  (UTF-16 code units vs UTF-8 bytes)\nconsole.log(buf.toString('hex').slice(0, 16)); // 58696e206368c3a0  (\"à\" is 2 bytes: c3 a0)\nconsole.log(buf.toString('base64'));           // WGluIGNow6BvIPCfkYs=\nconsole.log(Buffer.byteLength(s));             // 14  -> use this for Content-Length\n\n// 2. A multi-byte character split across two chunks.\nconst chunk1 = buf.subarray(0, 7);  // ends in the middle of \"à\"\nconst chunk2 = buf.subarray(7);\nconsole.log(chunk1.toString() + chunk2.toString()); // \"Xin ch��o 👋\" -> two replacement chars\nconst dec = new StringDecoder('utf8');\nconsole.log(dec.write(chunk1) + dec.write(chunk2) + dec.end()); // Xin chào 👋\n// (readable.setEncoding('utf8') uses a StringDecoder for you)\n\n// 3. subarray() is a view, not a copy.\nconst view = buf.subarray(0, 3);\nview[0] = 0x59; // 'Y'\nconsole.log(buf.toString().slice(0, 3)); // Yin  -> the original changed too\n\n// 4. allocUnsafe() may contain old memory: always fill it before exposing it.\nconst safe = Buffer.alloc(8);        // zero-filled\nconst fast = Buffer.allocUnsafe(8);  // uninitialised (may come from the shared 8 KiB pool)\nconsole.log(safe, fast.length);      // <Buffer 00 00 00 00 00 00 00 00> 8",
+      "explanation": "Each block is a bug that shows up in production. Wrong `Content-Length` truncates responses with non-ASCII text. Per-chunk decoding corrupts characters at chunk boundaries, and only for some inputs, which makes it hard to reproduce. Shared views cause both surprising mutation and memory retention. `allocUnsafe` without filling is a data-leak vulnerability (this is why `new Buffer(n)` was deprecated)."
+    },
+    {
+      "type": "explanation",
+      "title": "Why Streams, and the Four Types",
+      "content": "Without streams, memory is **O(data size)** and the first byte goes out only after the last byte arrives. With streams, memory is **O(chunk × stages)**, processing starts immediately, and stages compose like Unix pipes.\n\n| Type | Role | Core examples |\n|---|---|---|\n| **Readable** | produces data | `fs.createReadStream`, `http.IncomingMessage` (the request on a server), `process.stdin` |\n| **Writable** | consumes data | `fs.createWriteStream`, `http.ServerResponse`, `process.stdout` |\n| **Duplex** | readable *and* writable, two independent sides | `net.Socket`, TLS sockets, WebSocket streams |\n| **Transform** | a Duplex whose output is computed from its input | `zlib.createGzip()`, `crypto.createHash()` / ciphers |\n\nEvery stream is an `EventEmitter` with an **internal buffer**. A Readable buffers data that was produced but not yet consumed. A Writable buffers data written but not yet flushed to the destination. A Duplex has one of each, which is why a socket has separate `readableHighWaterMark` and `writableHighWaterMark`.\n\nStreams carry either **bytes** (Buffers or strings) or, in **object mode**, any JS value except `null` (`null` means end of stream). In object mode, `highWaterMark` counts **objects**, not bytes."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  SOCK[\"net.Socket<br/>Duplex\"] --> REQ[\"http request<br/>Readable\"]\n  REQ --> GUNZIP[\"zlib.createGunzip()<br/>Transform\"]\n  GUNZIP --> PARSE[\"CSV parser, object mode<br/>Transform\"]\n  PARSE --> DB[\"batch inserter<br/>Writable\"]\n  DB --> RES[\"http response<br/>Writable\"]\n  RES --> SOCK",
+      "caption": "The four stream types in a typical server pipeline. The request is Readable, gunzip and the parser are Transforms, the database writer is a Writable, and the TCP socket underneath both request and response is a Duplex."
+    },
+    {
+      "type": "explanation",
+      "title": "Readable Internals and What highWaterMark Means",
+      "content": "A Readable calls its `_read()` to ask the source for data and buffers whatever is `push()`ed. **`highWaterMark` is a threshold, not a cap**: once the buffer reaches it, `push()` returns `false` and the stream stops calling `_read()` until a consumer takes data. A single `push()` of 10 MB still succeeds, and the buffer can exceed the mark.\n\nDefaults: **64 KiB** for byte streams since Node 22 (it was 16 KiB before, and is still 16 KiB on Windows), **16 objects** in object mode, and 64 KiB for `fs.createReadStream`. Raising it to 1 MiB can speed up bulk file copies. Lowering it reduces memory per connection when you hold 50,000 sockets.\n\nA Readable is in one of two modes:\n- **Paused** (the initial mode): data waits in the buffer until you call `read()`, usually inside a `'readable'` handler.\n- **Flowing**: data is pushed to you as `'data'` events as fast as it arrives. Attaching a `'data'` listener, calling `resume()` or calling `pipe()` switches to flowing.\n\nThe trap: a `'data'` listener **does not do backpressure for you**. If the handler starts async work (`stream.on('data', async (row) => await db.insert(row))`), the stream keeps emitting, and you get thousands of concurrent inserts and an exhausted connection pool. Use `pipeline()` or `for await`, which pull one chunk at a time."
+    },
+    {
+      "type": "explanation",
+      "title": "Backpressure: The write() / 'drain' Contract",
+      "content": "`writable.write(chunk)` **always accepts the chunk**, buffering it if the destination is busy. Its return value is advice: **`false` means \"my buffer is at or above `highWaterMark`, stop until I emit `'drain'`\"**. If you ignore that and keep writing, the buffer grows without limit. Ignoring `write()` is the classic Node memory leak: a fast producer (a DB cursor, a file read, a loop) feeding a slow consumer (a mobile client on 3G, S3, a slow disk).\n\nWhen you connect stages with `pipe()` or `pipeline()`, the library does it for you: when `write()` returns `false`, the source is paused, and on `'drain'` it resumes. Backpressure then propagates **end to end**. A slow client stops reading, so the kernel's TCP send buffer fills. The response's `write()` returns `false`, so the pipeline stops pulling from the DB cursor. With a streaming upload in front, the request stream pauses, Node stops reading the upload socket, the TCP receive window shrinks to zero, and the uploader's network stack slows down. That is flow control across machines with no code of your own.\n\nWrite manually only with the contract: `if (!w.write(chunk)) await once(w, 'drain')`. Call `w.end()` when done, and wait for `'finish'` (all data flushed) before you report success."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant DB as DB cursor (Readable)\n  participant P as pipeline()\n  participant RES as HTTP response (Writable)\n  participant C as Slow client\n  DB->>P: chunk\n  P->>RES: write(chunk)\n  RES-->>P: false - buffer at highWaterMark\n  P->>DB: pause - stop reading rows\n  C->>RES: reads, TCP window opens\n  RES-->>P: 'drain'\n  P->>DB: resume\n  DB->>P: next chunk",
+      "caption": "Backpressure from a slow client to a fast database cursor. Nothing accumulates: the producer is paused while the consumer's buffer is full."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Example",
+      "code": "const { Writable } = require('node:stream');\nconst { once } = require('node:events');\n\n// A slow destination: 1 ms per chunk, buffer threshold of 4 chunks.\nfunction slowSink() {\n  return new Writable({\n    highWaterMark: 4 * 1024,\n    write(chunk, _enc, cb) { setTimeout(cb, 1); },\n  });\n}\nconst chunk = Buffer.alloc(1024); // 1 KiB\n\n// BAD: ignore the return value of write().\nfunction ignoreBackpressure() {\n  const sink = slowSink();\n  for (let i = 0; i < 10_000; i++) sink.write(chunk);\n  console.log(`ignored: ${sink.writableLength / 1024} KiB buffered in memory`);\n  sink.destroy();\n}\n\n// GOOD: stop when write() returns false, resume on 'drain'.\nasync function respectBackpressure() {\n  const sink = slowSink();\n  let maxBuffered = 0;\n  let drains = 0;\n  for (let i = 0; i < 300; i++) {\n    const ok = sink.write(chunk);\n    maxBuffered = Math.max(maxBuffered, sink.writableLength);\n    if (!ok) { drains++; await once(sink, 'drain'); }\n  }\n  sink.end();\n  await once(sink, 'finish');\n  console.log(`respected: max ${maxBuffered / 1024} KiB buffered, waited for 'drain' ${drains} times`);\n}\n\nignoreBackpressure();\nrespectBackpressure();\n// Output:\n// ignored: 10000 KiB buffered in memory\n// respected: max 4 KiB buffered, waited for 'drain' 75 times",
+      "explanation": "The same 1 KiB chunks against the same slow sink. Ignoring the return value left 10,000 KiB queued in memory, and that number grows with the input size. Respecting it never buffers more than the 4 KiB `highWaterMark` (75 drains for 300 chunks means it paused every 4 writes). With a 5 GB export, the first version is an OOM crash and the second runs in constant memory."
+    },
+    {
+      "type": "explanation",
+      "title": "pipe() vs pipeline(): Errors and Cleanup",
+      "content": "`src.pipe(dest)` handles backpressure but **not errors**:\n- An error on `src` is **not forwarded** to `dest`, and `dest` is **not closed**. If you forget an `'error'` listener on any stream, the error is unhandled and crashes the process.\n- If `dest` fails or closes early (the client disconnects), `src` keeps its file descriptor or DB cursor open. This leaks file handles, and the request hangs.\n- With `a.pipe(b).pipe(c)` you must attach `'error'` to every stream yourself.\n\n**`stream.pipeline(...streams)`** (use the promise form from `node:stream/promises`) fixes all of this:\n- it wires backpressure between every stage,\n- on any error or premature close it **destroys every stream** in the chain (closing fds and cursors),\n- it settles **exactly once**, with the first error. A client disconnect shows up as `ERR_STREAM_PREMATURE_CLOSE`,\n- it accepts **async generator functions** as stages and **Web Streams** (since 18.16), and takes an `{ signal }` option for cancellation with `AbortController`.\n\nUse `stream.finished(stream)` (promise form) to wait for one stream to fully finish or fail. The rule for interviews and code reviews: **never use `.pipe()` in server code. Use `await pipeline(...)` inside try/catch.**"
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  ERR[\"client disconnects mid-download\"] --> P1[\"with .pipe()\"]\n  ERR --> P2[\"with await pipeline()\"]\n  P1 --> L1[\"response emits 'close'\"]\n  L1 --> L2[\"file stream NOT destroyed<br/>fd stays open\"]\n  L2 --> L3[\"no error surfaced<br/>leak grows per request\"]\n  P2 --> G1[\"pipeline detects premature close\"]\n  G1 --> G2[\"destroys file stream + gzip + response\"]\n  G2 --> G3[\"rejects once:<br/>ERR_STREAM_PREMATURE_CLOSE\"]",
+      "caption": "The same failure with pipe() and pipeline(). With pipe(), the source stays open and leaks. pipeline() destroys every stage and reports one error."
+    },
+    {
+      "type": "explanation",
+      "title": "Transform Streams, Object Mode and Async Generators",
+      "content": "There are three ways to write a transformation stage, from most to least ceremony:\n\n1. **A `Transform` subclass or options object**: `new Transform({ objectMode: true, transform(chunk, enc, cb) { cb(null, out) }, flush(cb) { ... } })`. `transform` may call `this.push()` zero or many times, and must call `cb` exactly once, *after* any async work finishes. Calling `cb` early removes backpressure. `flush` runs at the end, for emitting a final partial batch or a trailing line.\n2. **An async generator function as a `pipeline` stage**: `async function* (source) { for await (const x of source) yield f(x) }`. It is the most readable form: the `for await` pulls (backpressure), `yield` pushes, `throw` fails the pipeline, and `await` inside the loop naturally limits concurrency to one.\n3. **`Readable.from(iterable)`** turns any iterable or async iterable (an array, a generator, a DB cursor) into a Readable. In object mode by default.\n\n**Object mode** is what you use once bytes become records: a CSV parser emits row objects, a batcher emits arrays of 1,000 rows. Remember the `highWaterMark` is then a count (default 16). Stages that need concurrency (for example calling an API for each row, 10 at a time) can use the experimental `readable.map(fn, { concurrency: 10 })`, or a small bounded-concurrency helper. Never use an unbounded `Promise.all`.\n\n`stream.compose(...)` (stable in 26.2) combines several stages into one Duplex that you can reuse as a single stage."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Example",
+      "code": "const fs = require('node:fs');\nconst os = require('node:os');\nconst path = require('node:path');\nconst { pipeline } = require('node:stream/promises');\n\n// Demo input: a 100,000-row CSV (a few MB). Real imports are often GBs.\nconst file = path.join(os.tmpdir(), 'users-demo.csv');\nfs.writeFileSync(file, 'id,email\\n' + Array.from({ length: 100_000 }, (_, i) => `${i},user${i}@example.com`).join('\\n'));\n\n// Stage 1: bytes -> lines (a line can be split across two chunks).\nasync function* toLines(source) {\n  let rest = '';\n  for await (const chunk of source) {        // source has setEncoding('utf8'): strings, not split mid-char\n    const parts = (rest + chunk).split('\\n');\n    rest = parts.pop();                      // keep the incomplete last line\n    yield* parts;\n  }\n  if (rest) yield rest;\n}\n// Stage 2: lines -> validated objects.\nasync function* toRows(lines) {\n  let n = 0;\n  for await (const line of lines) {\n    if (n++ === 0) continue;                 // header\n    const [id, email] = line.split(',');\n    if (!email?.includes('@')) throw new Error(`bad line ${n}: ${line}`);\n    yield { id: Number(id), email };\n  }\n}\n// Stage 3: rows -> batches of 1,000 (one INSERT per batch, not per row).\nasync function* toBatches(rows, size = 1000) {\n  let batch = [];\n  for await (const row of rows) {\n    batch.push(row);\n    if (batch.length === size) { yield batch; batch = []; }\n  }\n  if (batch.length) yield batch;\n}\n// Stage 4: the sink. Awaiting here is what creates backpressure all the way to the file.\nlet inserted = 0;\nasync function insertAll(batches) {\n  for await (const batch of batches) {\n    await new Promise((r) => setTimeout(r, 2)); // pretend: await db.insert(batch)\n    inserted += batch.length;\n  }\n}\n\nasync function main() {\n  const source = fs.createReadStream(file, { encoding: 'utf8' });\n  await pipeline(source, toLines, toRows, toBatches, insertAll);\n  console.log(`imported ${inserted} rows`); // memory stays flat: only a chunk + one batch in flight\n\n  // A bad row in the middle: pipeline rejects once and destroys every stage.\n  fs.appendFileSync(file, '\\n100000,not-an-email');\n  const source2 = fs.createReadStream(file, { encoding: 'utf8' });\n  inserted = 0;\n  try {\n    await pipeline(source2, toLines, toRows, toBatches, insertAll);\n  } catch (err) {\n    console.log(`failed: ${err.message}, file stream destroyed: ${source2.destroyed}`);\n  }\n}\nmain();\n// Output:\n// imported 100000 rows\n// failed: bad line 100002: 100000,not-an-email, file stream destroyed: true",
+      "explanation": "A production-shaped import: bytes, then lines, then validated rows, then batches, then the database. Every stage is an async generator, so the code reads top to bottom. The `await` in the sink is the only thing that limits speed: while a batch insert is pending, nothing upstream reads more of the file. A malformed row throws, `pipeline` rejects once, and the file stream is destroyed. Memory stays flat whether the file is 5 MB or 50 GB. For Postgres, the fastest variant streams into `COPY ... FROM STDIN` (the `pg-copy-streams` package) instead of batched INSERTs."
+    },
+    {
+      "type": "explanation",
+      "title": "Async Iteration Over Streams",
+      "content": "Every Readable is an **async iterable**: `for await (const chunk of readable)`. This is often the clearest way to consume a stream:\n- **Backpressure is built in.** The loop asks for the next chunk only after the body (including any `await`) finishes.\n- **Errors are thrown** at the loop, so normal `try/catch` works.\n- **Leaving early (`break`, `return`, or an exception) destroys the stream**, which releases the fd or socket.\n- For line-based input, `readline.createInterface({ input, crlfDelay: Infinity })` is also async-iterable and handles `\\r\\n`.\n\nTwo cautions. First, don't consume the same stream with both `for await` and `'data'` events. Second, `for await` processes chunks **serially**. That is what you want for ordered writes, but if every chunk triggers an independent slow call, add a bounded concurrency stage rather than abandoning backpressure."
+    },
+    {
+      "type": "explanation",
+      "title": "Web Streams Interop",
+      "content": "Node also implements the WHATWG **Web Streams** API (`ReadableStream`, `WritableStream`, `TransformStream`, `CompressionStream`, `TextDecoderStream`) as globals. They are what `fetch()` uses: `response.body` is a web `ReadableStream`, and a streaming request body needs `duplex: 'half'`. Web streams are the portable choice for code shared with browsers, Deno, Bun, Cloudflare Workers and edge functions.\n\nConverting between the two worlds:\n- `Readable.fromWeb(webStream)`, `Readable.toWeb(nodeReadable)` and `Writable.toWeb(nodeWritable)`, marked stable in 24.0 and 22.17 (`Writable.fromWeb` and `Duplex.from` exist too).\n- `pipeline()` accepts web streams directly (18.16+), so you can pipe `fetch` bodies into Node writables.\n- `fetch` accepts a Node Readable (any async iterable) as `body`.\n\nWeb streams are pull-based, and their backpressure is the `desiredSize` of a queuing strategy rather than `write()` returning `false`. The idea is the same: don't produce faster than the consumer pulls. Node streams are still faster for heavy byte throughput inside Node and are what the ecosystem (database drivers, `busboy`, AWS SDK) uses. Convert at the boundary rather than mixing styles throughout the code."
+    },
+    {
+      "type": "explanation",
+      "title": "Real Designs: CSV Import, Upload Proxy, Streaming Responses",
+      "content": "**1. Large CSV/JSON import.** Stream the upload or the file through a parser (`csv-parse`, or `stream-json` for big JSON arrays), validate per row, batch 500–5,000 rows per insert or use `COPY`, and track progress by row count. Decide the failure policy up front: abort the whole import (wrap it in a transaction or a staging table), or write bad rows to an error file and continue. For very large imports, run it as a **background job** reading from object storage, not inside an HTTP request with a 60 s gateway timeout.\n\n**2. File upload proxy to S3.** The best design is often **no proxy at all**: the API returns a **presigned URL** (or presigned multipart URLs), and the client uploads directly to S3. Your servers carry no bytes. When you must proxy (virus scanning, encryption, or legacy clients), stream it: parse `multipart/form-data` with `busboy`, and hand the file stream to `@aws-sdk/lib-storage`'s `Upload`. It splits the stream into multipart parts (min 5 MiB each, except the last) and uploads a few parts concurrently, so memory is about `partSize × queueSize` per upload, not the file size. Enforce a size limit **while streaming** (count bytes and destroy the stream with an error past the limit), because `Content-Length` can lie. Abort the S3 multipart upload on failure, or set a lifecycle rule that cleans up incomplete uploads.\n\n**3. Streaming HTTP responses.** For a CSV/NDJSON export of 2M rows, read from a **DB cursor** (`pg-query-stream`, Mongo cursors, Knex `.stream()`), transform rows to lines, optionally gzip, and `pipeline()` into `res`. The first byte goes out in milliseconds, memory is flat, and a slow client throttles the cursor through backpressure. Note that a long stream holds a DB connection for its whole duration. Use a separate pool or a read replica for exports. The same mechanism powers Server-Sent Events and LLM token streaming."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Example",
+      "code": "const http = require('node:http');\nconst { Readable } = require('node:stream');\nconst { pipeline } = require('node:stream/promises');\n\n// \"Object storage\": counts the bytes it receives (stands in for S3).\nconst storage = http.createServer(async (req, res) => {\n  let bytes = 0;\n  for await (const chunk of req) bytes += chunk.length;\n  res.end(JSON.stringify({ stored: bytes }));\n});\n\n// Our API: proxies uploads without buffering, and streams an export as NDJSON.\nconst api = http.createServer(async (req, res) => {\n  try {\n    if (req.method === 'PUT' && req.url === '/upload') {\n      const up = await fetch('http://localhost:4001/bucket/key', {\n        method: 'PUT',\n        body: req,          // a Node Readable (async iterable) passed straight through\n        duplex: 'half',     // required by fetch for streaming request bodies\n        headers: { 'content-type': req.headers['content-type'] ?? 'application/octet-stream' },\n      });\n      res.writeHead(up.status, { 'content-type': 'application/json' });\n      await pipeline(Readable.fromWeb(up.body), res); // web ReadableStream -> Node Readable\n    } else if (req.url === '/export') {\n      async function* rows() {                        // stands in for a DB cursor\n        for (let id = 1; id <= 50_000; id++) yield { id, email: `user${id}@example.com` };\n      }\n      res.writeHead(200, { 'content-type': 'application/x-ndjson' });\n      await pipeline(rows, async function* (src) {\n        for await (const row of src) yield JSON.stringify(row) + '\\n';\n      }, res);                                        // slow client => write() false => generator pauses\n    } else {\n      res.writeHead(404).end();\n    }\n  } catch (err) {\n    // e.g. ERR_STREAM_PREMATURE_CLOSE when the client disconnects mid-stream\n    if (!res.headersSent) res.writeHead(502);\n    res.destroy(err);\n  }\n});\n\nasync function demo() {\n  await new Promise((r) => storage.listen(4001, r));\n  await new Promise((r) => api.listen(4000, r));\n\n  // Upload 64 MiB generated on the fly: no side ever holds the whole body.\n  async function* body() { for (let i = 0; i < 1024; i++) yield Buffer.alloc(64 * 1024, 97); }\n  const up = await fetch('http://localhost:4000/upload', { method: 'PUT', body: Readable.from(body()), duplex: 'half' });\n  console.log('upload:', await up.text());\n\n  // Consume the export line by line.\n  const exp = await fetch('http://localhost:4000/export');\n  let lines = 0;\n  for await (const chunk of Readable.fromWeb(exp.body)) lines += chunk.toString().split('\\n').length - 1;\n  console.log('export lines:', lines);\n\n  api.close(); storage.close();\n}\ndemo();\n// Output:\n// upload: {\"stored\":67108864}\n// export lines: 50000",
+      "explanation": "A runnable miniature of designs 2 and 3. The upload endpoint passes `req` straight into `fetch` as a streaming body, so 64 MiB flows through without ever being held in memory. With S3 you would pass the same stream to `lib-storage`'s `Upload`. The export endpoint streams 50,000 NDJSON lines from a generator (standing in for a DB cursor) with `pipeline`, which also turns a client disconnect into a single caught error instead of a leak."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  CLIENT[\"Client with a 3 GB file\"] --> CHOICE{\"Need to inspect or<br/>transform the bytes?\"}\n  CHOICE -->|\"no\"| SIGN[\"API returns presigned<br/>multipart URLs\"]\n  SIGN --> S3A[\"Client PUTs parts directly to S3\"]\n  CHOICE -->|\"yes\"| API[\"API: busboy parses multipart\"]\n  API --> LIMIT[\"byte counter: destroy past limit\"]\n  LIMIT --> UP[\"lib-storage Upload<br/>5+ MiB parts, few in flight\"]\n  UP --> S3B[\"S3 multipart upload\"]\n  UP -->|\"error\"| ABORT[\"abort multipart upload\"]",
+      "caption": "Two ways to accept large uploads. Presigned URLs keep bytes off your servers entirely. A streaming proxy keeps memory at partSize × queueSize per upload instead of the file size."
+    },
+    {
+      "type": "explanation",
+      "title": "Memory Blow-Up Bugs to Recognise",
+      "content": "These are the patterns that turn into OOMKilled pods. Interviewers often show one and ask what is wrong:\n- **Buffering the whole body**: `fs.readFile` on unbounded files, `Buffer.concat(chunks)` of an entire upload, `await res.text()` on a 1 GB response, or a body parser with no `limit`.\n- **Ignoring `write()`**: a `for` loop or a `'data'` handler that writes into a slow destination.\n- **`'data'` plus async work**: unbounded concurrent inserts or API calls, which exhaust the DB pool and memory.\n- **Transforms that call `cb` before async work finishes**, which removes backpressure.\n- **Building giant strings**: `JSON.stringify` of 2M rows, or `str += chunk` in a loop. Past the ~512 MiB string limit it fails outright (`RangeError: Invalid string length`, or `ERR_STRING_TOO_LONG` from `buf.toString()`).\n- **Retained slices**: keeping small `subarray` views (headers, IDs) of big Buffers in a cache keeps the big Buffers alive.\n- **Never-finished streams**: no `'error'` handling with `.pipe()`, so fds and sockets leak until the process runs out of file descriptors (`EMFILE`).\n- **Unbounded `highWaterMark`**: setting a huge `highWaterMark` \"for speed\" on thousands of concurrent connections multiplies memory per connection.\n\nThe diagnosis signature: RSS grows much faster than `heapUsed` (Buffers live outside the heap), and memory grows with **request size** or **client slowness** rather than request count."
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "content": "**Rules of thumb for streaming code reviews:** use `await pipeline(...)` from `node:stream/promises`, never bare `.pipe()`. Every manual `write()` checks its return value and awaits `'drain'`. Every async stage awaits its work before taking the next chunk. Decode text with `setEncoding('utf8')` or `StringDecoder`, never by calling `chunk.toString()` per chunk. Enforce size limits while streaming. For uploads, consider presigned URLs before building a proxy."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "**\"What is backpressure, and how does Node handle it?\"** A mid-level answer: \"When the consumer is slower than the producer, data builds up.\" A senior answer adds the mechanism: `write()` returns `false` at `highWaterMark`, `pipe`/`pipeline` pause the source until `'drain'`, the TCP window carries it across the network, and ignoring it leads to unbounded memory. Then give a real example (a slow client on an export endpoint).\n\n**\"pipe vs pipeline?\"** `pipe` doesn't forward errors or destroy the other streams, which leaks fds and hangs requests. `pipeline` destroys everything, reports one error, supports async generators, web streams and AbortSignal.\n\n**\"Design an endpoint that imports a 5 GB CSV.\"** Accept the upload into object storage (presigned URL), enqueue a job, stream, parse, validate and batch-insert or `COPY`, track progress, set an error-row policy, make it idempotent with an import ID, and report status. Mention that memory is constant and why.\n\n**\"How would you upload user files to S3 through your API?\"** Prefer presigned URLs. If you must proxy, stream with busboy into lib-storage `Upload`, enforce limits while streaming, abort multipart uploads on failure, and set a lifecycle rule for incomplete uploads.\n\n**\"Why does our service's RSS grow while heapUsed is flat?\"** Buffers live off-heap: look for buffered bodies, ignored backpressure, or retained slices.\n\n**Live-coding variant:** \"Write a Transform that splits a byte stream into lines\" (keep the partial last line, handle multi-byte characters with `setEncoding`, flush the remainder at the end), or \"Fix this code that uses `on('data', async …)`\"."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Buffer = bytes off the V8 heap.** String `.length` is not byte size (use `Buffer.byteLength`). Decode chunked text with `setEncoding`/`StringDecoder`. `subarray` shares memory. `allocUnsafe` must be filled before use.",
+        "Four stream types: **Readable, Writable, Duplex** (two independent sides, like a socket) and **Transform** (output derived from input, like gzip). Object mode carries JS values, and `highWaterMark` then counts objects.",
+        "**`highWaterMark` is a threshold, not a cap**: 64 KiB default for byte streams since Node 22, 16 objects in object mode.",
+        "**`write()` returning `false` means stop until `'drain'`.** Ignoring it is the classic unbounded-memory bug. `pipe`/`pipeline`/`for await` handle it for you.",
+        "Backpressure propagates end to end: slow client → full response buffer → paused DB cursor, and on uploads → paused socket → TCP window shrinks for the sender.",
+        "**Use `await pipeline()` from `node:stream/promises`, not `.pipe()`.** It destroys all stages on error or premature close, settles once, and accepts async generators, web streams and an AbortSignal.",
+        "A `'data'` handler with async work has **no backpressure**. Use `for await` or a pipeline stage.",
+        "Web Streams (`fetch` bodies) interoperate via `Readable.fromWeb`/`toWeb` (stable in 24.0/22.17). Convert at the boundary.",
+        "Real designs: CSV import = stream, parse, validate, batch or COPY in a background job. Uploads = presigned URLs first, or a streaming proxy with lib-storage multipart. Exports = DB cursor → NDJSON/CSV → gzip → `res`.",
+        "Memory-leak signature: RSS grows faster than `heapUsed`, and grows with payload size or client slowness."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "`writable.write(chunk)` returns `false`. What does that mean?",
+      "type": "mcq",
+      "options": [
+        "The chunk was rejected and must be written again",
+        "The chunk was accepted, but the internal buffer is at or above highWaterMark, so the producer should wait for 'drain'",
+        "The stream has ended",
+        "The destination returned an error"
+      ],
+      "correct": 1,
+      "explanation": "write() always buffers the chunk. false is a backpressure signal. Writing more before 'drain' still works, but the buffer keeps growing, which is how unbounded-memory bugs happen."
+    },
+    {
+      "id": "q2",
+      "question": "Why is `src.pipe(res)` risky in an HTTP handler that streams a file?",
+      "type": "mcq",
+      "options": [
+        "pipe() does not handle backpressure",
+        "pipe() copies the whole file into memory first",
+        "If the client disconnects or an error occurs, pipe() does not destroy the other streams or forward errors, so file descriptors can leak",
+        "pipe() only works with object-mode streams"
+      ],
+      "correct": 2,
+      "explanation": "pipe() handles backpressure but not error propagation or cleanup. stream/promises pipeline() destroys every stage on error or premature close and rejects once."
+    },
+    {
+      "id": "q3",
+      "question": "A handler does `upload.on('data', async (row) => { await db.insert(row) })`. What goes wrong under load?",
+      "type": "mcq",
+      "options": [
+        "Nothing, because await pauses the stream",
+        "The stream keeps emitting rows without waiting for inserts, causing unbounded concurrent inserts and memory growth",
+        "Rows are inserted in reverse order",
+        "The 'data' event is never emitted for async handlers"
+      ],
+      "correct": 1,
+      "explanation": "EventEmitter does not await listeners. In flowing mode, the stream emits as fast as data arrives. Use for await or a pipeline stage so each await applies backpressure."
+    },
+    {
+      "id": "q4",
+      "question": "What is the default highWaterMark for a byte stream on Linux in Node 22+, and for an object-mode stream?",
+      "type": "mcq",
+      "options": [
+        "16 KiB and 16 KiB",
+        "1 MiB and 1,000 objects",
+        "64 KiB and 64 objects",
+        "64 KiB and 16 objects"
+      ],
+      "correct": 3,
+      "explanation": "Node 22 raised the default for byte streams from 16 KiB to 64 KiB (Windows still uses 16 KiB). In object mode the mark counts objects, and the default is 16."
+    },
+    {
+      "id": "q5",
+      "question": "Decoding each network chunk with `chunk.toString('utf8')` sometimes shows the replacement character in Vietnamese text. What is the right fix?",
+      "type": "mcq",
+      "options": [
+        "Use base64 encoding instead",
+        "Increase highWaterMark so chunks are larger",
+        "Use readable.setEncoding('utf8') or a StringDecoder, which keeps incomplete multi-byte sequences until the next chunk",
+        "Convert with Buffer.allocUnsafe first"
+      ],
+      "correct": 2,
+      "explanation": "Chunk boundaries can split a multi-byte UTF-8 character. StringDecoder (used by setEncoding) buffers the incomplete bytes. Larger chunks only make the bug rarer."
+    },
+    {
+      "id": "q6",
+      "question": "Your service's RSS climbs to the container limit while `heapUsed` stays around 150 MB. What is the most likely culprit?",
+      "type": "mcq",
+      "options": [
+        "Buffers held outside the V8 heap, for example buffered request bodies or ignored backpressure",
+        "Too many closures in the old generation",
+        "The V8 young generation is too small",
+        "process.nextTick recursion"
+      ],
+      "correct": 0,
+      "explanation": "Buffer and ArrayBuffer memory counts in RSS and arrayBuffers, not heapUsed. Off-heap growth points at buffered payloads, slow consumers without backpressure, or retained slices."
+    },
+    {
+      "id": "q7",
+      "question": "In a Transform's `transform(chunk, enc, cb)` that writes each chunk to an API, when should `cb` be called?",
+      "type": "mcq",
+      "options": [
+        "After the async API call has finished",
+        "Immediately, so the stream stays fast",
+        "Only in flush()",
+        "Never, because push() is enough"
+      ],
+      "correct": 0,
+      "explanation": "Calling cb signals that this chunk is done and the next one can be delivered. Calling it before the async work finishes removes backpressure and allows unbounded concurrent calls."
+    },
+    {
+      "id": "q8",
+      "question": "Users upload files up to 5 GB, and the API servers have 512 MB of RAM. Which design is best when the server doesn't need to inspect the bytes?",
+      "type": "mcq",
+      "options": [
+        "Collect the body with Buffer.concat, then call S3 PutObject",
+        "Write the upload to local disk, then upload it in a cron job",
+        "Increase --max-old-space-size to 6 GB",
+        "Return presigned (multipart) URLs so the client uploads directly to S3"
+      ],
+      "correct": 3,
+      "explanation": "Presigned URLs keep the bytes off your servers entirely. If you must proxy, stream with busboy into lib-storage Upload, never buffer. Buffering 5 GB cannot fit, and the heap flag doesn't change the RAM."
+    },
+    {
+      "id": "q9",
+      "question": "What happens when you `break` out of `for await (const chunk of readStream)` early?",
+      "type": "mcq",
+      "options": [
+        "The stream keeps reading in the background until EOF",
+        "An ERR_STREAM_PREMATURE_CLOSE is thrown at the loop",
+        "The stream is destroyed and its underlying resource released",
+        "The remaining chunks are buffered for the next loop"
+      ],
+      "correct": 2,
+      "explanation": "The async iterator's return() destroys the stream, so leaving the loop early (break, return or throw) cleans up the file descriptor or socket."
+    },
+    {
+      "id": "q10",
+      "question": "How do you pipe a `fetch()` response body into a Node file stream with proper cleanup?",
+      "type": "mcq",
+      "options": [
+        "fetchRes.body.pipe(fs.createWriteStream(p))",
+        "await pipeline(Readable.fromWeb(fetchRes.body), fs.createWriteStream(p)), or pass the web stream to pipeline() directly",
+        "fs.writeFileSync(p, await fetchRes.text())",
+        "new Transform(fetchRes.body).pipe(file)"
+      ],
+      "correct": 1,
+      "explanation": "fetch returns a web ReadableStream, which has no .pipe(). Readable.fromWeb converts it, and pipeline() also accepts web streams directly, with full error handling. Reading the whole text buffers everything in memory."
+    }
+  ]
+}

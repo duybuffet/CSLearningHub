@@ -1,0 +1,282 @@
+{
+  "id": "phase23_ruby-object-model-and-metaprogramming",
+  "title": "Ruby Object Model & Metaprogramming",
+  "phase": 23,
+  "week": 65,
+  "icon": "code",
+  "tagline": "Singleton classes, the ancestors chain and the hooks Rails uses to write methods into your models",
+  "readTime": "~28 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Rails reads like a configuration language — `has_many :comments`, `validates :email, presence: true`, `before_action :authenticate!` — but every one of those lines is an ordinary **method call executed while the class body runs**, and each one *writes code into your class*. Understanding how that is possible is the difference between debugging Rails by guessing and debugging it by reasoning.\n\nThis chapter covers the machinery: **classes are objects**, every object can have its own **singleton class**, method calls are resolved by walking an **ancestors chain** that `include`, `prepend` and `extend` rearrange, and Ruby gives you hooks (`included`, `inherited`, `method_missing`) and tools (`define_method`, `class_eval`, `send`) to change all of it at runtime. Then it shows how Rails builds on exactly these pieces — `ActiveSupport::Concern`, association macros, attribute methods — and what metaprogramming costs in performance, grep-ability and upgrade risk.\n\nThe generic OOP ideas (encapsulation, inheritance vs composition, polymorphism, dynamic dispatch in other languages) are in the Object-Oriented Programming chapter, and the value-level idioms (blocks, procs, equality) are in Ruby Core Idioms. Here we stay inside Ruby's object model. Code is plain Ruby that runs on 3.x and 4.0; Rails internals are described as of Rails 8."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  P[\"post: an instance\"] -->|\"class\"| POST[\"Post\"]\n  P -.->|\"singleton_class\"| PS[\"singleton class of post<br/>methods only post has\"]\n  PS -->|\"superclass\"| POST\n  POST -->|\"superclass\"| AR[\"ApplicationRecord\"]\n  AR -->|\"superclass\"| OBJ[\"Object\"]\n  POST -.->|\"singleton_class\"| POSTS[\"singleton class of Post<br/>holds class methods\"]\n  POSTS -->|\"superclass\"| ARS[\"singleton class of<br/>ApplicationRecord\"]\n  POST -->|\"class\"| CL[\"Class\"]\n  CL -->|\"superclass\"| MOD[\"Module\"]\n  MOD -->|\"superclass\"| OBJ",
+      "caption": "A class is an instance of `Class`, and its class methods live in its own singleton class. Singleton classes mirror the inheritance chain, which is why `Post.where` (defined on ActiveRecord::Base's singleton class) is reachable from `Post`."
+    },
+    {
+      "type": "analogy",
+      "title": "A Company Directory with Personal Notes",
+      "content": "Picture a company where every employee (object) belongs to a department (class), and departments roll up into divisions (superclasses). When someone asks an employee to do a task (sends a message), the employee checks, in order: **their own sticky notes** (singleton methods), any **policy binder clipped in front of the department manual** (prepended modules), the **department manual** itself, **binders attached behind it** (included modules), then the division's manual, and so on up to the company handbook (`Object`, `Kernel`, `BasicObject`). The first page that covers the task wins. If nobody's manual covers it, the request goes to a **catch-all desk** (`method_missing`), and if that desk does not handle it either, you get a polite refusal (`NoMethodError`).\n\nHere is the twist that makes Ruby different: **departments are employees too.** The Sales department itself can receive requests (\"hire someone\"), has its own sticky notes (class methods in its singleton class), and new manual pages can be printed at any time — even by a page in the manual (\"whenever someone writes `has_many :comments` in our manual, print three new pages about comments\"). That is metaprogramming: code that writes the manuals."
+    },
+    {
+      "type": "explanation",
+      "title": "Classes Are Objects, and self Moves",
+      "content": "`class Post < ApplicationRecord ... end` is not a declaration processed at compile time. It is code: Ruby creates (or reopens) a `Class` object, assigns it to the constant `Post`, and **executes the body with `self` set to that class**. Everything inside the body is a method call on `Post`:\n\n- `has_many :comments` calls `Post.has_many(:comments)`, a class method inherited from `ActiveRecord::Base`.\n- `attr_accessor :title` calls `Module#attr_accessor`, which defines two instance methods.\n- `private` with no arguments is a method that changes the default visibility of the `def`s that follow; `private def foo` works because `def` returns the method name as a Symbol (2.1+).\n- `def self.find_recent` defines a method on the object `self` points at — the class — i.e. in its singleton class.\n\nSo `self` is the key to reading Ruby: at the top level it is `main` (an `Object`), inside a class body it is the class, inside an instance method it is the receiver, inside `class << self` it is the singleton class. `def` always defines into the \"current class\" (the *definee*), which is usually but not always `self`'s class — `class_eval` and `instance_eval` change it, as shown later.\n\nThe relationships are a small, closed loop: `Post.class` is `Class`; `Class.superclass` is `Module`; `Module.superclass` is `Object`; `Object.superclass` is `BasicObject`. A **module** is a bag of methods and constants that cannot be instantiated or subclassed; a **class** is a module that can make instances and has a superclass. Both are objects with methods, instance variables and singleton classes of their own.\n\nSince classes are objects, they can hold **class-level instance variables** (`@count` inside `def self.x`) — distinct per class and *not* shared with subclasses — while **class variables** (`@@count`) are shared across the whole subclass tree. Rails' `class_attribute` gives you per-class values that subclasses inherit and can override without leaking upward; `cattr_accessor`/`mattr_accessor` are built on `@@` and are shared. All of these are process-global state, shared by every Puma thread."
+    },
+    {
+      "type": "explanation",
+      "title": "The Singleton Class (Eigenclass)",
+      "content": "Every object can have methods that belong to it alone. `def post.preview; end` or `post.define_singleton_method(:preview) {}` works by creating a hidden class — the **singleton class** (also called eigenclass or metaclass) — inserting it between the object and its real class, and putting the method there. `obj.singleton_class` returns it, `obj.singleton_methods` lists its methods, and `obj.class` skips it (it reports the real class).\n\n**Class methods are just singleton methods of a class object.** These three are equivalent:\n\n```ruby\nclass Post\n  def self.published; end\n  class << self          # opens Post's singleton class\n    def drafts; end\n  end\nend\ndef Post.archived; end\n```\n\n`class << self` is the idiomatic way to define several class methods, make some private (`private` inside it), or use `attr_accessor` at class level.\n\nThe singleton classes of classes form a parallel hierarchy: the superclass of `#<Class:Post>` is `#<Class:ApplicationRecord>`. That is how class methods are inherited — `Post.where` is found by walking up the singleton-class chain to `ActiveRecord::Base`'s singleton class (where `where` is delegated to a relation).\n\n**`extend` is `include` into the singleton class.** `obj.extend(Mod)` makes `Mod`'s instance methods available on that one object; `Post.extend(Mod)` makes them class methods of `Post`. Extending individual objects at runtime is handy (the DCI pattern, decorating one record) but every extended object gets its own singleton class, which costs memory and makes method caching less effective."
+    },
+    {
+      "type": "explanation",
+      "title": "Method Lookup: ancestors, include, prepend, extend",
+      "content": "When you call `record.save`, Ruby walks a linear list and calls the **first** `save` it finds. For an instance of `Record`, that list is `Record.ancestors`, preceded by the object's singleton class if it has one:\n\n1. The object's **singleton class** (and modules `extend`ed into the object, most recent first).\n2. Modules **prepended** to `Record` (last prepended first).\n3. `Record` itself.\n4. Modules **included** in `Record` (last included first).\n5. `Record.superclass` and its prepends/includes, then up through `Object`, `Kernel` and `BasicObject`.\n\nIf nothing matches, Ruby restarts the walk looking for **`method_missing`**; `BasicObject#method_missing` raises `NoMethodError`.\n\n**`super`** continues the walk from the *next* entry after the module or class that defined the current method — it does not mean \"the parent class\". That is why `prepend` is the clean way to wrap a method: the prepended module's `save` runs first and calls `super` to reach the class's own `save`. Before `prepend` (Ruby 2.0), Rails used `alias_method_chain` (`save_without_audit`/`save_with_audit`), which was deprecated in Rails 5 because chains from different gems stepped on each other.\n\nTwo subtleties:\n- A module appears **at most once** in an ancestors chain. Including it again (or in a subclass that already has it via the parent) is a no-op for that chain.\n- `include` order matters: with `include A; include B`, `B` comes first in lookup, so `B#x` wins and its `super` reaches `A#x`.\n\nReflection tells you the truth when you are lost: `Record.ancestors`, `obj.method(:save).owner` (which module defined the version that will run), `.source_location` (file and line), and `.super_method` (the next one in the chain). In a Rails console, `Post.instance_method(:comments).owner` reveals the generated module that `has_many` wrote into."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  CALL[\"record.save\"] --> SC[\"1. record singleton class<br/>+ modules extended into record\"]\n  SC --> PRE[\"2. Auditing<br/>prepended to Record\"]\n  PRE --> CLS[\"3. Record\"]\n  CLS --> INC[\"4. Persistence<br/>included in Record\"]\n  INC --> SUP[\"5. Object, Kernel, BasicObject\"]\n  SUP --> MM{\"found nowhere?\"}\n  MM -->|\"yes\"| MISS[\"walk again for method_missing<br/>default raises NoMethodError\"]\n  PRE -.->|\"super\"| CLS\n  CLS -.->|\"super\"| INC",
+      "caption": "Ruby calls the first matching method in this order; `super` resumes from the next entry. `prepend` puts a module in front of the class (wrapping), `include` behind it (default behaviour the class can override), `extend` into the singleton class."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Lookup chain",
+      "code": "# Method lookup: prepend, include, extend and the singleton class\nmodule Auditing                 # prepended: runs BEFORE the class's own method\n  def save\n    \"audit(\" + super + \")\"\n  end\nend\n\nmodule Persistence              # included: sits ABOVE the class\n  def save\n    \"persist\"\n  end\nend\n\nclass Record\n  include Persistence\n  prepend Auditing\n\n  def save\n    \"validate+\" + super         # super -> Persistence#save\n  end\nend\n\np Record.ancestors.take(4)      # => [Auditing, Record, Persistence, Object]\np Record.new.save               # => \"audit(validate+persist)\"\n\nmodule Finders                  # extend = include into the singleton class\n  def find_all\n    \"all #{name}s\"\n  end\nend\nRecord.extend(Finders)\np Record.find_all                                  # => \"all Records\"\np Record.singleton_class.include?(Finders)         # => true\np Record.singleton_class.ancestors.first(3)\n# => [#<Class:Record>, Finders, #<Class:Object>]\n\n# one object can get its own methods: they live in its singleton class\nr = Record.new\ndef r.save\n  \"dry-run\"\nend\np r.save                                           # => \"dry-run\"\np r.singleton_methods                              # => [:save]\np Record.new.save                                  # => \"audit(validate+persist)\"\n\n# classes are objects, too\np Record.class, Record.class.class                 # => Class, Class\np Class.superclass, Module.superclass              # => Module, Object\np r.singleton_class.superclass                     # => Record  (superclass skips modules)",
+      "explanation": "`Record.ancestors` starts `[Auditing, Record, Persistence, Object]`, so `save` runs Auditing, whose `super` reaches Record, whose `super` reaches Persistence. `extend` places `Finders` in Record's singleton class, making `find_all` a class method. A singleton method on one instance overrides everything for that object only. Note that `superclass` skips modules while `ancestors` lists them. Output checked with CRuby."
+    },
+    {
+      "type": "explanation",
+      "title": "Hooks and How ActiveSupport::Concern Works",
+      "content": "Ruby calls **hook methods** on modules and classes when structure changes, and frameworks use them to run code at \"declaration time\":\n\n- `Module#included(base)` / `extended(base)` / `prepended(base)` — after a module is mixed in. The classic pattern is `def self.included(base) = base.extend(ClassMethods)`, so one `include` adds both instance and class methods.\n- `Class#inherited(subclass)` — when a subclass is defined. Rails uses it for descendant tracking and to initialise per-subclass state.\n- `Module#method_added`, `const_missing`, `append_features` (the method `include` actually calls to insert the module) and more.\n\nThe hand-rolled `included` pattern has two problems that **`ActiveSupport::Concern`** solves:\n\n1. **Boilerplate.** A concern lets you write `included do ... end` (a block that will be `class_eval`'d in the including class, so `has_many`, `scope`, `validates` and callbacks work there) and `class_methods do ... end` (or a nested `ClassMethods` module), which is extended automatically. Rails 6.1 added `prepended do ... end` and `prepend` support for concerns.\n2. **Dependencies between modules.** If concern `Taggable` includes concern `Searchable`, whose `included` block calls `scope`, the plain-Ruby version would run that block with `base = Taggable` — a module that has no `scope` method — and crash. `Concern` overrides `append_features`: when the base is itself a concern, it **records the dependency and defers**; when finally included into a real class, it includes the dependencies first and then runs every deferred `included` block against that class.\n\nConcerns are mixins, not architecture: they split a large model across files but keep one class, one namespace for methods and one set of callbacks. Two concerns defining the same method silently override each other by include order. Good concerns are cohesive, self-contained roles (`SoftDeletable`, `Publishable`) with their own tests; \"concern as a junk drawer\" is a common code-review complaint."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant C as class Comment\n  participant R as Ruby include\n  participant SD as SoftDeletable concern\n  C->>R: include SoftDeletable\n  R->>SD: append_features Comment\n  SD->>SD: base is a real class, include dependencies first\n  SD->>C: insert module into ancestors\n  SD->>C: extend ClassMethods\n  SD->>C: class_eval each included block\n  Note over C: attr_accessor, scope, has_many<br/>now run with self = Comment\n  R->>SD: included Comment hook",
+      "caption": "`include` calls `append_features` and then the `included` hook. A concern uses that moment to extend class methods and evaluate its stored `included` blocks inside the real class, after including any concerns it depends on."
+    },
+    {
+      "type": "code_concept",
+      "language": "ruby",
+      "label": "A 20-line Concern, eval and refinements",
+      "code": "# What ActiveSupport::Concern does, in ~20 lines (simplified: no dependency resolution)\nmodule MiniConcern\n  def self.extended(base)\n    base.instance_variable_set(:@_included_blocks, [])\n  end\n\n  def included(base = nil, &block)\n    return @_included_blocks << block if block   # `included do ... end` stores the block\n    super                                         # called by Ruby's include hook\n  end\n\n  def append_features(base)                      # Ruby calls this inside `include`\n    super                                         # actually insert the module\n    base.extend(const_get(:ClassMethods)) if const_defined?(:ClassMethods, false)\n    @_included_blocks.each { |blk| base.class_eval(&blk) }\n  end\nend\n\nmodule SoftDeletable\n  extend MiniConcern\n\n  included do\n    attr_accessor :deleted_at                     # runs with self = the including class\n  end\n\n  module ClassMethods\n    def soft_deletable?\n      true\n    end\n  end\n\n  def destroy\n    self.deleted_at = :now\n  end\nend\n\nclass Comment\n  include SoftDeletable\nend\n\np Comment.soft_deletable?                   # => true\nc = Comment.new\nc.destroy\np c.deleted_at                              # => :now\n\n# instance_eval vs class_eval\nComment.class_eval do\n  def body; \"hi\"; end                      # def inside class_eval -> instance method\nend\nComment.instance_eval do\n  def table_name; \"comments\"; end          # def inside instance_eval on a class -> singleton (class) method\nend\np Comment.new.body, Comment.table_name     # => \"hi\", \"comments\"\n\n# Refinements: a scoped monkey patch\nmodule StringBlank\n  refine String do\n    def blank?\n      strip.empty?\n    end\n  end\nend\np \"  \".respond_to?(:blank?)               # => false  (not active yet)\nusing StringBlank                         # active from here to end of this file\np \"  \".blank?                             # => true\np \"  \".send(:blank?)                       # => true   (send honours refinements since 2.4)",
+      "explanation": "`MiniConcern` stores `included do` blocks and, inside `append_features`, extends `ClassMethods` and `class_eval`s the blocks with `self` = the including class — the core of `ActiveSupport::Concern` minus dependency handling. `def` inside `class_eval` defines instance methods; inside `instance_eval` on a class it defines singleton (class) methods. The refinement adds `String#blank?` only after `using`, only in this file. Output checked with CRuby."
+    },
+    {
+      "type": "explanation",
+      "title": "Dynamic Dispatch: send, public_send, method_missing",
+      "content": "**`send(:name, *args)`** calls a method by name and **ignores visibility**, so it reaches private methods. **`public_send`** respects visibility and is what you want when the name comes from anywhere near user input — combined with an allowlist. `params[:sort].then { |col| relation.public_send(col) }` without an allowlist lets a user call `destroy_all`; `send` would also let them call private methods like `system`-wrapping helpers. `__send__` exists for objects that redefine `send` (sockets, mailers).\n\n**`method_missing(name, *args, &block)`** runs when lookup fails. It powers proxies, delegators and DSLs. The rules for doing it right:\n- **Call `super`** for names you do not handle, so typos still raise `NoMethodError` with a useful message instead of returning `nil`.\n- **Define `respond_to_missing?`** to match. Then `respond_to?`, `method(:name)` and duck-typing checks work; forgetting it is the most common review comment on `method_missing` code.\n- **Forward keywords and blocks.** Since 3.0, a `method_missing(name, *args)` proxy silently turns keywords into a Hash. Use `(name, *args, **kwargs, &block)` or `ruby2_keywords`.\n- **Prefer defining the method on first use.** A ghost method pays for a failed lookup on every call. Rails' dynamic finders (`find_by_email`) go through `method_missing` once and then define a real method, so later calls are normal dispatch.\n\n**`define_method(name) { |args| ... }`** creates a real method from a block. The block is a closure, so it can capture loop variables and configuration — exactly what a macro like `attribute :title` needs. The alternative, string `class_eval`/`module_eval` with `__FILE__, __LINE__ + 1`, compiles real Ruby source; Rails uses it heavily (e.g. `delegate`, attribute methods) because generated methods then look like hand-written ones in backtraces and historically ran faster than closure-based methods. Never interpolate untrusted input into an evaluated string: it is code injection.\n\n**`instance_variable_get/set`** read and write another object's state, bypassing its interface. They are fine inside your own macros (like the example below) and in serializers or test helpers, and a smell elsewhere. `instance_variable_defined?` distinguishes \"unset\" from \"nil\"."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  M[\"obj.foo args\"] --> L{\"foo found in ancestors?\"}\n  L -->|\"yes\"| V{\"visibility ok?<br/>send skips this check\"}\n  V -->|\"yes\"| RUN[\"call it\"]\n  V -->|\"no\"| NME[\"NoMethodError private method\"]\n  L -->|\"no\"| MM[\"method_missing :foo\"]\n  MM --> H{\"handled?\"}\n  H -->|\"yes\"| RES[\"return result<br/>optionally define_method for next time\"]\n  H -->|\"no\"| SUPER[\"super\"]\n  SUPER --> NME2[\"NoMethodError undefined method\"]\n  R[\"obj.respond_to? :foo\"] --> RM[\"respond_to_missing? :foo\"]",
+      "caption": "`method_missing` runs only after a full failed lookup, so every ghost call pays that cost. Pair it with `respond_to_missing?` and fall back to `super`; define a real method once the name is known."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Macros and ghost methods",
+      "code": "# A tiny Rails-style attribute macro: included hook + define_method\n# into a generated module (so the class can still override with super)\nmodule MiniRecord\n  def self.included(base)            # hook: runs when `include MiniRecord` executes\n    base.extend(ClassMethods)        # ...so the macros become class methods\n  end\n\n  module ClassMethods\n    def generated_methods\n      @generated_methods ||= Module.new.tap { |mod| include(mod) }\n    end\n\n    def attribute(name, default: nil)\n      ivar = \"@#{name}\"\n      generated_methods.define_method(name) do           # closure: sees ivar, default\n        instance_variable_defined?(ivar) ? instance_variable_get(ivar) : default\n      end\n      generated_methods.define_method(\"#{name}=\") { |v| instance_variable_set(ivar, v) }\n      generated_methods.define_method(\"#{name}?\") { !!public_send(name) }\n    end\n  end\nend\n\nclass Post\n  include MiniRecord\n  attribute :title\n  attribute :published, default: false\n\n  def title                          # override the generated reader...\n    super&.strip                     # ...and reuse it via super\n  end\nend\n\npost = Post.new\npost.title = \"  GVL explained \"\np post.title, post.published?, post.title?        # => \"GVL explained\", false, true\np Post.ancestors.take(3)\n# => [Post, #<Module:0x...>, MiniRecord]   the anonymous generated module\np Post.instance_method(:published?).owner == Post.generated_methods   # => true\n\n# Ghost methods: method_missing + respond_to_missing?\nclass Settings\n  def initialize(hash)\n    @h = hash\n  end\n\n  def method_missing(name, *args)\n    key = name.to_s\n    return @h.fetch(key) if @h.key?(key) && args.empty?\n    super                                         # keep NoMethodError for real typos\n  end\n\n  def respond_to_missing?(name, include_private = false)\n    @h.key?(name.to_s) || super\n  end\nend\n\ns = Settings.new(\"region\" => \"ap-southeast-1\")\np s.region                                        # => \"ap-southeast-1\"\np s.respond_to?(:region)                          # => true\np s.method(:region).call                          # => \"ap-southeast-1\"\nbegin\n  s.regoin\nrescue NoMethodError => e\n  p e.name                                        # => :regoin  (a real NoMethodError, not nil)\nend\n\n# send ignores visibility, public_send respects it\nclass Account\n  private\n\n  def secret\n    \"s3cr3t\"\n  end\nend\nacct = Account.new\np acct.send(:secret)                              # => \"s3cr3t\"\nbegin\n  acct.public_send(:secret)\nrescue NoMethodError => e\n  p e.class                                       # => NoMethodError (private method called)\nend",
+      "explanation": "`attribute` is a class-level macro (added by the `included` hook) that writes readers, writers and predicates with `define_method` into an anonymous generated module included in the class — the same layout Rails uses, so `Post#title` can override the generated reader and call `super`. `Settings` answers ghost methods through `method_missing`, reports them through `respond_to_missing?`, and calls `super` for unknown names so a typo is still a real `NoMethodError`. `send` bypasses `private`; `public_send` does not. Output checked with CRuby."
+    },
+    {
+      "type": "explanation",
+      "title": "class_eval, instance_eval and Friends",
+      "content": "These methods run a block (or string) with a different `self` *and* a different definee:\n\n| Method | `self` inside | `def` defines | Typical use |\n|---|---|---|---|\n| `Klass.class_eval { }` (alias `module_eval`) | `Klass` | instance methods of `Klass` | Reopen a class you only hold in a variable, run `included` blocks |\n| `obj.instance_eval { }` | `obj` | singleton methods of `obj` | DSL blocks (`configure { port 80 }`), reading internals in tests |\n| `Klass.instance_eval { }` | `Klass` | class (singleton) methods | Rare; usually `class << self` is clearer |\n| `instance_exec(*args) { }`, `class_exec` | same as above | same | Like the `_eval` forms but pass arguments to the block |\n\nDSL builders (routes in `config/routes.rb`, FactoryBot definitions, RSpec `describe` blocks) use `instance_eval`/`instance_exec` so you can write bare method names inside the block. The cost: inside such a block, `self` is no longer your object, so your own helper methods and instance variables are not where you expect. Many libraries therefore yield the builder instead (`Rails.application.configure do |config|` — you write `config.x`), or pass it when the block declares a parameter.\n\n`Module#define_method`, `attr_accessor`, `alias_method`, `remove_method` (removes from this class only) and `undef_method` (blocks lookup entirely, even inherited versions) round out the toolkit. `Module.new { }` and `Class.new(Base) { }` create anonymous modules and classes — Rails uses anonymous modules for generated methods, and tests often use `Class.new(ApplicationRecord) { self.table_name = \"posts\" }`."
+    },
+    {
+      "type": "explanation",
+      "title": "Open Classes, Monkey Patching and Refinements",
+      "content": "Ruby classes are **open**: `class String; def shout = upcase + \"!\"; end` anywhere in the process changes `String` for everyone. ActiveSupport's core extensions (`blank?`, `1.day.ago`, `\"post\".pluralize`) are the most successful monkey patches in the ecosystem. The risks are real and have bitten every large codebase:\n\n- **Collisions.** Two gems add `String#to_slug` with different rules; the one loaded last wins, depending on Gemfile order.\n- **Core catching up.** Ruby later adds a method with the same name and different semantics. Real examples: `Array#sum` arrived in Ruby 2.4 while ActiveSupport already had its own; `Hash#except` arrived in Ruby 3.0 after years as an ActiveSupport extension. Libraries had to detect and defer to the core version.\n- **Spooky action at a distance.** A patch in an initializer changes behaviour in code that never mentions it, and stack traces point into the patch, not the caller.\n- **Upgrade breakage.** Patching a gem's private method (`SomeGem::Client.prepend(Fix)`) ties you to its internals; it may silently stop applying after a minor version.\n\n**Mitigations:** prefer composition (a `Slug.call(str)` module function) or a wrapper object; if you must patch, use **`prepend`** with a named module (visible in `ancestors`, can call `super`), keep all patches in one directory (`config/initializers/patches/`) with a comment linking the upstream issue and the gem version, and add a test that fails when the upstream fixes it.\n\n**Refinements** (stable since Ruby 2.1) are scoped monkey patches: `module StringBlank; refine String do ... end; end`, then `using StringBlank` activates the patch **lexically** — only for the rest of that file (or the module body where `using` appears). Code elsewhere, including the gems you call, sees the unpatched class. Their limits explain why they are rare in Rails apps: activation is per file, so a patch used everywhere needs `using` everywhere; and indirect calls were added only gradually (`send` and `&:sym` honour refinements since 2.4, `public_send` and `respond_to?` since 2.6), so some reflection and dynamic paths can still bypass them. Ruby 4.0 also introduced **Ruby::Box** (experimental, enabled with `RUBY_BOX=1`), which isolates definitions — including monkey patches — between boxes; it is not something to rely on in production yet."
+    },
+    {
+      "type": "explanation",
+      "title": "How Rails Uses All of This",
+      "content": "**`has_many :comments`** runs while `Post`'s body executes. It builds an association **reflection** (`Post.reflect_on_association(:comments)` — metadata for joins, preloading and `inverse_of`), defines `comments`, `comments=`, `comment_ids` and `comment_ids=` inside the model's **generated association methods module** (an anonymous module included into `Post`), and registers callbacks for options like `dependent: :destroy`. Because the methods live in an included module rather than on `Post` itself, you can override them and call `super`: `def comments = super.where(hidden: false)` — though a scope is usually clearer.\n\n**Attribute methods** are not written by you at all. Rails reads the table's columns from the schema and lazily defines `title`, `title=`, `title?`, `title_changed?`, `title_was`, `saved_change_to_title?` and friends into a **generated attribute methods module**, the first time they are needed (at the latest when the first instance is created). Until then, `method_missing` and `respond_to?` cover the gap. This is why a column added by a migration while a console is open is not visible until you `reload!` or call `reset_column_information`.\n\n**Other uses** you meet daily:\n- `validates`, `before_save`, `after_commit` append to per-class callback chains stored with `class_attribute`, so subclasses inherit them without mutating the parent.\n- `scope :published, -> { where(published: true) }` defines a class method that returns a relation, and lets the relation respond to it too.\n- `delegate :name, to: :author, prefix: true, allow_nil: true` generates `author_name` with `module_eval`.\n- `enum :status, { draft: 0, published: 1 }` generates predicates, bang methods and scopes per value.\n- `ActiveSupport::CurrentAttributes`, `Rails.application.configure`, the router DSL and `ActiveRecord::Relation` delegating unknown methods to the model's class methods all use the same tools.\n- Autoloading: Zeitwerk (the only autoloader since Rails 7) maps file names to constants and uses `Module#autoload` rather than the old `const_missing` hook, which is why file names must match constant names exactly."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  B[\"class Post body runs, self = Post\"] --> HM[\"Post.has_many :comments\"]\n  HM --> REF[\"Reflection stored:<br/>Post.reflect_on_association\"]\n  HM --> GM[\"define comments, comment_ids...<br/>in generated association module\"]\n  HM --> CB[\"callbacks for dependent: option\"]\n  GM --> ANC[\"module is in Post.ancestors<br/>so Post can override and call super\"]\n  B --> AT[\"first use: define attribute methods<br/>from table columns\"]\n  AT --> GAM[\"generated attribute module:<br/>title, title=, title_changed?\"]",
+      "caption": "A Rails macro is a class method that runs at class-definition time and writes methods into generated modules. Keeping them out of the class itself is what makes overriding with `super` possible."
+    },
+    {
+      "type": "explanation",
+      "title": "Performance and Debuggability Costs",
+      "content": "Metaprogramming moves complexity from *your* code to the *runtime*. The costs to name in an interview:\n\n- **Call speed.** CRuby caches method lookup per call site (inline caches keyed on the receiver's class) and YJIT specialises compiled code on those classes. `method_missing` pays a full failed lookup on every call; `define_method` methods invoke a block, which is cheaper than it used to be but still not identical to a plain `def`; heavy use of `extend` on individual objects creates many singleton classes and makes call sites polymorphic, which caches and the JIT handle worse.\n- **Boot time and memory.** Every generated method is a real method object; large apps with hundreds of models and associations define tens of thousands at boot. Eager loading (`config.eager_load = true` in production) does this once before forking Puma workers, so the memory can be shared copy-on-write.\n- **Grep-ability.** `grep -rn \"def comment_ids\"` finds nothing. Engineers need to know to use `Post.instance_method(:comment_ids).source_location`, `owner`, `ancestors`, `show_source` in IRB or `show-source` in Pry. IDE \"go to definition\" breaks on generated code.\n- **Readability and onboarding.** A three-line DSL is pleasant until it misbehaves and the explanation lives in a framework's `method_missing`.\n- **Fragility.** Monkey patches and `send` into private APIs break silently on upgrades; string `eval` with interpolation is a code-injection risk.\n\nRule of thumb for application code: **write the explicit version first**; reach for `define_method` when you would otherwise copy the same method 5+ times, for `method_missing` almost never (use `define_method`, `delegate` or `SimpleDelegator`), and keep metaprogramming in a small number of well-tested framework-like places."
+    },
+    {
+      "type": "explanation",
+      "title": "Common Mistakes",
+      "content": "- **`method_missing` without `respond_to_missing?`** or without `super` for unknown names (typos return `nil` instead of raising).\n- **Proxies that drop keywords or blocks** after the Ruby 3.0 separation (`def method_missing(name, *args)`).\n- **Using `send` with user input**, or without an allowlist. Use `public_send` plus an explicit list of permitted names.\n- **Putting state in `@@class_variables`** in a base class and being surprised that every subclass shares and overwrites it. Use `class_attribute` or class-level instance variables.\n- **Thinking `super` means \"the parent class\"**: it is \"the next entry in `ancestors`\", which may be a module.\n- **Monkey patching with `class Foo; def bar` over an existing method**, losing the original. Use `prepend` + `super`, and record why.\n- **Overriding a generated association or attribute method on the class without calling `super`**, then wondering why dirty tracking or preloading broke.\n- **Metaprogramming to save three lines.** Explicit code is faster to read, grep and run."
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "content": "**Security:** `send`, `constantize`, `instance_variable_get` and string `class_eval` turn data into code paths. `params[:type].constantize.new` lets a client instantiate any class in your process; `obj.send(params[:method])` lets it call `destroy` or private methods. Always map external values through an allowlist (`{ \"csv\" => CsvExport, \"pdf\" => PdfExport }.fetch(params[:format])`). Brakeman flags most of these patterns."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "Typical questions, with the mid-level answer and what a senior answer adds:\n\n**1. \"What's the difference between `include`, `extend` and `prepend`?\"**\nMid: include adds instance methods, extend adds class methods. Senior: draws the ancestors chain — prepend goes before the class (so it can wrap with `super`), include after it, extend into the singleton class of the receiver (any object, not just classes) — and mentions that a module appears once per chain.\n\n**2. \"Where do class methods live?\"** In the class's singleton class; singleton classes mirror inheritance, which is how `Post.where` resolves. Bonus: `class << self` and private class methods.\n\n**3. \"How does `has_many` work?\"** It is a class method run at class-definition time; it creates a reflection, defines methods in a generated module (so you can override with `super`) and registers callbacks. Attribute methods are generated lazily from the schema.\n\n**4. \"Explain `ActiveSupport::Concern`. Why not just `self.included`?\"** `included do` blocks evaluated in the host class, `class_methods`, and dependency resolution between concerns via `append_features`.\n\n**5. \"When would you use `method_missing`? What else must you implement?\"** Rarely; `respond_to_missing?`, `super` for unknown names, keyword forwarding, and preferably defining the method on first call.\n\n**6. \"`send` vs `public_send`?\"** Visibility; then the security angle with user input.\n\n**7. \"What are refinements and why are they rarely used?\"** Lexically scoped patches; per-file activation and indirect-call limits.\n\n**8. \"Tell me about a time metaprogramming hurt you.\"** Have a real story: a monkey patch that broke on upgrade, a `method_missing` proxy that swallowed typos, or a class variable shared across subclasses. Explain how you found it (`ancestors`, `source_location`) and what you replaced it with.\n\nA strong answer to any of these sketches the lookup chain on the whiteboard. Interviewers mostly want to see that you can reason from \"a method call is a walk up `ancestors`\" to the behaviour in front of you."
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "content": "**Debugging toolkit to quote:** `obj.class.ancestors`, `obj.singleton_class.ancestors`, `obj.method(:x).owner`, `.source_location`, `.super_method`, `Klass.instance_methods(false)`, `obj.singleton_methods`, and `show_source Post#comments` in IRB. With these you can answer \"where does this method come from?\" in seconds in any Rails console."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Class bodies are executed code with `self` = the class.** `has_many`, `validates`, `attr_accessor` and `private` are ordinary method calls on the class. Classes are instances of `Class` (`Class < Module < Object < BasicObject`).",
+        "**Singleton class:** every object can have methods of its own in a hidden class between it and its real class. Class methods are singleton methods of the class object; singleton classes mirror inheritance, so class methods are inherited. `class << self` opens it.",
+        "**Method lookup** walks: singleton class (and extended modules) → prepended modules → the class → included modules (last first) → superclass … → `Object`, `Kernel`, `BasicObject` → then `method_missing`. `super` means \"next in `ancestors`\", not \"parent class\".",
+        "**`prepend` wraps, `include` provides defaults, `extend` adds to one object's singleton class.** `prepend` + `super` replaced `alias_method_chain`.",
+        "**Hooks** (`included`, `extended`, `prepended`, `inherited`, `method_added`) run at declaration time. **`ActiveSupport::Concern`** adds `included do`/`class_methods do` and resolves dependencies between concerns by deferring `included` blocks until a real class includes them.",
+        "**`method_missing`** must call `super` for unknown names, be paired with `respond_to_missing?`, forward `**kwargs` and `&block`, and ideally define the real method on first use. It pays a full failed lookup per call.",
+        "**`define_method`** makes real methods from closures; string `class_eval` with `__FILE__, __LINE__` makes methods that look hand-written (Rails uses both). **`send` bypasses visibility, `public_send` respects it**; never pass user input without an allowlist.",
+        "**`class_eval`** (definee = the class, `def` makes instance methods) vs **`instance_eval`** (definee = the receiver's singleton class); DSLs use `instance_eval`/`instance_exec` and pay with a surprising `self`.",
+        "**Monkey patching** risks collisions, core methods arriving later (`Array#sum` in 2.4, `Hash#except` in 3.0) and upgrade breakage; use `prepend` with a named module, centralise and test patches. **Refinements** are lexically scoped by `using` and rarely used because activation is per file.",
+        "**Rails** writes associations and attribute methods into generated modules (override with `super`), stores callbacks in `class_attribute`, and Zeitwerk uses `Module#autoload`. **Costs:** slower ghost calls, boot memory, poor grep-ability — debug with `ancestors`, `owner`, `source_location`."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Given `class Record; include A; prepend B; end`, what is the start of `Record.ancestors`?",
+      "type": "mcq",
+      "options": [
+        "`[Record, A, B, Object]`",
+        "`[A, Record, B, Object]`",
+        "`[B, Record, A, Object]`",
+        "`[Record, B, A, Object]`"
+      ],
+      "correct": 2,
+      "explanation": "Prepended modules come before the class and included modules after it, so lookup checks `B`, then `Record`, then `A`. `B#m` can wrap `Record#m` by calling `super`."
+    },
+    {
+      "id": "q2",
+      "question": "Where does Ruby store the method defined by `def self.recent` inside `class Post`?",
+      "type": "mcq",
+      "options": [
+        "In `Post` as a private instance method",
+        "In `Post`'s singleton class",
+        "In `Class`, so every class gets it",
+        "In `Object`"
+      ],
+      "correct": 1,
+      "explanation": "Inside the class body `self` is `Post`, so `def self.recent` defines a singleton method on the `Post` object, i.e. in `Post.singleton_class`. Subclasses reach it because singleton classes mirror the inheritance chain."
+    },
+    {
+      "id": "q3",
+      "question": "What does `obj.extend(Mod)` do?",
+      "type": "mcq",
+      "options": [
+        "Adds `Mod`'s methods to every instance of `obj.class`",
+        "Copies `Mod`'s methods into `obj.class` permanently",
+        "Makes `Mod` a subclass of `obj.class`",
+        "Includes `Mod` into `obj`'s singleton class, so only `obj` gains the methods"
+      ],
+      "correct": 3,
+      "explanation": "`extend` is `include` into the receiver's singleton class. For a class receiver, the methods become class methods; for an ordinary object, only that object gains them."
+    },
+    {
+      "id": "q4",
+      "question": "A `method_missing` proxy works, but `proxy.respond_to?(:region)` returns `false`. What is missing?",
+      "type": "mcq",
+      "options": [
+        "`respond_to_missing?` returning true for the names it handles",
+        "A call to `super` inside `method_missing`",
+        "Defining `public_send`",
+        "Calling `define_method` in `initialize`"
+      ],
+      "correct": 0,
+      "explanation": "`respond_to?` consults `respond_to_missing?` for methods that are not defined. Without it, duck-typing checks and `method(:region)` fail even though calls work."
+    },
+    {
+      "id": "q5",
+      "question": "Why does `ActiveSupport::Concern` override `append_features` instead of relying only on `self.included`?",
+      "type": "mcq",
+      "options": [
+        "To make concern methods private",
+        "To prevent concerns from being prepended",
+        "To defer a concern's `included` blocks and dependencies until it is included into a real class, not into another concern",
+        "Because `self.included` does not exist in Ruby 3"
+      ],
+      "correct": 2,
+      "explanation": "If concern A includes concern B, B's `included` block would otherwise run with `base = A`, a module lacking `scope`, `has_many` etc. Concern records the dependency and runs the blocks when A is included into a class."
+    },
+    {
+      "id": "q6",
+      "question": "What is the key difference between `send` and `public_send`?",
+      "type": "mcq",
+      "options": [
+        "`send` is faster because it skips method lookup",
+        "`public_send` raises `NoMethodError` for private and protected methods, while `send` calls them",
+        "`send` only works with Symbols, `public_send` also with Strings",
+        "`public_send` does not forward blocks"
+      ],
+      "correct": 1,
+      "explanation": "Both perform normal lookup and accept Symbols or Strings. `send` ignores visibility, so it can reach private methods; `public_send` respects it, which is why it is the safer choice with external input (still with an allowlist)."
+    },
+    {
+      "id": "q7",
+      "question": "Inside `Comment.instance_eval do def table_name = \"comments\" end`, what does `def` define?",
+      "type": "mcq",
+      "options": [
+        "An instance method on `Comment`",
+        "A method on `Object`",
+        "Nothing — `def` is not allowed inside `instance_eval`",
+        "A singleton (class) method on `Comment`"
+      ],
+      "correct": 3,
+      "explanation": "`instance_eval` sets both `self` and the definee to the receiver's singleton class, so `def` creates `Comment.table_name`. `class_eval` would create an instance method instead."
+    },
+    {
+      "id": "q8",
+      "question": "How are refinements activated?",
+      "type": "mcq",
+      "options": [
+        "Lexically, with `using`, for the rest of that file or module body",
+        "Globally, as soon as the file defining them is required",
+        "Per thread, with `Thread.current[:refinements]`",
+        "Per object, with `extend`"
+      ],
+      "correct": 0,
+      "explanation": "Refinements are activated with `using` and apply lexically from that point to the end of the file (or the module body). Code in other files, including gems, sees the original class."
+    },
+    {
+      "id": "q9",
+      "question": "Why can a Rails model override `def comments` and call `super`?",
+      "type": "mcq",
+      "options": [
+        "Because `has_many` defines `comments` in a generated module included into the model, which sits after the model in `ancestors`",
+        "Because `super` always calls `ActiveRecord::Base`",
+        "Because Rails uses `method_missing` for associations",
+        "Because `has_many` uses `prepend`"
+      ],
+      "correct": 0,
+      "explanation": "Association methods live in an anonymous generated module included in the model. A method defined on the model itself comes first in lookup, and `super` reaches the generated one."
+    },
+    {
+      "id": "q10",
+      "question": "In a base class, `@@cache = {}` is set and each subclass assigns `@@cache = ...` with its own data. What happens?",
+      "type": "mcq",
+      "options": [
+        "Each subclass gets its own copy",
+        "Ruby raises because class variables are read-only",
+        "All subclasses and the base share one class variable, so they overwrite each other",
+        "Only the last-loaded subclass can read it"
+      ],
+      "correct": 2,
+      "explanation": "Class variables are shared across the whole hierarchy. For per-class values use class-level instance variables or Rails' `class_attribute`, which subclasses can override without affecting the parent."
+    }
+  ]
+}

@@ -1,0 +1,249 @@
+{
+  "sourceHash": "58fce4a3f93a",
+  "title": "ActiveRecord Querying & N+1",
+  "tagline": "Biết chính xác mỗi lời gọi Active Record gửi SQL gì, chạy lúc nào, và làm sao chỉ load đúng thứ trang cần.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Phần lớn vấn đề hiệu năng của app Rails không phải là vấn đề Ruby. Chúng là query: quá nhiều query (N+1), quá nhiều dữ liệu mỗi query (`SELECT *` một triệu dòng thành object Ruby), hoặc đúng query nhưng thiếu index. Active Record khiến mọi lỗi trên đều dễ viết nhầm, vì `post.author.name` trông như một lời gọi method và che đi một chuyến round trip tới database.\n\nKỹ năng interviewer tìm kiếm là **đọc Active Record mà nhìn ra SQL**: dòng nào bắn query, bao nhiêu query, hình dạng ra sao, và tốn bao nhiêu khi bảng lớn gấp 100 lần. Chương này xây kỹ năng đó:\n- **Relation lazy**: dựng query và chạy query khác nhau thế nào, cái gì load và cache record,\n- **N+1**: xảy ra thế nào, tìm ra bằng cách nào (Bullet, Prosopite, `strict_loading`, test đếm query),\n- **`includes` vs `preload` vs `eager_load` vs `joins`**: SQL mỗi cái sinh ra và khi nào dùng cái nào,\n- load ít hơn: `select`, `pluck`, `pick`, `ids`, và các cái bẫy `exists?` / `any?` / `present?` cùng `count` / `size` / `length`,\n- **batch** (`find_each`, `in_batches`), **counter cache**, **scope**,\n- raw SQL và **Arel** mà không dính SQL injection, **index** cho các query Rails phổ biến, và `.explain`.\n\nVí dụ dùng schema sau trên PostgreSQL: `Author has_many :posts`, `Post belongs_to :author` và `has_many :comments`, `Comment belongs_to :post`. SQL được ghi như Rails log ra, với giá trị bind viết thẳng vào cho dễ đọc. Rails 8.1 là phiên bản hiện tại. Thuật toán join, cấu trúc B-tree và cách đọc `EXPLAIN ANALYZE` đã có ở chương SQL và ACID & Indexes của phase 7, chương này dẫn link tới đó thay vì lặp lại."
+    },
+    {
+      "type": "diagram",
+      "caption": "Relation là bộ dựng query kiểu lazy. Nối chuỗi chỉ dựng query. Duyệt qua hoặc gọi một method load sẽ chạy nó một lần và cache record trong relation. Các method tính toán như count và pluck luôn chạy query riêng của chúng."
+    },
+    {
+      "type": "analogy",
+      "title": "Danh sách đi chợ và những chuyến ra cửa hàng",
+      "content": "Dựng một Relation giống viết danh sách đi chợ: thêm `where` và `order` rất rẻ, chưa ai ra khỏi nhà. Gọi `each` là lái xe ra cửa hàng. **N+1** là đọc danh sách, mua bánh mì, lái xe về nhà, rồi mới nhận ra mỗi ổ bánh cần bơ và lái xe quay lại một lần cho mỗi ổ. Mỗi chuyến đều ngắn, nhưng chính số chuyến đi về mới giết bạn.\n\n`includes(:author)` là ghi thêm \"và bơ cho từng ổ bánh\" vào danh sách trước khi đi: thêm một điểm dừng, không phải năm mươi. `pluck(:title)` là chụp ảnh bảng giá thay vì mua hàng: bạn có thông tin mà không phải khuân mọi thứ về. Còn `find_each` là đi nhiều chuyến bằng một chiếc xe chỉ chở được 1.000 món, thay vì cố nhét cả nhà kho vào cốp."
+    },
+    {
+      "type": "explanation",
+      "title": "Relation là lazy: khi nào query thực sự chạy",
+      "content": "`Post.where(published: true)` trả về một `ActiveRecord::Relation`, tức là một bản mô tả query. Mỗi `where`, `order`, `limit`, `joins`, `includes` hay scope đều trả về một Relation **mới**, nên bạn có thể dựng query từng phần và truyền chúng đi khắp nơi. SQL chỉ chạy khi có thứ cần dữ liệu:\n\n- **Method load** chạy query và cache record trong relation: `each`, `map` và các method Enumerable khác, `to_a`, `load`, `records`. Sau đó `relation.loaded?` là true và duyệt lại không chạm database. `reload` hoặc `reset` xóa cache.\n- **Method finder** chạy query giới hạn của riêng nó: `find(id)` và `find_by(...)` (`LIMIT 1`), `first` / `last` (sắp theo primary key khi không có order tường minh), `take` (không order).\n- **Tính toán và pluck** luôn gửi query riêng và không nạp vào relation: `count`, `sum`, `average`, `pluck`, `pick`, `ids`, `exists?`.\n- **Console hơi đánh lừa**: IRB gọi `inspect`, thứ load relation, nên trong `rails console` Relation có vẻ \"chạy ngay\", còn trong code của bạn thì không.\n\nHai loại cache dễ bị nhầm:\n- **Cache record của chính relation**: một object Relation đã load giữ record của nó. Một Relation mới (thêm một `where`) là một query mới.\n- **Query cache**: trong một request hoặc job (một lượt chạy của executor), Rails cache kết quả của mỗi chuỗi SQL đọc giống hệt nhau và xóa nó khi có bất kỳ thao tác ghi nào. Nó che đi các query trùng lặp y hệt, nhưng mỗi lần vẫn tạo object mới, và không giúp gì cho N+1 vì các query đó khác nhau ở id.\n\nAssociation cũng hoạt động như Relation: `author.posts` là một association proxy. Duyệt qua nó sẽ load và cache `author.posts`. Còn `author.posts.where(...)` là một query mới mỗi lần."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Đếm một relation có limit sẽ bọc nó trong subquery, vì `COUNT(*) ... LIMIT 20` sẽ áp limit lên đúng một dòng kết quả count. Quy tắc thực tế: cứ nối chuỗi thoải mái, load một lần, và dùng lại relation hoặc association đã load thay vì dựng cái mới trong vòng lặp.",
+      "label": "Khi nào SQL chạy"
+    },
+    {
+      "type": "explanation",
+      "title": "N+1: xảy ra thế nào và bắt nó ra sao",
+      "content": "```ruby\n@posts = Post.order(created_at: :desc).limit(50)\n# view:\n@posts.each { |post| post.author.name }\n```\n\nĐó là 1 query cho các post rồi thêm một `SELECT \"authors\".* FROM \"authors\" WHERE \"authors\".\"id\" = ? LIMIT 1` cho mỗi post: **51 query**. Mỗi cái có thể chỉ tốn 0,3 ms trong database, nhưng cộng thêm khoảng 0,5–1 ms round trip mạng và overhead Ruby mỗi lần, trang mất hơn 50 ms cho những query mà chỉ một query bổ sung là thay được. Nó tăng theo kích thước trang, nên qua được code review với 3 dòng seed data rồi sụp đổ với 500 dòng thật. Nó còn nấp ở những chỗ không ai đọc như query: serializer, `to_param` dùng association, partial của view, `delegate :name, to: :author`, và authorization policy.\n\nCách tìm ra:\n- **Log**: cùng một dạng câu lệnh lặp lại với id khác nhau. Ở development, dòng nguồn \"↳ app/views/posts/index.html.erb:3\" dưới mỗi query cho biết nó đến từ đâu (`config.active_record.verbose_query_logs`).\n- Gem **Bullet**: theo dõi việc load association trong request và cảnh báo (hoặc raise trong test) về N+1, **eager loading không dùng tới**, và counter cache bị thiếu.\n- **Prosopite**: phát hiện N+1 bằng cách tìm các fingerprint query giống hệt lặp lại, ít bỏ sót hơn Bullet ở một số pattern.\n- **`strict_loading`** (có sẵn): record hoặc relation được đánh dấu strict sẽ raise `ActiveRecord::StrictLoadingViolationError` khi một association bị lazy-load.\n  - theo query: `Post.strict_loading.limit(50)`,\n  - theo association: `has_many :comments, strict_loading: true`,\n  - theo model hoặc cả app: `self.strict_loading_by_default = true` hoặc `config.active_record.strict_loading_by_default = true`,\n  - `mode: :n_plus_one_only` (trên `strict_loading!`) chỉ raise với record được load như một phần của collection, đúng trường hợp N+1,\n  - trên production, đặt `config.active_record.action_on_strict_loading_violation = :log` để ghi log thay vì raise.\n- **Test**: Rails 7.2+ có sẵn `assert_queries_count(3) { get posts_path }` và `assert_no_queries` trong test helper của Active Record. Một test đếm query cho các endpoint chính là cách chặn regression rẻ nhất.\n- **APM** (Datadog, New Relic, Skylight, AppSignal) gom các query lặp lại theo từng endpoint trên production."
+    },
+    {
+      "type": "diagram",
+      "caption": "N+1 so với preload. Với lazy loading, số query tăng theo số dòng. Với preload, số query cố định: mỗi cấp association một query, bất kể kích thước trang."
+    },
+    {
+      "type": "explanation",
+      "title": "includes vs preload vs eager_load vs joins",
+      "content": "Cả bốn đều nhận tên association, nhưng làm những việc khác nhau:\n\n| Method | SQL | Có load association? | Lọc được theo nó? |\n|---|---|---|---|\n| `preload(:author)` | 2 query: posts, rồi `authors WHERE id IN (...)` | Có | Không (query thứ hai không được join) |\n| `eager_load(:author)` | 1 query với `LEFT OUTER JOIN` và các cột được đặt alias | Có | Có |\n| `includes(:author)` | mặc định là `preload`, chuyển sang `eager_load` khi query tham chiếu bảng của association | Có | Có, khi đã chuyển |\n| `joins(:author)` | `INNER JOIN`, chỉ select `posts.*` | **Không** | Có |\n| `left_joins(:author)` | `LEFT OUTER JOIN`, chỉ select `posts.*` | **Không** | Có |\n\n**Khi nào `includes` chuyển sang JOIN**: khi bạn truyền điều kiện dạng hash lên bảng của association (`where(authors: { verified: true })`), order theo nó bằng hash, hoặc gọi `.references(:authors)`. Điều kiện dạng chuỗi thô (`where(\"authors.verified\")`) không được nhận diện, nên hãy thêm `references`, không thì bạn gặp lỗi \"missing FROM-clause entry for table authors\".\n\n**Khi nào dùng cái nào**:\n- **`preload`** (hoặc `includes` thường): mặc định để hiển thị dữ liệu liên quan. Hai query đơn giản, mỗi cái dùng index primary key hoặc foreign key. Không nhân bản dòng. Chạy được với association polymorphic, thứ mà `eager_load` không join được.\n- **`eager_load`**: bạn cần lọc hoặc sắp xếp theo association *và* hiển thị nó, hoặc association nhỏ. Cẩn thận khi join **hai has_many** trong một query: số dòng nhân lên (một post có 10 comment và 5 tag trả về 50 dòng), nên tập kết quả và phần việc trong Ruby bùng nổ. Hãy preload chúng thay vào đó.\n- **`joins`**: bạn chỉ lọc theo association chứ không hiển thị (`Post.joins(:author).where(authors: { verified: true })`). Rẻ nhất. Join một `has_many` sẽ nhân bản bản ghi cha theo số con, nên thêm `.distinct` hoặc dùng `where(id: subquery)` / `exists`.\n- **`where.missing(:author)`** (6.1+) và **`where.associated(:author)`** (7.0+) là lối tắt dễ đọc cho anti-join LEFT JOIN … IS NULL và bộ lọc INNER JOIN … IS NOT NULL."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Danh sách `IN` của preload chứa các foreign key khác nhau lấy từ query đầu. Với `eager_load` cộng `limit` trên một has_many, Rails không thể đặt `LIMIT` lên các dòng đã join (vì như thế sẽ cắt đôi danh sách comment của một post), nên nó chạy trước `SELECT DISTINCT posts.id ... LIMIT n` rồi mới chạy query join với `WHERE posts.id IN (...)`. Hai query, dù bạn chỉ xin một.",
+      "label": "SQL được sinh ra"
+    },
+    {
+      "type": "diagram",
+      "caption": "Chọn chiến lược load association. Tổ hợp ở nhánh cuối, joins để lọc cộng preload để hiển thị, tránh được việc bùng nổ số dòng khi eager-load nhiều association has_many cùng lúc."
+    },
+    {
+      "type": "explanation",
+      "title": "Cái bẫy association bị lọc",
+      "content": "Đoạn này trông như \"các post kèm comment đã duyệt của chúng\":\n\n```ruby\nposts = Post.includes(:comments).where(comments: { approved: true })\nposts.first.comments   # only the approved comments!\n```\n\nVì có điều kiện dạng hash, `includes` thành `eager_load`, một LEFT OUTER JOIN duy nhất với `WHERE comments.approved = TRUE`. Hai hệ quả: các post **không có** comment nào được duyệt biến mất khỏi kết quả (WHERE loại các dòng mở rộng bằng NULL của chúng, khiến LEFT JOIN cư xử như INNER JOIN), và `post.comments` bị đánh dấu là **đã load với chỉ các dòng được duyệt**. Code phía sau gọi `post.comments.size` hoặc render \"tất cả comment\" sẽ lặng lẽ hiển thị tập đã lọc. Đây là một pattern bug có thật trên production.\n\nHãy nói đúng điều bạn muốn:\n- \"Các post có ít nhất một comment đã duyệt, kèm mọi comment của chúng\": `Post.where(id: Comment.where(approved: true).select(:post_id)).preload(:comments)`.\n- \"Mọi post, chỉ kèm comment đã duyệt\": định nghĩa một association có scope, `has_many :approved_comments, -> { where(approved: true) }, class_name: \"Comment\"`, và `Post.preload(:approved_comments)`.\n\nVấn đề \"association không đầy đủ\" tương tự xuất hiện khi dùng `select` trên query eager-load và khi gán một array đã lọc cho association. Hãy giữ association đã load luôn đầy đủ, và đặt tên riêng cho các góc nhìn đã lọc."
+    },
+    {
+      "type": "explanation",
+      "title": "Load ít hơn: select, pluck, pick, ids",
+      "content": "Khởi tạo một object Active Record tốn hơn nhiều so với đọc một dòng: ép kiểu từng cột, cấp phát attribute set, bộ máy dirty-tracking. Với bảng 30 cột, `Post.all.map(&:title)` dựng nguyên các model chỉ để vứt đi. Chỉ load thứ bạn cần:\n\n- **`pluck(:id, :title)`** → `SELECT \"posts\".\"id\", \"posts\".\"title\" FROM \"posts\"`, trả về array các giá trị, không có model. Lý tưởng cho export, danh sách id để enqueue, dropdown. Trên relation đã load, nó đọc từ bộ nhớ.\n- **`pick(:title)`** (6.0+) → tương tự nhưng có `LIMIT 1`, trả về một giá trị: `Post.where(slug: s).pick(:id)`.\n- **`ids`** → `pluck(primary_key)`.\n- **`select(:id, :title)`** → trả về model chỉ có các attribute đó. Truy cập attribute khác sẽ raise `ActiveModel::MissingAttributeError`. Dùng khi bạn vẫn cần hành vi của model (method, `to_param`) trên một dòng hẹp, hoặc để thêm cột tính toán: `select(\"posts.*, COUNT(comments.id) AS comments_total\")`.\n- **`in_order_of(:status, %w[draft published])`** (7.0+) để có thứ tự sắp xếp tùy biến ngay trong SQL, thay vì sort trong Ruby.\n\nLàm việc trong database thay vì Ruby khi có thể: `Post.where(...).sum(:views)` thay vì `.map(&:views).sum`, `group(:author_id).count` trả về Hash `{ author_id => count }` chỉ trong một query, `update_all` / `delete_all` / `insert_all` / `upsert_all` đổi nhiều dòng trong một câu lệnh (bỏ qua callback và validation, vừa là mục đích vừa là mối nguy).\n\nCột text hoặc JSON lớn là chi phí ẩn: `SELECT *` kéo một cột `body` 50 KB qua mạng cho trang danh sách chỉ hiển thị tiêu đề. Hãy select hẹp trên các endpoint danh sách có lưu lượng cao."
+    },
+    {
+      "type": "explanation",
+      "title": "exists? vs any? vs present?, và count vs size vs length",
+      "content": "Mấy method này trông thay thế được cho nhau nhưng gửi SQL rất khác:\n\n| Gọi trên relation **chưa load** | SQL | Có load record? |\n|---|---|---|\n| `exists?` | `SELECT 1 AS one FROM ... LIMIT 1` | Không |\n| `any?` / `empty?` / `none?` (không có block) | giống `exists?` | Không |\n| `present?` / `blank?` | `SELECT * FROM ...` (mọi thứ) | **Có, mọi dòng** |\n| `count` | `SELECT COUNT(*) FROM ...` | Không |\n| `size` | `COUNT(*)`, hoặc không query nếu đã load | Không |\n| `length` | `SELECT * FROM ...`, rồi đếm trong Ruby | **Có, mọi dòng** |\n\nTrên relation **đã load**, `any?`, `empty?`, `size` và `length` dùng array đã cache mà không query, còn `count` và `exists?` vẫn query.\n\nQuy tắc ngón tay cái:\n- Chỉ cần biết có dòng nào không: `exists?` (hoặc `any?`). Đừng bao giờ dùng `present?` trên relation trong điều kiện: `if user.orders.present?` load mọi order.\n- Đằng nào cũng sẽ render các dòng: load một lần, rồi dùng `any?` / `size` trên relation đã load, phép kiểm tra không tốn gì. `if @posts.exists?` rồi `@posts.each` là hai query, trong khi `@posts.load` và `@posts.any?` chỉ là một.\n- `size` là method \"tự làm đúng\": dùng cột counter cache nếu association có, dùng array đã load nếu đã load, không thì `COUNT(*)`.\n- `count` trên bảng lớn không miễn phí: `COUNT(*)` của PostgreSQL phải quét bảng hoặc index (MVCC khiến nó không thể chỉ đọc một số đếm lưu sẵn). Với \"khoảng 2,3 triệu kết quả\", hãy dùng counter cache, giá trị đã cache, hoặc ước lượng của planner (`reltuples`), đừng chạy `COUNT(*)` mới cho mỗi lượt xem trang."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "Hãy thuộc khối code này: đó là thứ các câu hỏi \"Rails performance cơ bản\" thường kiểm tra. Các dòng `find_each` cho thấy keyset batching: mỗi batch tiếp tục sau id cuối của batch trước (giá trị id thật), nên batch thứ 10.000 cũng nhanh như batch đầu tiên.",
+      "label": "Bảng tra nhanh"
+    },
+    {
+      "type": "explanation",
+      "title": "Batch: find_each, find_in_batches, in_batches",
+      "content": "`Order.all.each` load cả bảng vào một array: bảng 5 triệu dòng có thể cần vài GB RAM và khiến process bị kill. Các method batch đi qua bảng theo từng khúc:\n\n- **`find_each(batch_size: 1000)`** yield từng record một, mỗi query load 1.000 record.\n- **`find_in_batches`** yield mỗi batch dưới dạng Array.\n- **`in_batches(of: 1000)`** yield một **Relation** cho mỗi batch, nên bạn có thể chạy `update_all`, `delete_all` hoặc `pluck` theo batch mà không khởi tạo model: `in_batches.update_all(...)`.\n\nCách chúng hoạt động: sắp theo **primary key** và dùng keyset pagination (`WHERE id > last_id ORDER BY id LIMIT n`), không dùng `OFFSET`, nên mỗi batch dùng index của primary key và các batch cuối cũng nhanh như batch đầu. Hệ quả:\n- Chúng **bỏ qua `order` của bạn** (Rails log cảnh báo, hoặc raise nếu `config.active_record.error_on_ignored_order = true`). Từ 6.1 bạn có thể truyền `order: :desc`, và các phiên bản gần đây nhận `cursor:` tùy biến (các cột phải bao gồm một cột unique, ví dụ primary key).\n- `limit` được tôn trọng như giới hạn tổng.\n- Record được insert trong lúc chạy với id lớn hơn sẽ được duyệt tới; các dòng bị update đến mức không còn khớp `where` thì đơn giản bị bỏ qua.\n- Mỗi batch là một query riêng, nên cả lượt chạy **không** phải một snapshot nhất quán và không phải một transaction (tốt: không có transaction kéo dài cả giờ giữ lock).\n\nVới phân trang cho người dùng, bài học cũng vậy: `OFFSET 100000` đọc rồi bỏ 100.000 dòng, nên trang càng sâu càng chậm tuyến tính. Keyset (\"cursor\") pagination với `where(\"id < ?\", last_seen_id).order(id: :desc).limit(25)` giữ thời gian hằng số trên index (gem: chế độ keyset của pagy, hoặc cursor tự viết).\n\nVới backfill rất lớn, hãy chạy batch từ background job, giữ transaction của mỗi batch ngắn, và điều tiết (sleep giữa các batch hoặc giới hạn concurrency) để replica và các query khác theo kịp. Phần zero-downtime migration trong chương transaction nói rõ hơn."
+    },
+    {
+      "type": "diagram",
+      "caption": "Keyset batching. Bộ nhớ bị giới hạn theo kích thước batch và mỗi query là một index range scan trên primary key, khác với OFFSET pagination có chi phí tăng theo số trang."
+    },
+    {
+      "type": "explanation",
+      "title": "Counter cache và aggregate tính sẵn",
+      "content": "Một trang danh sách hiển thị \"12 comment\" cho mỗi post hoặc phải preload mọi comment (lãng phí), hoặc chạy `COUNT(*)` cho mỗi post (N+1), hoặc đọc một **counter cache**:\n\n```ruby\nclass Comment < ApplicationRecord\n  belongs_to :post, counter_cache: true   # needs posts.comments_count integer, default 0, NOT NULL\nend\n```\n\nKhi đó Rails chạy `UPDATE \"posts\" SET \"comments_count\" = COALESCE(\"comments_count\", 0) + 1 WHERE \"posts\".\"id\" = $1` sau khi một comment được tạo và `- 1` sau khi nó bị destroy, dưới dạng phép tăng nguyên tử trong SQL, nên các lần tạo đồng thời không làm mất update. `post.comments.size` đọc cột đó mà không query. (`post.comments.count` vẫn chạy `COUNT(*)`.)\n\nNhững lưu ý một senior engineer sẽ nhắc:\n- **Bị bỏ qua bởi thao tác hàng loạt**: `insert_all`, `delete_all`, `update_all` và raw SQL không đụng tới counter. Sửa độ lệch bằng `Post.reset_counters(post.id, :comments)` hoặc một job đối soát định kỳ.\n- **Thêm vào bảng đã có dữ liệu**: thêm cột, backfill theo batch, và chỉ sau đó mới cho phép đọc từ nó. Rails 7.2+ hỗ trợ `counter_cache: { active: false }` để cột được cập nhật nhưng không được đọc cho tới khi backfill xong.\n- **Hot row**: mỗi comment mới đều update cùng một dòng `posts`. Với một post viral nhận hàng trăm lượt ghi mỗi giây, dòng đó trở thành điểm tranh chấp lock. Phương án thay thế: gom các lần tăng (Redis `INCR` rồi flush định kỳ), hoặc đếm bất đồng bộ.\n- Với đếm **có điều kiện** (\"comment đã duyệt\") hãy dùng gem `counter_culture` hoặc callback tự viết, vì counter cache có sẵn đếm mọi dòng.\n\nKhông có counter cache thì một query group thay được N lần đếm: `Comment.where(post_id: post_ids).group(:post_id).count` → `{ 1 => 12, 2 => 0, ... }`, hoặc `Post.left_joins(:comments).group(:id).select(\"posts.*, COUNT(comments.id) AS comments_total\")`."
+    },
+    {
+      "type": "explanation",
+      "title": "Scope và query có thể ghép nối",
+      "content": "**Scope** là một mảnh query có tên, nối chuỗi được: `scope :published, -> { where(published: true) }`. Class method trả về relation cũng hoạt động tương tự. Khác biệt nhỏ nhưng hay bị hỏi trong interview:\n- Scope có thân trả về `nil` hoặc `false` sẽ trả về `all`, nên vẫn nối chuỗi được: `scope :by_status, ->(s) { where(status: s) if s.present? }`. Class method trả `nil` thì làm gãy chuỗi.\n- Scope dùng được trên association (`author.posts.published`) và ghép được giữa các model bằng `merge`: `Post.joins(:author).merge(Author.verified)`.\n- Ghép các bộ lọc từ params bằng một **query object** (`PostSearch.new(params).relation`) chỉ áp các bộ lọc có mặt, thay vì một controller đầy `if params[:x]`.\n- `or`: `Post.published.or(Post.where(pinned: true))` (hai vế phải tương thích về cấu trúc: cùng joins). `where.not(status: \"draft\")` (cẩn thận: `NOT` với NULL sẽ loại các dòng NULL, xem phần NULL trong chương SQL).\n- Range thành phép so sánh: `where(created_at: 1.week.ago..)` → `\"created_at\" >= ...`, `where(price: ..100)` → `\"price\" <= 100`.\n\n**`default_scope` gần như luôn là sai lầm.** Nó áp lên mọi query, kể cả association, và cả `new` / `create` (một `default_scope { where(deleted: false) }` khiến record mới mặc định có `deleted: false`, còn default scope có order thì thêm `ORDER BY` vào mọi subquery đếm). Gỡ nó cần `unscoped`, thứ gỡ *mọi thứ*, kể cả điều kiện foreign key của association bên trong block. Hãy dùng scope tường minh (`Post.kept`) hoặc một gem soft-delete có ghi rõ trade-off của nó."
+    },
+    {
+      "type": "explanation",
+      "title": "Raw SQL, Arel và SQL injection",
+      "content": "Active Record an toàn theo mặc định **khi bạn truyền giá trị dưới dạng hash hoặc bind parameter**. Nó trở nên không an toàn ngay khi input của user bị nội suy vào chuỗi SQL. Chương SQL giải thích bản thân injection; ở đây là bản đồ riêng cho Rails.\n\nDạng an toàn:\n- Điều kiện hash: `where(email: params[:email])`, `where(id: ids)` (→ `IN`), `where(created_at: range)`.\n- Placeholder: `where(\"price > ? AND status = ?\", min, status)`, hoặc có tên: `where(\"price > :min\", min: min)`.\n- LIKE có escape: `where(\"title ILIKE ?\", \"%#{Post.sanitize_sql_like(q)}%\")`, không thì `%` hay `_` của user thành ký tự đại diện.\n- `find_by_sql([\"SELECT ... WHERE id = ?\", id])`, `sanitize_sql_array`, và `connection.select_all(sql, \"name\", binds)` cho các truy vấn đọc thô.\n\nDạng không an toàn (input trở thành cấu trúc SQL):\n- `where(\"email = '#{params[:email]}'\")`, `find_by(\"name = '#{name}'\")`, `joins`, `group`, `having`, `select`, `from`, `lock` dạng chuỗi, `pluck` với chuỗi do user cung cấp. Rất nhiều method Active Record nhận mảnh SQL thô: **rails-sqli.org** liệt kê chúng.\n- `order(params[:sort])`: từ Rails 6.0, `order` và `pluck` raise `ActiveRecord::UnknownAttributeReference` với tham số không giống tên cột, nên `\"name; DROP TABLE users\"` bị từ chối. Nhưng một tên cột trơn như `password_digest` vẫn được chấp nhận và cho attacker sắp xếp theo các cột bí mật. Hãy **allowlist** các key sắp xếp: `SORTS = { \"newest\" => { created_at: :desc }, \"title\" => { title: :asc } }` và `order(SORTS.fetch(params[:sort], SORTS[\"newest\"]))`.\n- Bọc input của user trong `Arel.sql(...)` vô hiệu hóa lớp bảo vệ đó. `Arel.sql` chỉ dành cho literal đáng tin của chính bạn.\n\n**Arel** là thư viện đại số quan hệ mà Active Record dùng để dựng SQL. Nó hữu ích cho những điều kiện mà hash không diễn đạt được trong khi vẫn giữ tham số hóa:\n\n```ruby\nt = Post.arel_table\nPost.where(t[:published_at].gt(1.week.ago).or(t[:pinned].eq(true)))\n# WHERE (\"posts\".\"published_at\" > '2026-11-15 ...' OR \"posts\".\"pinned\" = TRUE)\n```\n\nArel là API bán-private (thay đổi giữa các phiên bản mà ít báo trước), nên hãy ưu tiên hash, range, `or` và `where.not` trước, và giữ Arel trong query object hoặc scope, đừng rải khắp controller."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Bind được gửi tách khỏi chuỗi SQL, nên database không bao giờ parse chúng như SQL. Nội suy bên trong một chuỗi Ruby rồi đưa qua placeholder (`\"%#{escaped}%\"` làm giá trị bind) là ổn: điều quan trọng là giá trị của user là bind, không phải một phần của chuỗi SQL. Brakeman đánh dấu các dạng không an toàn trong CI.",
+      "label": "An toàn vs không an toàn"
+    },
+    {
+      "type": "explanation",
+      "title": "Index cho các query Rails phổ biến, và .explain",
+      "content": "Mỗi dạng query mà app chạy với lưu lượng lớn đều cần một index khớp với nó. Cấu trúc B-tree và quy tắc tiền tố bên trái nằm trong chương ACID & Indexes. Checklist riêng cho Rails:\n\n- **Foreign key**: `t.references :author, foreign_key: true` mặc định thêm index trên `author_id`. Cột thêm bằng tay (`add_column :posts, :author_id, :bigint`) thì không. Thiếu nó, mọi `author.posts` và mọi preload `WHERE author_id IN (...)` đều là sequential scan.\n- **Composite index khớp lọc + sắp xếp**: `user.orders.where(status: \"paid\").order(created_at: :desc).limit(20)` cần `add_index :orders, [:user_id, :status, :created_at]`. Cột so sánh bằng trước, rồi tới cột sắp xếp/range, để database đọc 20 entry index theo thứ tự rồi dừng.\n- **Unique index** cho mọi quy tắc unique (`add_index :users, :email, unique: true`). Chỉ `validates :email, uniqueness: true` thì bị race, xem chương transaction.\n- **Partial index** cho một tập con nóng: `add_index :jobs, :run_at, where: \"finished_at IS NULL\"`. Nhỏ và nhanh cho các query \"đang chờ\".\n- **Polymorphic**: `t.references :commentable, polymorphic: true` index `[commentable_type, commentable_id]` cùng nhau.\n- Tìm kiếm không phân biệt hoa thường cần expression index (`add_index :users, \"lower(email)\", unique: true`) hoặc cột `citext`.\n- Mỗi index làm chậm thao tác ghi và tốn bộ nhớ. Bỏ những index không dùng (`pg_stat_user_indexes.idx_scan = 0`) và các tiền tố trùng (`[:user_id]` là thừa khi đã có `[:user_id, :created_at]`).\n- Thêm index trên bảng lớn bằng `algorithm: :concurrently` (chương transaction).\n\n**`.explain`** in ra plan cho query mà relation sẽ chạy: `user.orders.where(status: \"paid\").explain`. Từ Rails 7.1 bạn có thể truyền tùy chọn: `.explain(:analyze, :buffers)` trên PostgreSQL chạy query và báo số dòng thực tế cùng thời gian. Lưu ý `explain` thực sự thực thi relation để thu thập các query của nó (kể cả query preload), và với `:analyze` database tự chạy plan, nên hãy cẩn thận trên replica production và đừng bao giờ dùng với query ghi. Đọc nó như trong chương SQL: tìm `Seq Scan` trên bảng lớn, chênh lệch giữa số dòng ước lượng và thực tế, và các node `Sort` mà một index có thể loại bỏ."
+    },
+    {
+      "type": "explanation",
+      "title": "Những lỗi thường gặp",
+      "content": "- **N+1 trong serializer và view**, vô hình ở controller. Thêm `strict_loading` hoặc test đếm query cho các endpoint chính.\n- **Eager load mọi thứ \"cho chắc\"**: `includes(:a, :b, :c)` cho dữ liệu trang không hiển thị. Bullet báo eager loading không dùng tới là có lý do: nó tốn query và bộ nhớ.\n- **`eager_load` nhiều association has_many**, nhân số dòng. Hãy preload chúng.\n- **`includes` + `where` trên association** trả về association đã bị lọc và lặng lẽ bỏ mất bản ghi cha.\n- **`present?` / `length` / `.to_a.size` để kiểm tra và đếm** trên relation chưa load, load mọi dòng.\n- **`Model.all.each` trên bảng lớn** trong rake task hoặc job. Dùng `find_each` / `in_batches`.\n- **`map(&:attr)` thay vì `pluck`**, hoặc tính tổng trong Ruby thay vì SQL.\n- **Thiếu index foreign key và composite index**, chỉ phát hiện khi bảng lớn lên.\n- **`default_scope`** cho soft delete hoặc sắp xếp.\n- **Nội suy chuỗi vào `where`, `order`, `pluck`, `group`**, hoặc `Arel.sql(params[...])`.\n- **Phân trang `OFFSET` trên bảng lớn**: trang 5.000 đọc 125.000 dòng.\n- **`count` trên bảng khổng lồ ở mỗi lượt xem trang** cho một con số không ai cần chính xác."
+    },
+    {
+      "type": "callout",
+      "title": "Làm N+1 hỏng to ở development và CI",
+      "content": "Bật `config.active_record.strict_loading_by_default = true` (hoặc theo từng model) cho app mới, hoặc thêm Bullet với `Bullet.raise = true` ở môi trường test, cộng với `assert_queries_count` trên năm endpoint bận nhất. Khi đó N+1 là một test fail trong pull request, chứ không phải một biểu đồ latency một tuần sau. Trên production, đặt `action_on_strict_loading_violation = :log` để trường hợp bị lọt chỉ ghi log thay vì trả 500."
+    },
+    {
+      "type": "explanation",
+      "title": "Chủ đề này xuất hiện thế nào trong interview",
+      "content": "**\"N+1 query là gì và sửa thế nào?\"**\n- Mid-level: một query cho danh sách cộng một query cho association ở mỗi dòng. Sửa bằng `includes`.\n- Senior: giải thích *vì sao* nó gây hại (round trip, tăng theo kích thước trang), cách **phát hiện** (Bullet/Prosopite, `strict_loading`, test đếm query, APM), và chọn giữa `preload`, `eager_load` và `joins` kèm SQL mỗi cái sinh ra. Nhắc rằng N+1 nấp trong serializer và counter cache giải quyết biến thể \"đếm mỗi dòng\".\n\n**\"`includes`, `preload`, `eager_load` và `joins` khác nhau thế nào?\"** Vẽ bảng: query IN riêng vs LEFT JOIN vs tự chọn vs INNER JOIN không load. Rồi tới các cái bẫy: `includes` chuyển chế độ khi có điều kiện hash, association bị lọc, bùng nổ dòng với has_many, `joins` nhân bản cần `distinct`.\n\n**\"Trang này chậm. Bạn điều tra thế nào?\"** Log hoặc APM để xem số query và thời gian. Tìm query chậm nhất, `.explain(:analyze)`, kiểm tra index có khớp WHERE + ORDER. Kiểm tra N+1, `SELECT *` các dòng rộng, đếm bảng khổng lồ, phân trang OFFSET. Sửa cái lớn nhất, đo lại.\n\n**\"`exists?` vs `present?`, `count` vs `size` vs `length`?\"** Nêu SQL của từng cái, và quy tắc: trên relation chưa load, `present?` và `length` load mọi thứ.\n\n**\"Bạn xử lý 10 triệu dòng thế nào?\"** `find_each` / `in_batches` với keyset batching, `pluck` hoặc `update_all` theo batch để khỏi khởi tạo model, chạy trong background job có điều tiết, transaction ngắn, idempotent để có thể chạy tiếp.\n\n**\"Code này có lỗ hổng không?\"** (một `where` có nội suy hoặc `order(params[:sort])`). Chỉ ra chỗ nội suy, viết lại bằng bind, allowlist cột sắp xếp, nhắc tới Brakeman.\n\nTín hiệu senior xuyên suốt: bạn nói ra SQL, số dòng và index, chứ không chỉ tên method Rails."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Relation là lazy:** nối chuỗi chỉ dựng query. `each`/`to_a`/`load` chạy nó một lần và cache record. `count`, `pluck`, `exists?` và `sum` luôn chạy query riêng. Một `where` mới là một query mới.",
+        "**N+1** = 1 query cho danh sách + 1 query cho association ở mỗi dòng. Nó tăng theo kích thước trang và nấp trong view và serializer. Phát hiện bằng Bullet hoặc Prosopite, `strict_loading` (chế độ `n_plus_one_only`), `assert_queries_count` (7.2+) và APM.",
+        "**`preload`**: mỗi association một query `WHERE id IN (...)` riêng. **`eager_load`**: một LEFT OUTER JOIN với cột có alias. **`includes`**: preload trừ khi bạn tham chiếu bảng (hash `where`, `references`). **`joins`**: INNER JOIN để lọc, không load gì.",
+        "**Cái bẫy:** `includes(:comments).where(comments: {...})` chỉ load các comment khớp và bỏ mất các post không khớp. Eager-load nhiều has_many nhân số dòng. `joins` trên has_many nhân bản bản ghi cha, nên thêm `distinct` hoặc dùng subquery.",
+        "**Load ít hơn:** `pluck` / `pick` / `ids` trả về giá trị không cần model. `select` trả về model hẹp. Tính aggregate trong SQL (`sum`, `group(...).count`). `update_all` / `insert_all` bỏ qua callback.",
+        "**Kiểm tra tồn tại và đếm:** `exists?`/`any?` → `SELECT 1 LIMIT 1`. `present?` và `length` load mọi dòng. `count` luôn query. `size` dùng counter cache, rồi array đã load, rồi mới COUNT.",
+        "**Bảng lớn:** `find_each` / `in_batches` dùng keyset batch trên primary key (bỏ qua `order`, không phải snapshot). Dùng keyset pagination thay cho OFFSET sâu.",
+        "**Counter cache** cho `size` miễn phí qua `UPDATE ... + 1` nguyên tử, nhưng thao tác hàng loạt bỏ qua nó (`reset_counters`) và bản ghi cha quá nóng trở thành điểm nóng lock.",
+        "**An toàn SQL:** hash và bind `?`/có tên là an toàn. Chuỗi nội suy trong `where`/`order`/`pluck`/`group` thì không. Allowlist cột sắp xếp, escape LIKE bằng `sanitize_sql_like`, không bao giờ `Arel.sql(user_input)`. Tránh `default_scope`.",
+        "**Index:** index mọi foreign key, composite index với cột so sánh bằng trước rồi cột sắp xếp, unique index cho tính unique, partial index cho tập con nóng. Kiểm tra bằng `.explain(:analyze)` (7.1+)."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Đoạn code này chạy bao nhiêu SQL query? `posts = Post.where(published: true).limit(10); posts.each { |p| p.title }; posts.size; posts.map(&:id)`",
+      "options": [
+        "3: mỗi each, size, map một query",
+        "0: Relation không bao giờ tự chạy query",
+        "1: each load và cache record, còn size và map dùng lại array đã load",
+        "2: each và size mỗi cái một query, map dùng cache"
+      ],
+      "explanation": "Dựng relation không gửi gì cả. `each` chạy SELECT và cache 10 record trong relation. Trên relation đã load, `size` trả về độ dài array và `map` duyệt các record đã cache, nên cả hai đều không query. `count` thì sẽ query lại."
+    },
+    {
+      "id": "q2",
+      "question": "`Post.includes(:author).limit(20).each { |p| p.author.name }` gửi SQL gì, giả sử không có điều kiện nào khác?",
+      "options": [
+        "Một SELECT trên posts và một `SELECT \"authors\".* ... WHERE \"authors\".\"id\" IN (...)`",
+        "Một query với LEFT OUTER JOIN trên authors",
+        "Một query với INNER JOIN trên authors",
+        "21 query, vì includes chỉ load author ở lần truy cập đầu"
+      ],
+      "explanation": "Khi không tham chiếu bảng authors, `includes` cư xử như `preload`: một query cho các post, rồi một query cho mọi author của chúng theo id, ghép lại trong Ruby. Nó chỉ chuyển sang một LEFT OUTER JOIN duy nhất (`eager_load`) khi query tham chiếu tới bảng của association."
+    },
+    {
+      "id": "q3",
+      "question": "Bạn chạy `Post.joins(:author).where(authors: { verified: true }).each { |p| puts p.author.name }` trên 50 post. Bao nhiêu query?",
+      "options": [
+        "1, vì JOIN đã mang theo các cột của author",
+        "2, vì joins preload author trong query thứ hai",
+        "1, nhưng `p.author` raise vì association chưa được load",
+        "51: JOIN lọc nhưng không load object author nào, nên mỗi `p.author` lại query"
+      ],
+      "explanation": "`joins` thêm INNER JOIN để lọc và chỉ select `posts.*`. Không object author nào được dựng, nên `p.author` lazy-load theo từng post. Muốn vừa lọc vừa hiển thị, hãy kết hợp `joins` (hoặc hash `where` với `includes`/`eager_load`) với preload: `Post.joins(:author).where(authors: { verified: true }).preload(:author)`."
+    },
+    {
+      "id": "q4",
+      "question": "`posts = Post.includes(:comments).where(comments: { approved: true })`. `posts.first.comments` chứa gì?",
+      "options": [
+        "Mọi comment của post đó, load bằng query thứ hai",
+        "Chỉ các comment đã duyệt của post đó, vì association được eager-load đã bị WHERE lọc",
+        "Không có gì cho tới khi gọi `.reload`",
+        "Mọi comment, vì `where` trên association không bao giờ ảnh hưởng `includes`"
+      ],
+      "explanation": "Điều kiện hash khiến `includes` dùng `eager_load`: một LEFT OUTER JOIN được lọc bởi `comments.approved = TRUE`. Association bị đánh dấu đã load với chỉ các dòng khớp, và các post không có comment đã duyệt nào biến mất khỏi kết quả. Hãy dùng subquery để lọc post và một association có scope đặt tên riêng để chỉ hiển thị comment đã duyệt."
+    },
+    {
+      "id": "q5",
+      "question": "`user.orders` chưa được load. Lời gọi nào load mọi dòng order vào bộ nhớ?",
+      "options": [
+        "`user.orders.exists?`",
+        "`user.orders.any?`",
+        "`user.orders.present?`",
+        "`user.orders.count`"
+      ],
+      "explanation": "`present?` là `!blank?`, và `Relation#blank?` load các record để kiểm tra array. `exists?` và `any?` (không có block, trên relation chưa load) gửi `SELECT 1 AS one ... LIMIT 1`, còn `count` gửi `SELECT COUNT(*)`. Không cái nào trong ba cái đó khởi tạo order."
+    },
+    {
+      "id": "q6",
+      "question": "Vì sao `find_each` và `in_batches` bỏ qua `order(:created_at)` trên relation?",
+      "options": [
+        "Chúng chia batch theo primary key bằng `WHERE id > last_id ORDER BY id LIMIT n`, cách này cần sắp theo primary key mới chạy được",
+        "`order` được áp trong Ruby sau khi load, nên Rails bỏ qua để tăng hiệu năng",
+        "PostgreSQL không kết hợp được ORDER BY với LIMIT",
+        "Đó là bug đã được sửa trong Rails 8"
+      ],
+      "explanation": "Batching dùng keyset pagination trên primary key để mỗi batch là một index range scan, và điều đó chỉ đúng khi kết quả được sắp theo key đó. Rails cảnh báo (hoặc raise với `error_on_ignored_order`) khi nó bỏ order của bạn. `order: :desc` (6.1+) hoặc, ở các phiên bản gần đây, một `cursor:` tùy biến có chứa cột unique là các biến thể được hỗ trợ."
+    },
+    {
+      "id": "q7",
+      "question": "`Comment belongs_to :post, counter_cache: true`. Thao tác nào khiến `posts.comments_count` bị sai?",
+      "options": [
+        "`post.comments.create!(body: \"hi\")`",
+        "`comment.destroy`",
+        "Hai user tạo comment trên cùng một post vào cùng một thời điểm",
+        "`Comment.where(spam: true).delete_all`"
+      ],
+      "explanation": "Counter cache được duy trì bởi callback của Active Record với phép `SET comments_count = COALESCE(comments_count, 0) + 1` nguyên tử, nên `create!`, `destroy` và các lần tạo đồng thời đều ổn. `delete_all` gửi một câu DELETE duy nhất mà không khởi tạo record hay chạy callback, nên counter bị lệch. Sửa bằng `Post.reset_counters(id, :comments)` hoặc tự cập nhật counter."
+    },
+    {
+      "id": "q8",
+      "question": "`Post.order(params[:sort])` trong Rails 8 có vấn đề gì?",
+      "options": [
+        "Không có gì, Rails escape tham số của order",
+        "Nó raise với mọi input vì order chỉ nhận symbol",
+        "Rails từ chối input không giống tên cột, nhưng một tên cột hợp lệ như `password_digest` vẫn được chấp nhận, nên user có thể sắp xếp theo bất kỳ cột nào. Hãy ánh xạ params qua allowlist",
+        "Nó luôn gây full table scan"
+      ],
+      "explanation": "Từ Rails 6.0, `order` và `pluck` raise `UnknownAttributeReference` với SQL thô không giống tham chiếu cột, chặn kiểu injection kinh điển. Tên cột vẫn lọt qua, làm rò thông tin qua thứ tự sắp xếp và có thể chạm vào cột không có index. Cách sửa là một hash allowlist từ giá trị param sang mệnh đề order. `Arel.sql(params[:sort])` sẽ gỡ luôn cả lớp bảo vệ một phần đó."
+    },
+    {
+      "id": "q9",
+      "question": "`user.orders.where(status: \"paid\").order(created_at: :desc).limit(20)` chậm trên bảng orders 50 triệu dòng. Index nào hợp nhất?",
+      "options": [
+        "Các index riêng trên `user_id`, `status` và `created_at`",
+        "Một composite index trên `[:user_id, :status, :created_at]`",
+        "Một composite index trên `[:created_at, :status, :user_id]`",
+        "Một unique index trên `user_id`"
+      ],
+      "explanation": "Cột so sánh bằng trước (`user_id`, `status`), rồi cột sắp xếp (`created_at`): database nhảy tới các order đã thanh toán của user và đọc 20 entry mới nhất theo thứ tự index, không cần sort. Với `created_at` đứng đầu, các bộ lọc so sánh bằng không thu hẹp được phạm vi quét. Các index riêng buộc planner phải kết hợp hoặc chọn một cái rồi sort."
+    },
+    {
+      "id": "q10",
+      "question": "Rủi ro chính của `default_scope { where(deleted_at: nil) }` là gì?",
+      "options": [
+        "Nó áp lên mọi query, association và `new`/`create`, và gỡ nó bằng `unscoped` cũng gỡ luôn mọi scope khác, gây ra các bug khó lường",
+        "Nó biến bảng thành chỉ-đọc",
+        "Nó tắt query cache",
+        "Nó chỉ chạy với MySQL"
+      ],
+      "explanation": "Default scope âm thầm thay đổi mọi query trên model, kể cả qua association, gán attribute cho record mới, và chỉ gỡ được bằng `unscoped`, thứ cũng bỏ luôn các điều kiện như foreign key của association bên trong block. Scope tường minh như `Post.kept` giữ cho hành vi luôn hiện rõ."
+    }
+  ]
+}

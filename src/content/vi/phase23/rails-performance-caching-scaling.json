@@ -1,0 +1,239 @@
+{
+  "sourceHash": "f644baa653b2",
+  "title": "Hiệu năng, caching và scaling trong Rails",
+  "tagline": "Đo trước, rồi mới chọn kích thước Puma và connection pool, cache ở đúng tầng, chỉ thêm replica và shard khi thật cần, và giữ bộ nhớ Ruby trong tầm kiểm soát.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "\"Rails không scale được\" là một câu sáo rỗng trong interview, và nó sai: Shopify, GitHub và 37signals phục vụ lưu lượng khổng lồ bằng Rails. Điều *đúng* là một app Rails sẽ chạm những bức tường có thể đoán trước, theo một thứ tự có thể đoán trước. Đầu tiên là query chậm và N+1. Sau đó là quá ít process Puma so với lưu lượng, rồi giới hạn connection của database, rồi bộ nhớ phình to, và mãi sau này mới tới nhu cầu replica và shard. Một senior engineer xác định mình đang ở bức tường nào **trước khi** thay đổi bất cứ thứ gì.\n\nChương này là phần thực hành Rails đi kèm chương Scalability và Caching & CDN (phase 8), nơi đã bàn chung về chiến lược cache, eviction và CDN. Ở đây bạn sẽ học các công cụ của Rails:\n- **Tìm nút thắt**: trace của APM, request queue time, `rack-mini-profiler`, flamegraph, dòng log của Rails\n- **Puma**: worker × thread, GVL, Little's Law, và bài toán connection pool\n- **YJIT**, bật mặc định cho Rails 7.2+ chạy trên Ruby 3.3+\n- **Các tầng cache**: HTTP caching với ETag, fragment và Russian-doll caching, `Rails.cache.fetch`, và cách chọn giữa Solid Cache, Redis hay Memcached\n- **Cache stampede** và `race_condition_ttl`\n- **Read replica** với automatic role switching, và API **horizontal sharding** của Rails\n- **Bộ nhớ**: jemalloc, `MALLOC_ARENA_MAX`, copy-on-write\n- Lướt qua việc deploy với **Kamal** và **Thruster**\n\nN+1 query và tối ưu query có chương riêng (ActiveRecord Querying & N+1). Ở đây ta chỉ dẫn link sang đó."
+    },
+    {
+      "type": "diagram",
+      "caption": "Các tầng mà một response Rails có thể được phục vụ, từ rẻ nhất. Tầng nào trả lời được thì request không phải đi xuống các tầng chậm hơn bên dưới. Database là điểm dừng cuối cùng, và thao tác ghi luôn đi vào primary."
+    },
+    {
+      "type": "analogy",
+      "title": "Hàng chờ ở nhà thuốc",
+      "content": "Một nhà thuốc có hàng chờ dài. Phản xạ của người quản lý là thuê thêm thu ngân. Nhưng nếu chỗ chậm thật sự là một dược sĩ duy nhất đang đếm thuốc, thì tám thu ngân chỉ tạo ra một hàng dài hơn ở quầy phía sau. Một người quản lý giỏi sẽ đứng quan sát trước. Người ta chờ ở đâu? Mỗi bước mất bao lâu? Đơn thuốc nào ngày nào cũng giống nhau và có thể đóng gói sẵn?\n\nHiệu năng Rails cũng vậy. **Thu ngân** là thread và process của Puma. **Dược sĩ** thường là database. **Đơn thuốc đóng gói sẵn** là cache. **Đứng quan sát hàng chờ** là APM và profiler. Thêm Puma worker khi database mới là nút thắt cũng giống như thuê thêm thu ngân: bạn chỉ dời hàng chờ sang chỗ khác và tăng áp lực connection."
+    },
+    {
+      "type": "explanation",
+      "title": "Tìm nút thắt trước khi sửa bất cứ thứ gì",
+      "content": "**1. Đọc dòng log của Rails.** Nó đã chia sẵn thời gian:\n```text\nCompleted 200 OK in 842ms (Views: 96.1ms | ActiveRecord: 701.4ms (184 queries, 61 cached) | GC: 22.0ms)\n```\n184 query cho một trang nghĩa là có N+1 (xem chương ActiveRecord Querying). 700 ms trong AR với 5 query nghĩa là thiếu index hoặc query plan tệ. Khoảng chênh lớn giữa tổng thời gian và các phần cộng lại cho thấy thời gian CPU của Ruby hoặc lời gọi HTTP ra ngoài.\n\n**2. Dùng APM** (New Relic, Datadog, Scout, AppSignal, Skylight, hoặc OpenTelemetry). Xếp hạng endpoint theo **tổng thời gian tiêu tốn** (throughput × trung bình), không chỉ theo endpoint chậm nhất. Một endpoint 90 ms được gọi 2.000 lần mỗi phút quan trọng hơn một trang admin 3 s. Đọc **p95/p99**, đừng đọc trung bình. Kiểm tra **request queue time**: load balancer hoặc proxy đóng dấu `X-Request-Start`, và APM đo request đã chờ bao lâu trước khi một thread Puma nhận nó. Queue time tăng trong khi app time đứng yên nghĩa là bạn cần thêm năng lực, không phải code nhanh hơn.\n\n**3. Profile đường nóng ở local hoặc staging.**\n- `rack-mini-profiler` hiện một huy hiệu tốc độ trên mọi trang, kèm thời gian từng câu SQL và nơi gọi chúng. Thêm `?pp=flamegraph` (cùng `stackprof`) để có flamegraph CPU, hoặc `?pp=profile-memory` để xem allocation.\n- `stackprof` và `vernier` là sampling profiler. Vernier (Ruby 3.2+) còn cho thấy tranh chấp GVL và GC giữa các thread.\n- `memory_profiler` / `derailed_benchmarks` tìm code allocate nhiều và các gem làm phình bộ nhớ lúc boot.\n- `config.active_record.query_log_tags_enabled = true` thêm comment `/*controller:orders,action:index*/` vào SQL, nên một query chậm trong `pg_stat_statements` chỉ thẳng về đoạn code gây ra nó.\n\n**4. Sửa theo thứ tự chi phí:** sửa query và index, loại bỏ N+1, giảm việc mỗi request (phân trang, `select` ít cột hơn), cache, rồi mới tới hạ tầng."
+    },
+    {
+      "type": "explanation",
+      "title": "Puma: worker × thread và GVL",
+      "content": "Puma phục vụ request bằng các **worker process** (fork từ một master), mỗi worker chạy một **thread pool**.\n- **Thread** dùng chung bộ nhớ và cho phép một process xử lý chồng các request đang *chờ*: chờ DB, Redis, HTTP. Vì có **GVL**, mỗi process chỉ có một thread chạy code Ruby tại một thời điểm. Ruby nhả GVL trong lúc I/O, nên một thread đang chờ Postgres không chặn các thread khác.\n- **Worker** cho song song thật sự, mỗi worker một core CPU, với cái giá là bộ nhớ. Mỗi worker là một bản sao đầy đủ của app (200–500 MB là thường gặp), được chia sẻ một phần nhờ copy-on-write khi app được preload trước lúc fork (`preload_app!`, mặc định ở cluster mode).\n\n**Mặc định của Rails 8:** file `config/puma.rb` được generate đặt `threads` từ `RAILS_MAX_THREADS` với mặc định là **3**. Rails 7.2 đã hạ con số này từ 5, vì thêm thread chủ yếu chỉ tăng tranh chấp GVL và tail latency. Puma đọc số worker từ `WEB_CONCURRENCY`, và `WEB_CONCURRENCY=auto` nghĩa là một worker cho mỗi CPU khả dụng. Hướng dẫn tuning của Rails bổ sung: app dành một nửa thời gian hoặc ít hơn cho I/O hiếm khi được lợi khi dùng quá 3 thread. Để có latency thấp nhất, dùng 1 thread và khoảng 1.3–1.5 process mỗi core.\n\n**Tính kích thước bằng Little's Law:** số request đang xử lý = tốc độ đến × thời gian trong hệ thống. Ở 300 req/s và trung bình 200 ms, có khoảng **60 request** đang chạy cùng lúc. Với 3 thread mỗi worker, bạn cần ít nhất **20 worker**, nên hãy lên kế hoạch khoảng 26 với 30% dự phòng: ví dụ 7 container × 4 vCPU × 1 worker mỗi core. Rồi kiểm tra phía database: 26 worker × 3 thread = **78 connection** chỉ riêng cho web."
+    },
+    {
+      "type": "diagram",
+      "caption": "Mỗi Puma worker là một process riêng với Active Record pool riêng, và pool phải ít nhất bằng số thread của worker. Tổng connection = container × worker × thread, cộng thêm Sidekiq. Khi con số đó tiến gần giới hạn của Postgres, PgBouncer gộp nhiều client connection lên ít server connection hơn."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "Pool là theo từng process, nên mỗi Puma worker cần `max_connections` ≥ số thread của nó, và Sidekiq cần ≥ concurrency của nó. Tổng của cả hệ thống là con số database thực sự nhìn thấy. Trong interview, hãy trình bày phép tính này và nhắc tới PgBouncer khi con số tiến gần giới hạn. Prepared statement nhìn chung chạy được với PgBouncer ở transaction mode từ PgBouncer 1.21. Các setup cũ hơn phải tắt chúng.",
+      "label": "config/puma.rb và bài toán pool"
+    },
+    {
+      "type": "explanation",
+      "title": "YJIT: tăng tốc miễn phí, tốn chút bộ nhớ",
+      "content": "**YJIT** là JIT compiler của CRuby do Shopify xây dựng. Nó biên dịch các method Ruby nóng sang mã máy ngay khi chạy. Từ **Rails 7.2 trên Ruby 3.3+, Rails tự động bật YJIT**. Bạn có thể kiểm tra bằng `RubyVM::YJIT.enabled?`. Các app Rails production thường báo cáo latency giảm ở mức hai chữ số phần trăm. Hãy tự đo p50/p95 của bạn trước và sau khi bật.\n\nCác trade-off nên nhắc tới:\n- Nó tốn thêm bộ nhớ cho mỗi process: mã đã biên dịch cộng metadata, thường vài chục MB. Nếu bộ nhớ eo hẹp, hãy chỉnh `--yjit-exec-mem-size` trước khi tắt nó.\n- Nó chỉ tăng tốc **thời gian CPU của Ruby**. Một endpoint mất 90% thời gian chờ SQL sẽ không đổi nhiều. Hãy sửa query.\n- **Ruby 4.0** (tháng 12/2025) đi kèm **ZJIT**, một JIT mới biên dịch theo method, được định hướng để kế nhiệm YJIT. Nó không bật mặc định, và team Ruby khuyên chưa nên dùng trên production. YJIT vẫn là lựa chọn cho production."
+    },
+    {
+      "type": "explanation",
+      "title": "HTTP caching: ETag và conditional GET",
+      "content": "Response rẻ nhất là response bạn không bao giờ phải render. Rails hỗ trợ HTTP caching sẵn (chi tiết về header xem chương Caching & CDN):\n- **`fresh_when(@product)`** đặt `ETag` (từ cache key + version của record) và `Last-Modified` (từ `updated_at`). Nếu trình duyệt gửi `If-None-Match` / `If-Modified-Since` khớp, Rails trả **304 Not Modified** không kèm body và **bỏ qua việc render view**.\n- **`stale?(@product)`** là cùng phép kiểm tra đó dưới dạng điều kiện: `if stale?(@product) ... render ... end`. Dùng nó khi bạn chỉ cần làm việc lúc cache miss.\n- **`etag { current_user&.id }`** ở cấp controller trộn user vào mọi ETag, nên một user không bao giờ nhận 304 cho trang của user khác.\n- **`expires_in 5.minutes, public: true`** đặt `Cache-Control` để **CDN** có thể phục vụ response mà không chạm tới Rails. Chỉ làm vậy với response giống nhau cho mọi người. Thêm `stale_while_revalidate:` để phục vụ nội dung hơi cũ trong lúc làm mới.\n- **`http_cache_forever(public: true)`** phù hợp cho tài nguyên đã fingerprint hoặc bất biến.\n\nLưu ý `Rack::ETag` (bật mặc định) cũng thêm ETag cho body, nhưng chỉ *sau khi* render. Nó tiết kiệm băng thông chứ không tiết kiệm thời gian server. `fresh_when` tiết kiệm cả hai."
+    },
+    {
+      "type": "code_example",
+      "explanation": "`fresh_when` trả 304 trước mọi việc liên quan đến template, đây là lợi ích lớn nhất cho các trang đọc nhiều. Trong view, mỗi fragment product có key theo cache key và version của product **cộng với digest của template**, nên sửa ERB là tự động làm mất hiệu lực fragment cũ. `cached: true` lấy tất cả fragment product trong một round trip `read_multi` và chỉ render những cái bị miss. `touch: true` khiến việc đổi một variant bump `product.updated_at`, làm mất hiệu lực fragment của product đó và, thông qua key của `@products`, cả danh sách bên ngoài, trong khi fragment của mọi product khác vẫn được dùng lại.",
+      "label": "Conditional GET và Russian-doll caching"
+    },
+    {
+      "type": "explanation",
+      "title": "Fragment caching và Russian-doll caching",
+      "content": "Fragment caching lưu HTML đã render cho một phần của trang: `<% cache product do %>`. Key gồm ba phần:\n- **Template digest:** hash của template *và các dependency của nó*, nên deploy một view đã sửa sẽ làm mất hiệu lực fragment cũ mà không cần flush thủ công.\n- **Cache key:** `products/42`, lấy từ `cache_key`.\n- **Cache version:** timestamp `updated_at`, lấy từ `cache_version`. Từ Rails 5.2 (**recyclable cache key**), version được lưu *cùng* entry thay vì nằm trong key. Version mới ghi đè lên cùng key thay vì để lại key cũ chờ bị evict.\n\n**Russian-doll caching** lồng các fragment vào nhau: fragment danh sách chứa các fragment product, và chúng lại chứa fragment variant. Khi một variant đổi, `touch: true` bump product của nó, và product bump key của danh sách. Chỉ lớp búp bê ngoài cùng và đúng product đó phải render lại. Mọi fragment bên trong khác đều là cache hit.\n\n**Những cái bẫy interviewer thích hỏi:**\n- **Dữ liệu riêng của user trong fragment dùng chung.** Một dòng \"Chào Duy\" hay một nút chỉ admin thấy được cache trong fragment công khai sẽ lộ cho tất cả mọi người. Đưa user vào key (`cache [current_user, product]`) hoặc render phần riêng của user bên ngoài cache.\n- **Touch dây chuyền.** `touch: true` qua một cây sâu biến một thao tác ghi thành nhiều câu UPDATE và có thể gây tranh chấp lock trên các row cha nóng.\n- **Key thiếu dependency.** Nếu fragment hiển thị tên category nhưng key chỉ gồm product, việc đổi tên category sẽ không hiện ra cho tới khi có thứ khác thay đổi.\n- **Cache relation chưa load.** Với fragment thì ổn, nhưng `Rails.cache.fetch(\"x\") { Product.where(...) }` cache một relation lazy chứ không phải kết quả. Gọi `.to_a`, hoặc tốt hơn, cache ID hay dữ liệu thuần."
+    },
+    {
+      "type": "diagram",
+      "caption": "Cơ chế invalidation của Russian-doll. Thay đổi ở dưới cùng nổi lên trên qua touch, nên các fragment bao ngoài nhận version mới, còn các fragment anh em giữ nguyên key và được phục vụ từ cache. Render lại danh sách chỉ tốn đúng một lần render bên trong."
+    },
+    {
+      "type": "explanation",
+      "title": "Low-level caching và cache stampede",
+      "content": "Với các giá trị đắt (response của API, một phép tổng hợp, danh sách gợi ý đã tính), dùng store trực tiếp:\n- `Rails.cache.fetch(key, expires_in: 10.minutes) { compute }` đọc, hoặc tính rồi ghi khi miss.\n- **Đưa version vào key:** `[\"dashboard_stats\", account.id, account.cache_version]` hoặc tiền tố `\"v3\"` khi cấu trúc dữ liệu được cache thay đổi.\n- Cache **kiểu dữ liệu nguyên thuỷ** (hash, array, ID), không cache object Active Record. Object AR được marshal rất lớn và hỏng khi class thay đổi giữa các lần deploy.\n- `Rails.cache.fetch_multi(*keys) { |key| ... }` / `read_multi` cho nhiều key trong một round trip.\n- Trong một request, **SQL query cache** của Rails đã tự khử trùng các câu SELECT giống hệt nhau. Memoize giá trị theo phạm vi request bằng `@x ||=` hoặc attribute của `Current`.\n\n**Cache stampede (thundering herd).** Một key nóng hết hạn, 500 request đồng thời cùng miss, cùng chạy query 2 giây, và database sập (lý thuyết: chương Caching & CDN). Câu trả lời của Rails là **`race_condition_ttl:`**. Khi một entry vừa hết hạn, process đầu tiên đọc nó sẽ lùi hạn của entry *cũ* thêm chừng ấy giây rồi tính lại. Mọi process khác tiếp tục nhận giá trị cũ trong khoảng thời gian đó. Cách này chỉ giúp với entry *hết hạn*. Một entry đã bị *evict* (áp lực bộ nhớ, FIFO) thì đơn giản là không còn nữa. Các cách phòng thủ khác: **jitter cho TTL** để các key được tạo cùng lúc không hết hạn cùng lúc, một **lock** (`write(lock_key, 1, unless_exist: true, expires_in: 30.seconds)`) để chỉ một process tính lại, và **refresh-ahead** từ một background job để traffic của user không bao giờ gặp miss."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Key mang theo version của schema (`v2`), chủ sở hữu và `cache_version` của chủ sở hữu, nên cả thay đổi dữ liệu lẫn thay đổi code đều tạo ra key mới mà không cần xoá thủ công. Jitter làm các thời điểm hết hạn tản ra, `race_condition_ttl` chặn stampede khi một key nóng hết hạn, và giá trị được cache là một hash thuần chứa số và ID. `fetch_multi` gộp các lần miss vào một round trip, còn `refresh!` (chạy từ một recurring job) ghi lại các key nóng để user hiếm khi gặp miss. `def self.key(account) = [...]` là cú pháp endless method (Ruby 3.0+).",
+      "label": "Các pattern dùng Rails.cache"
+    },
+    {
+      "type": "explanation",
+      "title": "Chọn cache store: Solid Cache, Redis, Memcached",
+      "content": "| Store | Cách hoạt động | Điểm mạnh | Cần để ý |\n|---|---|---|---|\n| **Solid Cache** (mặc định production của Rails 8) | Các row trong một bảng SQL, thường ở một DB `cache` riêng. Eviction kiểu FIFO | Cache khổng lồ trên SSD rẻ (hàng trăm GB), bền qua các lần restart, không thêm service, có thể mã hoá, shard bằng Maglev qua nhiều DB | Đọc ~1 ms so với dưới 1 ms của Redis. Thêm tải ghi cho DB. File `config/cache.yml` được generate giới hạn ở `max_size: 256.megabytes`, nên hãy nâng lên cho production |\n| **Redis** (`:redis_cache_store`) | Trong bộ nhớ. Đặt `maxmemory-policy allkeys-lru` (hoặc `lfu`) | Dưới 1 ms, kiểu dữ liệu phong phú, cũng hữu ích cho rate limit và lock | Bộ nhớ đắt. Dùng **instance riêng, tách khỏi Sidekiq**, vì Sidekiq cần `noeviction` để job không bao giờ bị evict |\n| **Memcached** (`:mem_cache_store`) | Trong bộ nhớ, LRU, đa luồng | Đơn giản, nhanh, scale bằng cách thêm node (hash phía client) | Không persistence hay replication. Giá trị mặc định giới hạn 1 MB |\n| **MemoryStore** | Một hash trong từng process | Không tốn round trip mạng | Không chia sẻ giữa các Puma worker hay server, nên mỗi process giữ một bản sao cũ riêng. Chỉ cho dev, hoặc cache rất nhỏ theo process |\n\n**Cách trình bày kiểu senior.** Solid Cache đặt cược rằng một cache **lớn hơn nhiều lần** với ~1 ms sẽ thắng một cache nhỏ trong bộ nhớ với 0.2 ms, vì hit rate cao hơn tiết kiệm nhiều thời gian hơn hẳn so với cái giá latency của mỗi lần đọc. Với các key nhỏ, nóng (rate limiting, session, lock), Redis vẫn là công cụ phù hợp. Rất nhiều app dùng cả hai."
+    },
+    {
+      "type": "explanation",
+      "title": "Read replica và automatic role switching",
+      "content": "Rails (6.0+) hỗ trợ nhiều database ngay từ đầu. Trong `database.yml`, khai báo `primary` và `primary_replica` (với `replica: true`, để Rails không bao giờ chạy migration lên nó), rồi:\n```ruby\nclass ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  connects_to database: { writing: :primary, reading: :primary_replica }\nend\n\nActiveRecord::Base.connected_to(role: :reading) { Report.heavy_query }\n```\n**Automatic role switching** (`bin/rails g active_record:multi_db` generate sẵn initializer) thêm một middleware gửi các request **GET/HEAD** tới replica và mọi thứ khác tới primary:\n```ruby\nconfig.active_record.database_selector = { delay: 2.seconds }\nconfig.active_record.database_resolver = ActiveRecord::Middleware::DatabaseSelector::Resolver\nconfig.active_record.database_resolver_context = ActiveRecord::Middleware::DatabaseSelector::Resolver::Session\n```\n`delay` xử lý chuyện **read-your-own-writes**. Sau khi user ghi dữ liệu, session lưu lại timestamp, và các GET của họ tiếp tục đi vào primary trong 2 giây, để họ không load trang từ một replica chưa kịp đồng bộ. Khi đang ở reading role, thao tác ghi sẽ raise `ActiveRecord::ReadOnlyError`.\n\n**Những cái bẫy.** Replication lag có thể vượt `delay` trong lúc ghi nhiều hoặc vacuum, nên hãy theo dõi lag và chọn delay lớn hơn p99 của nó. Một GET có ghi dữ liệu (timestamp \"last seen\") sẽ fail trên replica, nên hãy bọc nó trong `connected_to(role: :writing)` hoặc chuyển nó sang job. Background job không đi qua middleware và dùng writer trừ khi bạn chủ động chọn khác. Replica chỉ scale **việc đọc**. Nút thắt ở việc ghi cần một lời giải khác."
+    },
+    {
+      "type": "diagram",
+      "caption": "Automatic role switching. Thao tác ghi đi vào primary và đóng dấu thời gian lên session. Việc đọc chỉ đi vào primary khi dấu thời gian đó còn trẻ hơn delay, nên user luôn thấy dữ liệu mình vừa ghi, và sau đó việc đọc chuyển sang replica."
+    },
+    {
+      "type": "explanation",
+      "title": "Horizontal sharding trong Rails",
+      "content": "Khi một primary không còn gánh nổi khối lượng **ghi** hay kích thước dữ liệu, kể cả sau khi đã có index, cache, replica, partitioning và tách các bảng lớn sang database riêng (vertical split), bạn shard: chia các row ra nhiều database theo một **shard key**, thường là tenant hoặc account.\n\nRails 6.1+ cung cấp phần đường ống, không cung cấp chiến lược:\n```ruby\nclass ShardRecord < ApplicationRecord\n  self.abstract_class = true\n  connects_to shards: {\n    shard_one: { writing: :shard_one, reading: :shard_one_replica },\n    shard_two: { writing: :shard_two, reading: :shard_two_replica }\n  }\nend\n\nShardRecord.connected_to(role: :writing, shard: :shard_two) { Order.create!(...) }\n```\nRails 7.1 thêm middleware **shard selector**: `config.active_record.shard_selector = { lock: true }` cùng `config.active_record.shard_resolver = ->(request) { Tenant.find_by!(host: request.host).shard }`. Khi đó mọi request chạy trên shard của tenant tương ứng, và `lock: true` ngăn việc đổi shard giữa chừng request.\n\n**Những gì Rails không làm thay bạn:** tự động định tuyến theo key (bạn tự ánh xạ tenant → shard), chạy query hay join xuyên shard, đảm bảo ID unique giữa các shard (dùng UUID hoặc dải ID), hay cân bằng lại shard. Tenant nóng và việc di chuyển tenant giữa các shard là phần vận hành khó. Các lựa chọn khác: **Citus** (Postgres) hoặc **Vitess** (MySQL), những thứ shard ở tầng dưới app, hoặc mỗi tenant một schema. Câu trả lời kiểu senior: \"Sharding là phương án cuối cùng. Đây là mọi thứ tôi sẽ thử trước, và đây là cách tôi chọn shard key để phần lớn query chỉ chạm một shard.\""
+    },
+    {
+      "type": "explanation",
+      "title": "Bộ nhớ: jemalloc, arena và copy-on-write",
+      "content": "Ruby process lớn dần lên, và thường là bộ nhớ chứ không phải CPU quyết định một container chứa được bao nhiêu worker:\n- **Phân mảnh do glibc malloc.** Mỗi thread có malloc arena riêng, và bộ nhớ đã giải phóng bị kẹt lại. Các process Puma và Sidekiq đa luồng cứ thế leo dần trong nhiều giờ. **jemalloc** xử lý phần lớn vấn đề, và **Dockerfile được generate của Rails 8 đã cài sẵn nó và đặt `LD_PRELOAD`**. Nếu không dùng được jemalloc, `MALLOC_ARENA_MAX=2` giới hạn số arena: tốn ít bộ nhớ hơn, đổi lại chậm đi chút ít.\n- **Copy-on-write.** `preload_app!` load app một lần trong master của Puma rồi fork, nên các worker dùng chung các trang bộ nhớ chưa bị đụng tới. Eager loading (bật mặc định ở production) tối đa hoá phần chia sẻ. Các trang bị copy khi worker ghi vào chúng, nên lượng tiết kiệm giảm dần theo thời gian.\n- **Code allocate nhiều.** Load 50.000 record để render một file CSV sẽ allocate hàng trăm MB. Dùng `find_each` / `in_batches`, `pluck`, streaming response, và `select` chỉ những cột cần. Khởi tạo object AR rất tốn kém, nên N+1 tốn cả bộ nhớ chứ không chỉ query. Bật `strict_loading` hoặc một công cụ phát hiện như Bullet hay Prosopite (chương ActiveRecord Querying).\n- **Đo đạc:** RSS của mỗi worker theo thời gian, `GC.stat` (`heap_live_slots`, số lần major GC), `memory_profiler` cho một request, `derailed_benchmarks` cho bộ nhớ lúc boot theo từng gem. Một watchdog như `puma_worker_killer` có thể restart worker bị phình, nhưng nó chỉ chữa triệu chứng."
+    },
+    {
+      "type": "explanation",
+      "title": "Deploy và scale out: Kamal và Thruster",
+      "content": "Rails 8 có sẵn một câu chuyện production hoàn chỉnh:\n- **Dockerfile** (multi-stage, jemalloc, user không phải root, precompile `bootsnap`) và **Thruster**, một proxy nhỏ đứng trước Puma trong container, bổ sung HTTP/2, nén gzip, `X-Sendfile`, và cache dài hạn cho asset đã fingerprint.\n- **Kamal 2** deploy container lên bất kỳ server nào qua SSH. `kamal-proxy` deploy **zero-downtime** (khởi động container mới, chờ health check `/up`, chuyển traffic, xả container cũ) và tự động cấp TLS qua Let's Encrypt. \"Accessory\" chạy Postgres hoặc Redis, còn `kamal deploy` / `kamal rollback` lo phần quy trình.\n\n**Scale out** lúc đó chủ yếu là số học: web container stateless đứng sau load balancer (session nằm trong cookie đã ký hoặc trong DB, không bao giờ trên đĩa local), worker scale theo latency của queue, asset nằm trên CDN. Mỗi lần thêm container, hãy để ý tổng số connection. Kubernetes, Heroku và Render cũng dùng tốt như vậy. Kamal là mặc định của Rails, không phải bắt buộc."
+    },
+    {
+      "type": "callout",
+      "title": "Thứ tự tối ưu nên nói trong interview",
+      "content": "1. Đo: APM theo tổng thời gian, p95, request queue time, số query trong dòng log.\n2. Sửa query: N+1, index còn thiếu, `select`/`pluck`, phân trang.\n3. Giảm việc mỗi request: chuyển side effect sang job, tránh render những gì không hiển thị.\n4. Cache: HTTP 304 và CDN, rồi fragment Russian-doll, rồi `Rails.cache.fetch` với key có version và chống stampede.\n5. Tinh chỉnh runtime: bật YJIT, jemalloc, thread Puma ≈ 3, worker ≈ số core.\n6. Scale out: thêm container, PgBouncer, read replica cho tải đọc nhiều.\n7. Chỉ sau đó: vertical split, partitioning, sharding."
+    },
+    {
+      "type": "explanation",
+      "title": "Chủ đề này xuất hiện thế nào trong interview",
+      "content": "**\"Endpoint này mất 2 giây. Bạn tăng tốc nó thế nào?\"**\n- *Mid-level:* \"Thêm cache, thêm `includes`.\"\n- *Senior bổ sung:* \"Đầu tiên tôi xem trace: DB, view, gọi ra ngoài hay queue time. Nếu có 180 query thì đó là N+1. Nếu là một query chậm, tôi sẽ `EXPLAIN ANALYZE` và kiểm tra index. Nếu là render, dùng Russian-doll caching với `touch`. Nếu thời gian nằm ở queue time thì đó là chuyện năng lực, không phải code.\" Sửa đúng nguyên nhân, rồi đo lại.\n\n**\"Bạn sẽ chạy bao nhiêu worker và thread Puma?\"** Thread ≈ 3 (mặc định của Rails, vì GVL), worker ≈ số core CPU (`WEB_CONCURRENCY`), và năng lực tính theo Little's Law (RPS × latency). Sau đó là bài toán connection, và lúc nào PgBouncer cần vào cuộc.\n\n**\"Russian-doll caching invalidate thế nào?\"** Key = template digest + `cache_key` + `cache_version` (`updated_at`), với `touch: true` nổi dần lên cây. Nhắc tới cái bẫy lộ dữ liệu theo user và touch dây chuyền.\n\n**\"Cache stampede là gì và Rails giúp gì?\"** `race_condition_ttl`, jitter, lock, refresh-ahead. Lưu ý nó chỉ xử lý trường hợp hết hạn, không xử lý eviction.\n\n**\"Redis hay Solid Cache?\"** Hit rate so với latency mỗi lần đọc, chi phí mỗi GB, instance Redis riêng cho cache (LRU) và cho Sidekiq (`noeviction`).\n\n**\"CPU của DB đang ở 90%. Làm gì tiếp?\"** Tìm các query hàng đầu (`pg_stat_statements` + query log tag), index, cache, rồi replica với automatic role switching (delay cho read-your-writes, replication lag). Sharding chỉ dành cho bài toán scale việc ghi, với shard key giữ phần lớn query trên một shard."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Đo trước**: dòng log của Rails (số query, thời gian AR so với view), APM xếp theo tổng thời gian, p95/p99, và request queue time. Queue time tăng trong khi app time đứng yên nghĩa là cần thêm năng lực, không phải sửa code.",
+        "**Puma = worker (process, song song, tốn bộ nhớ) × thread (chồng I/O, bị GVL giới hạn).** Rails 8 mặc định 3 thread, và `WEB_CONCURRENCY` (hoặc `auto`) đặt số worker ≈ số core. Tính kích thước bằng Little's Law: số request đang xử lý = RPS × latency.",
+        "**Connection pool là theo từng process** (`max_connections`, trước đây là `pool`): pool ≥ số thread. Tổng cả hệ thống = container × worker × thread + concurrency của job, và phải dưới `max_connections` của Postgres. Thêm PgBouncer khi gần chạm ngưỡng.",
+        "**YJIT** tự bật cho Rails 7.2+ trên Ruby 3.3+. Nó tăng tốc thời gian CPU của Ruby, đổi lại tốn thêm chút bộ nhớ. ZJIT của Ruby 4.0 vẫn đang thử nghiệm.",
+        "**HTTP caching**: `fresh_when` / `stale?` trả 304 và bỏ qua render. `expires_in ... public: true` cho phép CDN phục vụ. Đừng bao giờ đánh dấu public cho response riêng theo user.",
+        "**Russian-doll caching**: key = template digest + `cache_key` + `cache_version`, với `touch: true` đẩy thay đổi lên trên và collection `cached: true` dùng `read_multi`. Coi chừng lộ dữ liệu theo user và touch dây chuyền.",
+        "**`Rails.cache.fetch`** với key có version, giá trị là dữ liệu thuần, TTL có jitter và `race_condition_ttl` để chống stampede. Solid Cache (lớn, bền, ~1 ms) so với Redis (nhỏ, dưới 1 ms, tách khỏi instance `noeviction` của Sidekiq) so với Memcached.",
+        "**Replica**: `connects_to` + `connected_to(role: :reading)`. Automatic role switching gửi GET tới replica sau một khoảng `delay` cho read-your-writes. Để ý replication lag và các GET có ghi dữ liệu.",
+        "**Sharding**: Rails cho `connects_to shards:` và shard selector (7.1+), nhưng không cho chiến lược định tuyến, query xuyên shard hay cân bằng lại. Hãy dùng hết các phương án rẻ hơn trước.",
+        "**Bộ nhớ**: jemalloc (có sẵn trong Dockerfile Rails 8) hoặc `MALLOC_ARENA_MAX=2`, `preload_app!` cho copy-on-write, `find_each` thay vì load tất cả. Deploy bằng Kamal 2 + Thruster để có container zero-downtime."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "APM cho thấy app time của một endpoint ổn định ở 120 ms, nhưng request queue time tăng từ 5 ms lên 400 ms vào giờ cao điểm. Kết luận đầu tiên phù hợp nhất là gì?",
+      "options": [
+        "Endpoint vừa có thêm một N+1 query",
+        "App thiếu năng lực (worker/thread Puma hoặc container) so với tốc độ request đến, chứ không phải code bị chậm đi",
+        "YJIT đã bị tắt",
+        "Fragment cache vừa bị flush"
+      ],
+      "explanation": "Queue time là thời gian chờ một thread Puma rảnh trước khi bất kỳ dòng code nào của app chạy. App time đứng yên cộng queue time tăng nghĩa là request đến nhanh hơn khả năng tiếp nhận của hệ thống, nên hãy thêm worker hoặc container (rồi kiểm tra ngân sách connection của DB)."
+    },
+    {
+      "id": "q2",
+      "question": "Vì sao Rails 8 mặc định Puma 3 thread mỗi worker thay vì, chẳng hạn, 16?",
+      "options": [
+        "Puma không chạy được quá 3 thread",
+        "Mỗi thread cần một core CPU riêng",
+        "Vì GVL nên mỗi lúc chỉ một thread chạy Ruby, nên quá vài thread chủ yếu chỉ thêm tranh chấp và tail latency, trừ khi app cực kỳ nặng I/O",
+        "Ba thread là kích thước tối đa của Active Record pool"
+      ],
+      "explanation": "Thread chồng được thời gian chờ I/O, nhưng việc thực thi Ruby bị GVL tuần tự hoá trong mỗi process. Hướng dẫn tuning của Rails chỉ ra rằng app dành một nửa thời gian hoặc ít hơn cho I/O hiếm khi được lợi khi dùng quá 3 thread. Song song thật sự đến từ việc thêm worker process."
+    },
+    {
+      "id": "q3",
+      "question": "Bạn chạy 6 container, mỗi container 4 Puma worker và 5 thread, cộng 2 process Sidekiq với concurrency 20. Bỏ qua các client khác, hệ thống có thể mở bao nhiêu database connection?",
+      "options": [
+        "50",
+        "80",
+        "120",
+        "160"
+      ],
+      "explanation": "Web: 6 × 4 × 5 = 120 connection (pool của mỗi worker phải đủ cho 5 thread). Job: 2 × 20 = 40. Tổng 160, vượt mức `max_connections` mặc định 100 của PostgreSQL, nên bạn cần PgBouncer hoặc giảm thread."
+    },
+    {
+      "id": "q4",
+      "question": "`fresh_when(@product)` tiết kiệm được gì so với middleware `Rack::ETag` mặc định?",
+      "options": [
+        "Nó nén body của response",
+        "Nó trả 304 Not Modified trước khi render view, tiết kiệm cả thời gian server lẫn băng thông",
+        "Nó lưu trang đã render vào Rails.cache",
+        "Nó khiến response có thể được CDN công khai cache"
+      ],
+      "explanation": "`Rack::ETag` hash body *sau khi* render, nên chỉ tiết kiệm băng thông. `fresh_when` tính ETag/Last-Modified từ record và trả 304 ngay trước mọi việc liên quan template. Muốn CDN công khai cache thì cần `expires_in ... public: true`."
+    },
+    {
+      "id": "q5",
+      "question": "Comment có `belongs_to :post, touch: true`, và trang post dùng Russian-doll caching. Một comment được sửa. Chuyện gì xảy ra?",
+      "options": [
+        "Mọi fragment trên toàn site bị mất hiệu lực",
+        "Không có gì thay đổi cho tới khi TTL của cache hết hạn",
+        "`updated_at` của post thay đổi, nên fragment của nó và mọi fragment bao ngoài nhận version mới, còn các fragment anh em không liên quan vẫn là cache hit",
+        "Rails xoá fragment của comment và giữ nguyên fragment của post"
+      ],
+      "explanation": "`touch: true` bump `updated_at` của record cha, cũng chính là `cache_version` của nó. Các fragment có key theo post đó (và các fragment bao ngoài phụ thuộc vào nó) bị miss và render lại, dùng lại mọi fragment bên trong không thay đổi."
+    },
+    {
+      "id": "q6",
+      "question": "`race_condition_ttl: 30.seconds` trong `Rails.cache.fetch` làm gì?",
+      "options": [
+        "Khi entry vừa hết hạn, người đọc đầu tiên lùi hạn của entry cũ thêm 30 s rồi tính lại, trong khi những người đọc khác tiếp tục nhận giá trị cũ",
+        "Nó lock key trong Redis 30 giây để không ai đọc được",
+        "Nó retry block tối đa 30 lần nếu block raise",
+        "Nó đảm bảo entry không bao giờ bị evict trong 30 giây"
+      ],
+      "explanation": "Cơ chế này ngăn stampede lúc hết hạn: chỉ một process tính lại trong khi các process khác được phục vụ giá trị hơi cũ. Nó không giúp được nếu entry đã bị evict, vì không còn giá trị cũ nào để phục vụ."
+    },
+    {
+      "id": "q7",
+      "question": "Vì sao instance Redis dùng làm cache của Rails nên tách riêng khỏi instance dùng cho Sidekiq?",
+      "options": [
+        "Sidekiq bắt buộc dùng Redis Cluster mode",
+        "Entry của Rails cache được lưu trong Redis list",
+        "Cache cần chính sách evict như allkeys-lru, còn Sidekiq cần noeviction để dữ liệu job không bao giờ bị âm thầm xoá mất",
+        "Redis không chứa được quá 16 database"
+      ],
+      "explanation": "Hai loại tải này cần chính sách bộ nhớ ngược nhau. Khi thiếu bộ nhớ, cache nên evict key cũ, còn kho chứa job phải từ chối ghi thay vì xoá job đang chờ. Dùng chung một instance buộc bạn phải chấp nhận một thoả hiệp tồi."
+    },
+    {
+      "id": "q8",
+      "question": "Với automatic role switching cấu hình `delay: 2.seconds`, một user submit form và được redirect tới một trang GET sau 300 ms. GET đó đọc từ đâu, và vì sao?",
+      "options": [
+        "Từ replica, vì mọi GET đều đi tới replica",
+        "Từ primary, vì session ghi nhận một thao tác ghi gần đây và việc đọc ở lại primary cho tới khi hết delay",
+        "Từ primary, vì redirect luôn dùng writing role",
+        "Từ replica, trừ khi controller gọi `connected_to(role: :writing)`"
+      ],
+      "explanation": "Resolver lưu thời điểm ghi gần nhất vào session và giữ việc đọc của user đó ở primary trong khoảng `delay`, nhờ vậy có read-your-own-writes bất chấp replication lag. Sau delay, các request GET/HEAD đi tới replica."
+    },
+    {
+      "id": "q9",
+      "question": "Phát biểu nào về hỗ trợ horizontal sharding của Rails là chính xác?",
+      "options": [
+        "Rails tự động định tuyến mỗi query tới đúng shard dựa trên primary key",
+        "Rails có thể join các bảng xuyên shard một cách trong suốt",
+        "Rails tự cân bằng lại tenant giữa các shard khi một shard bị nóng",
+        "Rails cung cấp `connects_to shards:`, `connected_to(shard:)` và (7.1+) middleware shard selector, còn việc ánh xạ shard key và mọi việc xuyên shard là của bạn"
+      ],
+      "explanation": "Rails cung cấp phần đường ống kết nối. Chọn shard key, ánh xạ tenant tới shard, tránh query xuyên shard, ID unique toàn cục và cân bằng lại là việc của tầng ứng dụng hoặc hạ tầng (hoặc do Citus/Vitess đảm nhận)."
+    },
+    {
+      "id": "q10",
+      "question": "Bộ nhớ của các Puma worker tăng đều trong nhiều giờ, không có endpoint nào bị leak rõ ràng. Cách xử lý đầu tiên tiêu chuẩn trong một container Rails là gì?",
+      "options": [
+        "Tăng thread để mỗi worker xử lý nhiều request hơn",
+        "Tắt eager loading ở production",
+        "Dùng jemalloc (được Dockerfile của Rails 8 preload sẵn) hoặc đặt MALLOC_ARENA_MAX=2 để hạn chế phân mảnh",
+        "Đổi cache store sang MemoryStore"
+      ],
+      "explanation": "Ruby đa luồng trên glibc malloc làm phân mảnh bộ nhớ qua các arena riêng của từng thread. jemalloc hoặc giảm số arena thường làm đường cong phẳng lại. Tắt eager loading sẽ *giảm* phần chia sẻ copy-on-write, và thêm thread làm phân mảnh tăng lên."
+    }
+  ]
+}

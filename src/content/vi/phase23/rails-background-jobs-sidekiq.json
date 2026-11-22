@@ -1,0 +1,233 @@
+{
+  "sourceHash": "f3d0f6aa06f3",
+  "title": "Background job và Sidekiq",
+  "tagline": "Đưa việc chậm ra khỏi request mà không làm mất job, không lỡ tay chạy một job hai lần, không làm sập database: Active Job, Sidekiq, Solid Queue và những thói quen giữ chúng an toàn.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Một user đăng ký tài khoản. Controller phải tạo account, gửi email chào mừng, resize avatar, đẩy user sang CRM và làm nóng cache gợi ý. Làm hết những việc đó ngay trong request thì trang đăng ký mất bốn giây, và nó còn hỏng mỗi khi nhà cung cấp email trục trặc vài phút. Các app Rails giải bài này theo cùng một cách suốt mười lăm năm: **commit phần ghi bắt buộc, enqueue phần còn lại, trả response thật nhanh.** Một process riêng sẽ nhận việc vài mili giây sau đó.\n\nPhần đó thì dễ. Background job trở nên đáng bàn ở cấp senior vì những gì hỏng trên production. Job chạy **trước khi transaction tạo ra record của nó kịp commit**. Retry **trừ tiền thẻ hai lần**. Một process Sidekiq 30 thread **vét cạn connection pool của database**. Có người enqueue nguyên một object `ActiveRecord`, row đổi trước khi job chạy, và job làm việc trên dữ liệu cũ. Một queue âm thầm dồn ứ cả tiếng đồng hồ vì dashboard chỉ hiển thị \"số job đã xử lý\".\n\nChương này là phần thực hành Rails đi kèm chương Message Queues (phase 8), nơi đã bàn chung về delivery guarantee và broker. Ở đây bạn sẽ học:\n- **Active Job** (lớp abstraction của Rails) so với **native Sidekiq job**, và khi nào nên dùng cái nào\n- **Sidekiq** chạy bên trong ra sao: Redis list, process × thread, retry, dead set\n- **Solid Queue**, backend mặc định dựa trên database từ Rails 8, với thiết kế `FOR UPDATE SKIP LOCKED`\n- Idempotency, truyền ID, enqueue sau khi commit, uniqueness, cron, queue và priority\n- Cần theo dõi gì (latency chứ không chỉ độ sâu queue) và cách giữ worker không phình bộ nhớ\n\nCác phiên bản nhắc tới: Rails 8.1 (dòng stable hiện tại cuối 2026), Sidekiq 8.x, Solid Queue 1.x."
+    },
+    {
+      "type": "diagram",
+      "caption": "Hình dạng cơ bản. Request chỉ làm đúng một thao tác ghi bắt buộc, enqueue một message nhỏ chỉ chứa ID rồi trả về. Một worker process riêng đọc dữ liệu mới nhất và làm việc với các dịch vụ bên ngoài vốn chậm. Lỗi thì retry có backoff, cuối cùng rơi vào dead set để con người xem xét."
+    },
+    {
+      "type": "analogy",
+      "title": "Tấm vé ở tiệm giặt ủi",
+      "content": "Bạn gửi một bộ vest và nhận một tấm vé có số. Bạn không đứng chờ ở quầy trong lúc người ta giặt. Tấm vé rất nhỏ: nó ghi *món đồ nào*, chứ không phải ảnh chụp món đồ. Nếu thợ làm đổ gì lên áo, họ lấy lại áo theo số và làm lại từ đầu. Một tiệm cẩn thận sẽ ghi \"đã ủi\" lên nhãn để lượt thứ hai không ủi lại lần nữa.\n\nBackground job chính là như vậy. **Tấm vé** là payload của job, và nó nên chứa ID chứ không phải bản sao của object. **Phòng phía sau** là worker pool. **Làm lại một món đồ một cách an toàn** là idempotency. **Ghi chú \"đã ủi\"** là bước kiểm tra trạng thái khiến retry trở nên vô hại. **Ngăn kéo vé thất lạc** là dead set. Và nếu tiệm phát vé trước khi món đồ thật sự được treo lên giá, thợ sẽ đi tìm một bộ vest chưa hề có ở đó. Đó chính là bug enqueue trước khi commit."
+    },
+    {
+      "type": "explanation",
+      "title": "Active Job và native Sidekiq job",
+      "content": "**Active Job** là lớp adapter của Rails. Bạn viết `class ReportJob < ApplicationJob` với `perform_later`, và một backend sẽ chạy nó: `:solid_queue`, `:sidekiq`, `:good_job`, `:async` (chạy trong process, chỉ dùng khi development). **Native Sidekiq job** thì `include Sidekiq::Job` và nói chuyện thẳng với Redis qua `perform_async`.\n\n| | Active Job | Native `Sidekiq::Job` |\n|---|---|---|\n| Tính di động | Đổi backend qua `config.active_job.queue_adapter` | Gắn chặt với Sidekiq |\n| Argument | GlobalID: record AR được serialize thành `gid://app/User/42` và được tìm lại lúc perform | Chỉ kiểu JSON gốc: string, number, boolean, nil, array, hash với key là string. Từ Sidekiq 7, mặc định sẽ raise với mọi thứ khác |\n| Retry | `retry_on` / `discard_on`, theo từng class exception | `sidekiq_options retry: n`, `sidekiq_retry_in`, `sidekiq_retries_exhausted` |\n| Tích hợp Rails | Mailer `deliver_later`, Active Storage, Turbo broadcast, `after_discard`, Continuations (Rails 8.1) | Batch (Pro), unique job và periodic job (Enterprise), `perform_bulk`, `Sidekiq::IterableJob` |\n| Overhead | Thêm một lớp serialize và wrapper | Overhead thấp nhất cho mỗi job |\n| Test | `assert_enqueued_with`, RSpec `have_enqueued_job` | `Sidekiq.testing!(:fake)` và `MyJob.jobs` (API từ Sidekiq 8.1) |\n\n**Quy tắc ngón tay cái.** Mặc định dùng Active Job: bạn giữ được các tính năng Rails (mailer, Active Storage) và có thể đổi backend sau này. Xuống hẳn `Sidekiq::Job` cho các job nóng, khối lượng lớn, nơi overhead mỗi job có ý nghĩa, hoặc khi cần tính năng riêng của Sidekiq như batch, `perform_bulk` hay iterable job. Nhiều app trưởng thành dùng cả hai.\n\n**Bẫy: retry hai tầng.** Khi chạy Active Job trên Sidekiq, `retry_on` tự enqueue lại job. Khi hết số lần thử, exception được raise lên Sidekiq, và Sidekiq lại áp dụng 25 lần retry *của riêng nó*, trừ khi bạn truyền block cho `retry_on` hoặc tắt retry của Sidekiq cho job đó. Hãy biết rõ tầng nào chịu trách nhiệm retry."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Cả hai job đều nhận **ID** chứ không phải object, và load record bên trong `perform`, nên luôn thấy dữ liệu hiện tại. `:polynomially_longer` của Active Job chờ khoảng `attempts**4 + 2` giây cộng jitter (nó thay cho `:exponentially_longer` từ Rails 7.1). Độ trễ retry mặc định của Sidekiq là `count**4 + 15` giây cộng jitter ngẫu nhiên, nên 25 lần retry trải dài khoảng 20 ngày. `perform_bulk` và `perform_all_later` biến 10.000 round trip tới Redis thành vài lần, điều rất quan trọng khi bạn fan out từ một cron job.",
+      "label": "Active Job so với Sidekiq::Job"
+    },
+    {
+      "type": "explanation",
+      "title": "Bên trong Sidekiq: Redis list, process và thread",
+      "content": "Sidekiq là một **Ruby process đa luồng** đọc job từ **Redis**. Các thành phần:\n\n- **Queue là Redis list.** `perform_async` thực hiện `LPUSH queue:default <json>`. Mỗi processor thread block trên `BRPOP queue:critical queue:default ... 2` (timeout 2 giây), lệnh này lấy job cũ nhất ra một cách atomic. Mỗi job chỉ đúng một thread trong toàn hệ thống nhận được.\n- **Scheduled job và retry là sorted set** (`schedule`, `retry`), với score là thời điểm chạy. Mỗi process có một poller chuyển các entry đến hạn về lại queue list, trung bình khoảng 5 giây kiểm tra một lần.\n- **Dead set** (`dead`): những job đã dùng hết lượt retry. Mặc định nó giữ 10.000 job mới nhất trong tối đa 6 tháng, và bạn có thể retry tay từ Web UI.\n- **Process × thread.** Một process Sidekiq chạy `concurrency` thread (mặc định **5** từ Sidekiq 7). Sidekiq 7 thêm **capsule**: nhiều thread pool trong một process, mỗi pool có queue và concurrency riêng. Bạn scale out bằng cách chạy thêm process, trên nhiều container hơn hoặc trải ra các core.\n- **GVL** (Global VM Lock) nghĩa là mỗi process chỉ có một Ruby thread chạy code Ruby tại một thời điểm. Thread có ích khi job đang chờ I/O (DB, HTTP, S3), vì GVL được nhả ra trong lúc chờ. Thread vô dụng với việc nặng CPU như xử lý ảnh hay JSON lớn. Với loại việc đó, hãy thêm **process**.\n\n**Lưu ý về độ tin cậy.** Sidekiq bản open-source dùng `BRPOP`, nên một khi job đã được lấy ra, nó chỉ còn tồn tại trong bộ nhớ của process đó. Khi shutdown êm (`TERM`), Sidekiq ngừng lấy job, chờ tối đa `timeout` (mặc định **25 s**), rồi đẩy các job chưa xong về lại Redis. Một lệnh `kill -9`, một lần bị OOM kill hay hỏng phần cứng sẽ **làm mất các job đang chạy dở**. `super_fetch` của Sidekiq Pro chuyển từng job một cách atomic vào một list \"working\" riêng của từng process và khôi phục nó sau crash. Nếu bạn không chấp nhận mất job trên Sidekiq OSS, hãy làm cho tác động của job có thể phát hiện được và thêm một đợt quét đối soát (xem phần so sánh với Solid Queue bên dưới)."
+    },
+    {
+      "type": "diagram",
+      "caption": "Vòng đời của một job trong Redis. Job chạy ngay là một list. Scheduled job và retry là các sorted set được poller xả về list khi đến hạn. Job dùng hết lượt retry sẽ vào dead set và nằm đó cho tới khi có người retry hoặc xoá."
+    },
+    {
+      "type": "explanation",
+      "title": "Concurrency, thread và bài toán connection pool",
+      "content": "Mỗi thread chạm vào Active Record đều cần một database connection. Pool là **theo từng process**, và trong Rails 8.1 nó được đặt bằng `max_connections:` trong `database.yml` (app cũ dùng `pool:`). Giá trị được generate sẵn là `ENV.fetch(\"RAILS_MAX_THREADS\") { 5 }`.\n\n**Bug kinh điển trên production.** Puma chạy với `RAILS_MAX_THREADS=3`. Sidekiq chạy với `concurrency: 10`, nhưng đọc cùng `database.yml`, nên pool của nó là 3. Bảy thread phải xếp hàng chờ connection và fail với `ActiveRecord::ConnectionTimeoutError: could not obtain a connection from the pool within 5.000 seconds`. Sửa bằng cách đặt `RAILS_MAX_THREADS` bằng concurrency của Sidekiq trong container Sidekiq, hoặc cho pool ít nhất bằng concurrency cộng thêm vài connection.\n\n**Tính tổng connection so với giới hạn của database.** PostgreSQL mặc định `max_connections = 100`, và database managed thường cho phép ít hơn tính theo mỗi GB RAM:\n\n| Hệ thống | Công thức | Connection |\n|---|---|---|\n| Web: 4 container × 2 Puma worker × 3 thread | 4 × 2 × 3 | 24 |\n| Sidekiq: 3 process × concurrency 10 | 3 × 10 | 30 |\n| Migration, console, cron, monitoring | dự phòng | ~10 |\n| **Tổng** | | **~64** |\n\nNhân đôi hệ thống trong lúc deploy, khi container cũ và mới chạy chồng lên nhau, là bạn chạm mức 100+. Qua ngưỡng đó, hãy đặt **PgBouncer** ở chế độ transaction pooling trước Postgres, hoặc giới hạn concurrency.\n\n**Chọn concurrency.** Job nặng I/O (gọi HTTP, email) chạy tốt ở 10–25 thread mỗi process. Job hỗn hợp tốt ở khoảng 5–10. Job nặng CPU cần 1–3 thread và nhiều process hơn. Latency tăng kèm CPU cao nghĩa là bạn cần thêm process chứ không phải thêm thread. Latency tăng trong khi CPU rảnh và có connection timeout nghĩa là pool hoặc database đang là giới hạn."
+    },
+    {
+      "type": "explanation",
+      "title": "Solid Queue: mặc định của Rails 8",
+      "content": "Từ Rails 8.0, app mới đi kèm **Solid Queue**, một backend Active Job dựa trên database. Job nằm trong các bảng, mặc định ở một database `queue` riêng (`config.solid_queue.connects_to = { database: { writing: :queue } }`), nên không cần Redis.\n\nCách hoạt động:\n- **Enqueue** insert vào `solid_queue_jobs`, cộng thêm `solid_queue_ready_executions` nếu job đến hạn ngay, hoặc `solid_queue_scheduled_executions` nếu đến hạn sau.\n- **Worker** poll các ready execution, mặc định mỗi 0.1 s với 3 thread mỗi worker. Chúng nhận row bằng `SELECT ... FOR UPDATE SKIP LOCKED`: mỗi worker lock các row nó lấy và *bỏ qua* những row worker khác đã lock, nên nhiều worker cùng xả một bảng mà không phải chờ lock. Row đã nhận chuyển sang `solid_queue_claimed_executions`.\n- **Dispatcher** chuyển các scheduled job đến hạn sang bảng ready theo batch (mặc định 500, poll mỗi 1 s) và duy trì concurrency control.\n- **Scheduler** chạy **recurring task** từ `config/recurring.yml` (kiểu cron, được Fugit parse).\n- **Supervisor** (`bin/jobs`) fork và giám sát tất cả các thành phần trên và theo dõi heartbeat. Job do một process đã chết nhận sẽ được giải phóng, và lỗi được ghi vào `solid_queue_failed_executions`.\n- Với app nhỏ, `plugin :solid_queue` trong `puma.rb` chạy supervisor ngay trong Puma. Config được generate bật nó qua `SOLID_QUEUE_IN_PUMA`.\n\nSolid Queue **không có logic retry riêng**. Nó dùng `retry_on` / `discard_on` của Active Job. Giới hạn concurrency có sẵn: `limits_concurrency to: 1, key: ->(account) { account }, duration: 5.minutes`. Web UI là **Mission Control – Jobs**. `SKIP LOCKED` cần PostgreSQL 9.5+ hoặc MySQL 8+, và SQLite dùng được cho app nhỏ."
+    },
+    {
+      "type": "diagram",
+      "caption": "Solid Queue giữ mỗi trạng thái job trong một bảng riêng. Worker tranh nhau các row ready bằng FOR UPDATE SKIP LOCKED, nên hai worker không bao giờ nhận cùng một job và không bao giờ chặn nhau. Retry là việc Active Job enqueue lại, không phải tính năng của Solid Queue."
+    },
+    {
+      "type": "explanation",
+      "title": "Sidekiq hay Solid Queue: lựa chọn khi phỏng vấn",
+      "content": "| Tiêu chí | Sidekiq (Redis) | Solid Queue (SQL DB của bạn) |\n|---|---|---|\n| Hạ tầng | Thêm Redis phải vận hành, persist và failover | Không thêm gì ngoài database bạn đang chạy |\n| Throughput / latency | Thao tác Redis dưới 1 ms. Hàng nghìn job/s mỗi process, latency nhận job rất thấp | Bị giới hạn bởi năng lực ghi của DB và polling (~0.1 s). Ổn cho vài trăm tới vài nghìn job/s, và 37signals chạy nó ở mức hàng chục triệu job mỗi ngày |\n| Atomic cùng dữ liệu | Không: Redis và Postgres không thể chung một transaction | **Có, nếu bảng queue nằm cùng database** với dữ liệu: insert job commit hoặc rollback cùng với order. DB `queue` riêng mặc định của Rails 8 đánh đổi mất điểm này |\n| Độ bền | Phụ thuộc persistence của Redis (AOF). Bản OSS mất job đang chạy khi crash cứng | Bền như mọi row. Job đã nhận vẫn còn sau crash và được giải phóng |\n| Tính năng | Hệ sinh thái trưởng thành, Web UI, batch của Pro/Enterprise, unique và periodic job, rate limiter | Recurring task, giới hạn concurrency, priority và pause có sẵn, miễn phí |\n| Tải lên DB chính | Không có | Thêm tải ghi và churn bảng, đó là lý do mặc định dùng DB riêng |\n\n**Cách trình bày kiểu senior.** \"Với một app Rails 8 mới, khối lượng vừa phải, tôi sẽ bắt đầu với Solid Queue: bớt một thành phần phải vận hành, và job chỉ là các row tôi có thể query và backup. Tôi sẽ chuyển các queue nóng, khối lượng lớn sang Sidekiq khi tải ghi lên DB hoặc latency nhận job trở thành nút thắt, hoặc khi cần batch và rate limiting. Nếu team đã vận hành Redis tốt, Sidekiq cũng là lựa chọn mặc định ổn.\" Tránh câu \"Redis nhanh hơn nên Sidekiq tốt hơn\". Câu đó bỏ qua chi phí vận hành và lợi thế enqueue trong transaction."
+    },
+    {
+      "type": "explanation",
+      "title": "Idempotency: job nào cũng chạy ít nhất một lần",
+      "content": "Hệ thống job đảm bảo delivery **at-least-once**. Một job có thể chạy hai lần khi:\n- Nó đã thực hiện side effect (trừ tiền thẻ), rồi crash hoặc timeout trước khi báo thành công. Lần retry làm lại việc đó.\n- Process bị OOM kill giữa chừng, và job được khôi phục rồi chạy lại.\n- Cùng một job bị enqueue hai lần: user bấm nút hai lần, một `after_save` chạy ở mọi lần update, một cron chồng lên lần chạy trước của nó.\n\nVì vậy hãy thiết kế mọi job sao cho **chạy hai lần cho kết quả giống chạy một lần**. Các công cụ, từ rẻ nhất:\n1. **State guard:** `return if order.paid_at?` ở đầu job. Cách này xử lý phần lớn trường hợp trùng.\n2. **Update kiểu compare-and-set:** `Order.where(id: id, paid_at: nil).update_all(paid_at: Time.current)` trả về số row bị thay đổi. Chỉ một lần chạy lật được nó.\n3. **Unique constraint / upsert:** `insert_all` / `upsert_all` với `unique_by:`, hoặc unique index trên `(user_id, notification_key)`. Database từ chối lần insert thứ hai.\n4. **Idempotency key cho API bên ngoài:** Stripe và hầu hết API thanh toán nhận `Idempotency-Key`. Gửi lại cùng key sẽ trả về kết quả ban đầu thay vì trừ tiền lần nữa. Stripe giữ key ít nhất 24 giờ.\n5. **Row lock hoặc advisory lock** (`with_lock`, `pg_try_advisory_lock`) khi hai bản sao không được phép chạy chồng nhau. Đừng giữ row lock trong lúc gọi HTTP chậm, vì nó giữ chặt một connection và chặn các thao tác ghi khác.\n\n\"Exactly-once\" trong câu trả lời phỏng vấn nghĩa là **delivery at-least-once + xử lý idempotent**. Chương ở phase 8 giải thích vì sao không có chuyện delivery exactly-once thật sự."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Ba lớp bảo vệ khách hàng. Guard bỏ qua trường hợp trùng phổ biến với chi phí thấp. Idempotency key che khoảng thời gian nguy hiểm khi Stripe đã trừ tiền nhưng ta crash trước khi ghi `paid_at`: lần retry gửi cùng key và nhận lại đúng PaymentIntent cũ. `update_all` có điều kiện đảm bảo chỉ một lần chạy ghi nhận thanh toán và gửi email. Key được suy ra từ order chứ không ngẫu nhiên, nên mọi lần retry gửi cùng một key, và hậu tố `-v1` cho phép bạn chủ động bắt đầu một lần thử mới. Không có row lock nào bị giữ trong lúc gọi HTTP.",
+      "label": "Job thanh toán idempotent"
+    },
+    {
+      "type": "explanation",
+      "title": "Truyền ID chứ không truyền object, và enqueue sau khi commit",
+      "content": "**Truyền ID.** Payload của job là một bản chụp tại lúc enqueue. Nếu bạn serialize cả object (hoặc hash các attribute của nó), job sẽ làm việc trên dữ liệu có thể đã đổi trong vài phút hay vài giờ trước khi job chạy. Hãy truyền `order.id` và đọc lại row. GlobalID của Active Job tự làm việc này khi bạn truyền record: `perform_later(order)` lưu `gid://app/Order/42` và tìm lại row lúc perform. Nếu lúc đó row đã bị xoá, nó raise `ActiveJob::DeserializationError`, một lỗi rất nên `discard_on`. Payload cũng cần nhỏ. Redis giữ chúng trong bộ nhớ, và payload 1 MB × 100.000 job là 100 GB.\n\n**Enqueue sau khi commit.** Đây là bug job phổ biến nhất trong Rails:\n```ruby\nActiveRecord::Base.transaction do\n  order = Order.create!(params)\n  ChargeOrderJob.perform_later(order.id)   # pushed to Redis NOW\n  order.line_items.create!(items)          # still inside the transaction\nend                                          # COMMIT happens here\n```\nSidekiq có thể nhận job chỉ sau một mili giây, trước cả `COMMIT`. Lúc đó `Order.find` của worker raise `RecordNotFound`, vì các connection khác chưa thấy row. Nếu transaction rollback, job sẽ trừ tiền một order chưa từng tồn tại. Cách sửa:\n- Enqueue từ callback `after_create_commit` / `after_commit`, hoặc sau khối transaction.\n- `enqueue_after_transaction_commit` của Active Job (thêm từ Rails 7.2) hoãn việc push tới khi transaction bao quanh commit, và bỏ nó nếu rollback. Trong Rails 8.1 đây là thiết lập theo từng class job và mặc định tắt (`self.enqueue_after_transaction_commit = true` trong `ApplicationJob`). Bộ mặc định của Rails 8.2 sắp ra sẽ bật nó cho app mới.\n- Với native Sidekiq, `Sidekiq.transactional_push!` (cần gem `after_commit_everywhere`) làm điều tương tự.\n- Khi Solid Queue nằm **cùng** database với dữ liệu, row của job commit atomic cùng order, tức là một transactional outbox có sẵn."
+    },
+    {
+      "type": "diagram",
+      "caption": "Race condition khi enqueue trước commit. Redis không hề biết có một database transaction đang mở, nên worker có thể chạy trước khi row hiển thị. Với enqueue_after_transaction_commit hoặc một callback after_commit, lệnh LPUSH được dời ra sau COMMIT và race condition biến mất."
+    },
+    {
+      "type": "explanation",
+      "title": "Uniqueness, lock và giới hạn concurrency",
+      "content": "\"Đừng chạy hai `SyncAccountJob` cho cùng một account cùng lúc\" và \"đừng enqueue cùng một bản digest hai lần\" là hai yêu cầu khác nhau:\n\n- **Unique trong lúc nằm trong queue (khử trùng):** `sidekiq_options unique_for: 10.minutes` của Sidekiq Enterprise đặt một Redis lock theo class + argument khi job được push. Gem open-source `sidekiq-unique-jobs` có nhiều chiến lược lock (`until_executed`, `while_executing`, ...). `limits_concurrency ... on_conflict: :discard` của Solid Queue bỏ các bản sao thừa.\n- **Loại trừ lẫn nhau trong lúc chạy:** `limits_concurrency to: 1, key: ->(account_id) { account_id }` của Solid Queue chặn job thứ hai cho tới khi job đầu xong hoặc hết `duration` (mặc định 3 phút). Với Sidekiq, dùng lock bên trong `perform`: Redis `SET key NX PX` kèm token, hoặc `pg_try_advisory_lock(hash)`, và bỏ qua hoặc lên lịch lại nếu lock đã bị giữ.\n- **Rate limit** cho API bên ngoài (100 req/phút): rate limiter của Sidekiq Enterprise, token bucket trong Redis, hoặc một queue hay capsule riêng với concurrency thấp.\n\n**Lưu ý kiểu senior.** Uniqueness lock chỉ là *best-effort*. Lock có TTL có thể hết hạn khi job vẫn đang chạy, và Redis failover có thể làm mất lock. Hãy coi chúng là tối ưu hoá giúp cắt bớt việc trùng. **Tính đúng đắn vẫn phải đến từ idempotency và database constraint.** Nếu một bản trùng có thể làm hỏng dữ liệu, database phải từ chối nó."
+    },
+    {
+      "type": "explanation",
+      "title": "Scheduled job, cron, queue và priority",
+      "content": "**Delayed job:** `set(wait: 1.hour).perform_later`, `set(wait_until: date)`, Sidekiq `perform_in` / `perform_at`. Chúng nằm trong sorted set hoặc bảng scheduled. Đây không phải timer chính xác: hãy chờ đợi độ lệch vài giây, và poller của Sidekiq khoảng 5 giây mới kiểm tra một lần.\n\n**Recurring (cron) job:**\n- Solid Queue: `config/recurring.yml`, ví dụ `nightly_cleanup: { class: CleanupJob, schedule: \"every day at 3am\" }`. Mỗi lần chạy được ghi với một key unique, nên nhiều scheduler không enqueue trùng cùng một tick.\n- Sidekiq: periodic job của Enterprise, hoặc gem `sidekiq-cron` / `sidekiq-scheduler`.\n- Tránh dùng `cron` hệ thống trên từng app server. Năm server nghĩa là job chạy năm lần.\n- Cho cron job **fan out**: job lúc 3 giờ sáng chọn ID bằng `find_each` / `in_batches` và enqueue một job nhỏ cho mỗi batch. Đừng xử lý một triệu row trong một job không sống sót nổi qua một lần deploy.\n\n**Queue và priority:**\n- Queue **weighted** của Sidekiq (`[critical, 6], [default, 3], [low, 1]`) chọn queue ngẫu nhiên với xác suất tỉ lệ với trọng số, nên `low` không bao giờ bị bỏ đói hoàn toàn. Thứ tự **strict** (không có trọng số) luôn xả `critical` trước và *có thể* bỏ đói `low`.\n- Một queue chậm vẫn có thể chiếm hết thread. Nếu `low` chứa job report 5 phút và cả 10 thread đều đang bận với chúng, `critical` phải chờ. Hãy tách việc nhạy cảm với latency ra **process hoặc capsule riêng** để nó luôn có thread rảnh.\n- Đặt tên queue theo **mục tiêu latency** (`within_30_seconds`, `within_5_minutes`, `within_1_day`) thay vì theo team hay tính năng. Khi đó alert rất đơn giản: báo động khi latency của queue vượt cái tên của nó.\n- Solid Queue: trong `config/queue.yml`, thứ tự `queues:` của một worker là priority strict giữa các queue. Trong một queue, `queue_with_priority` / `priority` (số nhỏ hơn = chạy sớm hơn) sắp xếp các job."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "Gói gọn trong một file các thiết lập mặc định cho production: queue đặt tên theo latency, một capsule cô lập dependency chậm, enqueue sau commit và discard an toàn cho mọi job, giới hạn concurrency cho việc sync theo account, và bốn con số đáng đưa lên dashboard. `limits_concurrency` là riêng của Solid Queue. Trên Sidekiq bạn sẽ dùng lock bên trong `perform` hoặc unique job của Enterprise.",
+      "label": "Thiết lập job cho production"
+    },
+    {
+      "type": "explanation",
+      "title": "Vận hành job trên production: latency, bộ nhớ, job dài",
+      "content": "**Theo dõi latency, không chỉ độ sâu queue.** **Latency** của queue, tức tuổi của job cũ nhất đang chờ, mới là thứ user cảm nhận. Độ sâu 50.000 job vẫn ổn nếu chúng được xả trong 20 giây. Độ sâu 30 là cháy nhà nếu mỗi job mất 10 phút. Đặt alert theo từng queue khi latency vượt mục tiêu. Theo dõi thêm: tỉ lệ lỗi theo class job, kích thước retry set, tốc độ tăng của dead set, percentile thời gian chạy job (p95), và tỉ lệ thread bận ÷ tổng thread (mức sử dụng). Autoscale worker theo **latency**, không theo CPU. Công cụ: Sidekiq Web UI (Sidekiq 8 giữ metric 72 giờ), Mission Control – Jobs, cùng APM của bạn (Datadog, New Relic, AppSignal, Scout).\n\n**Phình bộ nhớ.** Ruby process đa luồng chạy lâu sẽ lớn dần. glibc malloc tạo arena riêng cho từng thread và bị phân mảnh, nên một process Sidekiq có thể leo từ 300 MB lên 2 GB. Cách xử lý:\n- Chạy với **jemalloc** (Dockerfile của Rails 8 đã preload sẵn qua `LD_PRELOAD`), hoặc đặt `MALLOC_ARENA_MAX=2` nếu không dùng được jemalloc.\n- Đừng load collection lớn: dùng `find_each` (batch 1.000), `pluck` chỉ những cột cần, stream CSV ra file thay vì dựng string.\n- Đưa job tốn bộ nhớ (PDF, ảnh, export lớn) vào queue riêng và xử lý với concurrency thấp hơn.\n- Phương án cuối cùng: một memory watchdog restart process một cách êm khi vượt ngưỡng (ví dụ `sidekiq-worker-killer`). Nó che giấu leak, nên vẫn phải điều tra.\n\n**Job dài và deploy.** Mỗi lần deploy đều gửi `TERM`. Một job chạy 2 tiếng sẽ hoặc chặn deploy, hoặc bị kill sau timeout 25 s rồi chạy lại từ đầu. Hãy làm việc dài thành **có thể tiếp tục**: chia thành các batch job nhỏ, hoặc dùng **`Sidekiq::IterableJob`** (Sidekiq 7.3+) hay **Active Job Continuations** (Rails 8.1, `include ActiveJob::Continuable` với các khối `step` và một cursor). Cả hai đều checkpoint tiến độ và chạy tiếp từ chỗ dừng sau khi restart."
+    },
+    {
+      "type": "callout",
+      "title": "Những lỗi thường gặp trong các buổi review sự cố",
+      "content": "- Enqueue bên trong transaction, nên job chạy trước `COMMIT` và không thấy row.\n- Truyền cả object hoặc hash lớn, nên job làm việc trên dữ liệu cũ và bộ nhớ Redis phình to.\n- Side effect không idempotent (trừ tiền, email, webhook) cộng với retry tự động.\n- `concurrency` của Sidekiq lớn hơn `pool` của DB, gây `ConnectionTimeoutError` khi tải cao.\n- Một queue chung cho email 50 ms và export 20 phút, nên khi export dồn ứ thì mọi email đều bị trễ.\n- Vô tình chồng `retry_on` của Active Job lên 25 lần retry của Sidekiq, nên một lỗi được retry hàng tuần.\n- Đặt `cron` trên mọi server, nên job ban đêm chạy N lần.\n- Alert khi \"job fail\" nhưng không bao giờ alert theo latency của queue hay tốc độ tăng của dead set."
+    },
+    {
+      "type": "explanation",
+      "title": "Chủ đề này xuất hiện thế nào trong interview",
+      "content": "**\"Bạn sẽ gửi email / xử lý upload thế nào để không làm chậm request?\"**\n- *Mid-level:* \"Dùng `deliver_later` / một Sidekiq job để request trả về nhanh.\"\n- *Senior bổ sung:* truyền ID. Enqueue sau commit. Làm job idempotent vì delivery là at-least-once. Đặt nó vào một queue có mục tiêu latency. Nói rõ lỗi được retry thế nào và cuối cùng đi đâu.\n\n**\"Một job thỉnh thoảng raise RecordNotFound ngay sau khi record được tạo. Vì sao?\"** Nó được enqueue bên trong transaction, nên worker chạy trước `COMMIT`. Sửa bằng `after_create_commit`, `enqueue_after_transaction_commit`, hoặc `Sidekiq.transactional_push!`.\n\n**\"Làm sao đảm bảo khách hàng không bị trừ tiền hai lần?\"** Delivery at-least-once nghĩa là bản trùng *chắc chắn* sẽ xảy ra. Phòng thủ nhiều lớp: state guard, idempotency key gửi cho nhà cung cấp thanh toán được suy ra từ order, update compare-and-set, unique constraint trong DB. Lock giảm số bản trùng. Idempotency mới là thứ khiến chúng vô hại.\n\n**\"App mới nên dùng Sidekiq hay Solid Queue?\"** Đưa ra bảng trade-off: vận hành Redis so với bớt một service, latency và throughput so với enqueue trong transaction cùng DB, tính năng của hệ sinh thái so với các tính năng có sẵn miễn phí. Rồi nói điều gì sẽ khiến bạn chuyển đổi.\n\n**\"Queue của chúng tôi đang dồn ứ. Bạn kiểm tra gì?\"** Latency theo từng queue. Số thread bận so với tổng thread. p95 thời gian chạy job (có dependency nào chậm đi không?). Tỉ lệ lỗi và retry (retry cũng tạo thêm tải). Thời gian chờ DB connection. Job nặng CPU hay nặng I/O. Cách sửa tuỳ vào nguyên nhân: thêm process, thêm thread, tách queue chậm, hoặc sửa chính job chậm.\n\n**\"Bạn chọn concurrency cho Sidekiq thế nào?\"** Theo lượng thời gian job dành cho I/O. Nhớ tới GVL. Pool ≥ concurrency cho mỗi process. Tính tổng connection so với `max_connections` của Postgres, và dùng PgBouncer khi hệ thống lớn lên."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "Job là **at-least-once**: job nào cũng phải idempotent (state guard, compare-and-set, unique index, idempotency key của nhà cung cấp). Lock giảm số bản trùng, nhưng không làm chúng vô hại.",
+        "**Truyền ID, không truyền object.** Đọc lại dữ liệu mới trong `perform`, và giữ payload nhỏ, đúng kiểu JSON gốc (Sidekiq 7+ raise với mọi thứ khác).",
+        "**Enqueue sau commit**: dùng `after_commit`, `enqueue_after_transaction_commit` của Active Job (Rails 7.2+, theo từng job và mặc định tắt ở 8.1), hoặc `Sidekiq.transactional_push!`. Nếu không, worker có thể chạy trước khi row tồn tại.",
+        "Sidekiq = Redis list + `BRPOP`, sorted set cho scheduled và retry, 25 lần retry trong ~20 ngày, rồi vào dead set (10k / 6 tháng). Concurrency mặc định là 5 thread. Bản OSS mất job đang chạy khi crash cứng, còn `super_fetch` của Pro thì không.",
+        "**Solid Queue** (mặc định Rails 8) = bảng DB + `FOR UPDATE SKIP LOCKED`, recurring task, `limits_concurrency`, không cần Redis. Retry đến từ Active Job. Nó chỉ cho enqueue trong transaction khi dùng chung database với app.",
+        "Pool DB của mỗi process ≥ số thread. Tổng connection = web worker × thread + job process × concurrency + dự phòng, và phải dưới `max_connections` của Postgres. Thêm PgBouncer khi hệ thống lớn lên.",
+        "Thread giúp job nặng I/O. Vì GVL, job nặng CPU cần thêm process.",
+        "Đặt tên queue theo mục tiêu latency, tách việc chậm ra process hoặc capsule riêng, và **alert theo latency của queue** cùng tốc độ tăng của dead set, không chỉ theo số lỗi.",
+        "Chống phình bộ nhớ bằng jemalloc (hoặc `MALLOC_ARENA_MAX=2`), `find_each`, và các job fan-out nhỏ. Làm job dài có thể tiếp tục với IterableJob hoặc Active Job Continuations."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Một controller tạo order bên trong `ActiveRecord::Base.transaction` và gọi `ChargeOrderJob.perform_later(order.id)` ngay trong khối đó. Với Sidekiq, job thỉnh thoảng raise `RecordNotFound`. Nguyên nhân khả dĩ nhất là gì?",
+      "options": [
+        "Sidekiq không deserialize được ID kiểu integer",
+        "Job được push lên Redis trước khi transaction commit, nên query của worker chưa thấy row",
+        "Worker mặc định kết nối tới read replica",
+        "`perform_later` chạy job đồng bộ trong môi trường development"
+      ],
+      "explanation": "Redis không biết gì về database transaction đang mở. Lệnh LPUSH xảy ra ngay lập tức, và worker có thể chạy `Order.find` trước `COMMIT`, khi các connection khác chưa thấy row. Hãy enqueue trong `after_commit`, dùng `enqueue_after_transaction_commit`, hoặc `Sidekiq.transactional_push!`."
+    },
+    {
+      "id": "q2",
+      "question": "Puma dùng `RAILS_MAX_THREADS=3`. Sidekiq chạy với concurrency 15 từ cùng image và cùng `database.yml` (pool lấy từ `RAILS_MAX_THREADS`). Chuyện gì xảy ra khi tải cao?",
+      "options": [
+        "Sidekiq tự giảm concurrency cho khớp với pool",
+        "Mỗi thread Sidekiq tự mở một connection riêng không qua pool",
+        "Các thread vượt quá 3 connection trong pool phải chờ và cuối cùng raise `ActiveRecord::ConnectionTimeoutError`",
+        "PostgreSQL từ chối process vì 15 vượt giới hạn của nó"
+      ],
+      "explanation": "Connection pool là theo từng process và có kích thước theo `max_connections`/`pool`. Với 15 thread tranh nhau 3 connection, các thread bị block trong thời gian checkout timeout (mặc định 5 s) rồi raise. Hãy đặt pool của process Sidekiq ít nhất bằng concurrency của nó."
+    },
+    {
+      "id": "q3",
+      "question": "Vì sao Solid Queue dùng `SELECT ... FOR UPDATE SKIP LOCKED` khi worker nhận job?",
+      "options": [
+        "Nó khiến bảng queue chỉ được append",
+        "Nó cho phép nhiều worker cùng xử lý một job để dự phòng",
+        "Nó giúp bảng ready không cần index",
+        "Mỗi worker lock các row nó nhận và bỏ qua row worker khác đã lock, nên các worker không bao giờ nhận trùng job và không phải chờ nhau"
+      ],
+      "explanation": "`FOR UPDATE` lock các row được chọn. `SKIP LOCKED` khiến query bỏ qua những row đã bị transaction khác lock thay vì chờ, nên nhiều worker có thể cùng poll một bảng mà không nhận trùng và không chờ lock."
+    },
+    {
+      "id": "q4",
+      "question": "Phát biểu nào về idempotency của job là đúng?",
+      "options": [
+        "Vì hệ thống job deliver ít nhất một lần, job phải cho cùng kết quả nếu chạy hai lần, ví dụ nhờ state guard cộng idempotency key của nhà cung cấp",
+        "Unique job của Sidekiq Enterprise đảm bảo chạy đúng một lần, nên không cần idempotency",
+        "Idempotency chỉ quan trọng với job được retry tay từ dead set",
+        "Bọc cả job trong một database transaction khiến lời gọi API bên ngoài trở nên idempotent"
+      ],
+      "explanation": "Crash sau side effect, retry và enqueue trùng đều gây chạy lại. Uniqueness lock chỉ là best-effort (TTL hết hạn, failover), và database transaction không thể rollback một lời gọi HTTP tới Stripe. Thiết kế idempotent khiến việc chạy lại trở nên vô hại."
+    },
+    {
+      "id": "q5",
+      "question": "Một Active Job chạy trên adapter Sidekiq khai báo `retry_on Net::ReadTimeout, attempts: 5` và liên tục bị timeout. Mặc định, chuyện gì xảy ra sau lần thử thứ 5 thất bại?",
+      "options": [
+        "Job bị bỏ đi một cách im lặng",
+        "Job chuyển thẳng vào dead set của Sidekiq",
+        "Exception được raise lại lên Sidekiq, và Sidekiq áp dụng chính sách retry của nó (mặc định 25 lần)",
+        "Active Job chuyển job sang một queue chậm hơn"
+      ],
+      "explanation": "Nếu không có block, `retry_on` raise lại khi hết số lần thử, và cơ chế retry của backend tiếp quản. Trên Sidekiq, điều đó nghĩa là thêm tối đa 25 lần retry trong khoảng 20 ngày. Hãy quyết định tầng nào chịu trách nhiệm retry, ví dụ bằng một block hoặc Sidekiq `retry: false`."
+    },
+    {
+      "id": "q6",
+      "question": "Trong Sidekiq open-source, các job đang chạy sẽ ra sao khi process bị kill bằng `kill -9` (hoặc bị OOM kill)?",
+      "options": [
+        "Redis tự động đẩy chúng về lại queue",
+        "Chúng chuyển vào retry set và tăng số lần retry",
+        "Chúng được ghi vào dead set",
+        "Chúng bị mất, vì BRPOP đã lấy chúng khỏi Redis và chúng chỉ còn tồn tại trong bộ nhớ của process"
+      ],
+      "explanation": "Basic fetch lấy job ra khỏi list. Shutdown êm bằng `TERM` sẽ đưa job chưa xong về queue sau timeout, nhưng kill cứng không cho Sidekiq cơ hội làm điều đó. `super_fetch` của Sidekiq Pro giữ một working list cho mỗi process để khôi phục chúng."
+    },
+    {
+      "id": "q7",
+      "question": "Queue `low` chứa job report 10 phút, còn `critical` chứa email reset mật khẩu. Cả hai do một process Sidekiq phục vụ, dùng weighted queue và concurrency 10. Email reset bị trễ vài phút trong đợt cao điểm report. Cách sửa tốt nhất là gì?",
+      "options": [
+        "Đổi trọng số sang thứ tự strict để `critical` luôn được kiểm tra trước",
+        "Chạy `critical` (hoặc `low`) trong process hoặc capsule riêng để job chậm không chiếm hết thread",
+        "Tăng thiết lập `maxmemory` của Redis",
+        "Đổi email reset thành `deliver_now` ngay trong controller"
+      ],
+      "explanation": "Trọng số queue chỉ quyết định một thread *rảnh* lấy job từ queue nào. Khi cả 10 thread bận 10 phút với report, không còn thread rảnh nào nhận `critical`, dù trọng số hay thứ tự ra sao. Tách thread pool (process riêng hoặc capsule của Sidekiq 7+) đảm bảo luôn có năng lực cho việc nhạy cảm với latency."
+    },
+    {
+      "id": "q8",
+      "question": "Metric nào cho bạn biết rõ nhất rằng user đang chịu ảnh hưởng của việc job dồn ứ?",
+      "options": [
+        "Tổng số job được xử lý mỗi ngày",
+        "Số process Sidekiq đang chạy",
+        "Latency của queue: job cũ nhất đang chờ đã nằm trong queue bao lâu",
+        "Lượng bộ nhớ Redis đang dùng"
+      ],
+      "explanation": "Độ sâu mà không kèm thời gian thì mơ hồ: 50k job nhanh có thể được xả trong vài giây. Latency, tức tuổi của job cũ nhất, ứng trực tiếp với \"email trễ bao lâu\", nên hãy alert theo nó cho từng queue so với một mục tiêu."
+    },
+    {
+      "id": "q9",
+      "question": "Vì sao job nên nhận `order.id` thay vì một hash các attribute của order?",
+      "options": [
+        "Không backend nào cho phép hash làm argument của job",
+        "ID được Active Job tự động mã hoá",
+        "Nó cho phép job bỏ qua hoàn toàn việc load record",
+        "Job đọc lại dữ liệu hiện tại lúc chạy thay vì làm việc trên một bản chụp cũ, và payload luôn nhỏ"
+      ],
+      "explanation": "Payload bị đóng băng tại lúc enqueue, và job có thể chạy vài phút hay vài giờ sau, khi record đã thay đổi. Truyền ID (hoặc GlobalID) rồi load lại giúp tránh ghi dữ liệu cũ, đồng thời giữ chi phí bộ nhớ Redis và serialize ở mức thấp."
+    },
+    {
+      "id": "q10",
+      "question": "Bộ nhớ của một process Sidekiq tăng từ 400 MB lên 2.5 GB trong một ngày mà không có leak rõ ràng nào. Thay đổi nào là bước đầu tiên tiêu chuẩn?",
+      "options": [
+        "Tăng concurrency để job xong nhanh hơn",
+        "Chạy Ruby với jemalloc (hoặc đặt MALLOC_ARENA_MAX=2) và cho các job nặng xử lý theo batch bằng `find_each`",
+        "Chuyển toàn bộ job từ Active Job sang native Sidekiq",
+        "Tắt YJIT trên worker"
+      ],
+      "explanation": "Ruby đa luồng trên glibc malloc làm phân mảnh bộ nhớ qua các arena riêng của từng thread. jemalloc (được Dockerfile của Rails 8 preload sẵn) hoặc giới hạn số arena giảm mạnh mức tăng. Load cả collection lớn một lúc là nguyên nhân thường gặp còn lại, và `find_each` xử lý theo batch 1.000."
+    }
+  ]
+}

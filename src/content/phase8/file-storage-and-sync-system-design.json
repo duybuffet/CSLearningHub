@@ -1,0 +1,287 @@
+{
+  "id": "phase8_file-storage-and-sync-system-design",
+  "title": "Design: File Storage & Sync",
+  "phase": 8,
+  "week": 63,
+  "icon": "architecture",
+  "tagline": "Design Dropbox or Google Drive end to end: chunking and dedup, metadata vs blob storage, resumable uploads, a journal-and-cursor sync protocol, conflicts, versions and sharing.",
+  "readTime": "~28 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "\"Design Dropbox\" is one of the most common senior system design questions because it looks like CRUD on files and then turns out to be three hard problems stacked together: moving **large binary data** reliably over bad networks, keeping **metadata** strongly consistent while millions of devices edit it, and telling every device **what changed** without polling the server to death.\n\nThe key move — the one that separates a strong answer from a weak one — is to **split the file into blocks and the system into two planes**. The *data plane* stores immutable, content-addressed blocks in an object store such as S3. The *control plane* stores small, mutable metadata in a sharded relational database: which path maps to which ordered list of block hashes, at which revision, visible to whom. Almost every other feature falls out of that split: dedup (same hash, store once), delta sync (upload only blocks the server lacks), versioning (an old revision is just an old block list), and cheap restores.\n\nThis chapter walks the interview scaffold from the System Design Interview Framework chapter — requirements, estimation, API, data model, high-level design, deep dives, bottlenecks — for a Dropbox/Google Drive style service. The deep dives cover fixed-size vs content-defined chunking, dedup and its privacy trap, presigned and resumable uploads, the journal + cursor sync protocol, conflict handling, versioning, change notification, sharing, and the bandwidth/storage bill. Real-time co-editing of documents (Google Docs style OT/CRDT) is a different problem and is out of scope."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  C[\"Desktop / mobile client<br/>watcher + chunker + local DB\"] -->|\"metadata calls\"| M[\"Metadata service\"]\n  C -->|\"block upload / download<br/>via presigned URLs\"| S3[(\"Object store<br/>content-addressed blocks\")]\n  M --> DB[(\"Metadata DB<br/>sharded by namespace\")]\n  M --> J[\"Change journal<br/>per namespace\"]\n  J --> N[\"Notification service<br/>long poll / WebSocket\"]\n  N -->|\"something changed\"| C",
+      "caption": "The two-plane split that every good answer starts from: small mutable metadata in a sharded database, large immutable blocks in an object store, and a notification channel that only says \"something changed\"."
+    },
+    {
+      "type": "analogy",
+      "title": "The Library With a Card Catalogue",
+      "content": "Picture a huge library where every book has been cut into numbered chapters, and every chapter is filed on a shelf by a fingerprint of its text. If two books share a chapter, the shelf holds it once. The **card catalogue** is the only thing that knows that \"Annual Report v3\" is chapters #9f86, #a1c2 and #77de in that order.\n\nEditing a book means writing one new chapter, shelving it, and replacing one card. Restoring last week's version means pulling last week's card — the chapters are still on the shelves. The librarian at the front desk keeps a **logbook** of every card change, numbered 1, 2, 3…; a reader who was away just says \"I last saw entry 1,000\" and gets entries 1,001 onwards.\n\nThat is the whole design: shelves = blob store, catalogue = metadata DB, logbook = change journal, \"I last saw 1,000\" = sync cursor."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 1 — Requirements",
+      "content": "**Functional (agree on these first):**\n- Upload, download, rename, move, delete files and folders; files up to tens of GB.\n- **Sync**: a change on one device appears on the user's other devices automatically, including after they come back online.\n- **Offline edits** that merge back; a defined behaviour when two devices edit the same file.\n- **Version history** (e.g. 30 days, longer on paid plans) and restore of deleted files.\n- **Sharing**: share a folder with other users (viewer/editor), or a link with an expiry.\n\n**Non-functional:**\n- **Durability above everything** — losing or corrupting a user's file is the one unforgivable bug. Object stores like S3 are designed for 99.999999999% (11 nines) durability; your metadata must be as careful.\n- **Strong consistency for metadata per namespace**: two devices must never disagree for long about what revision is current, and a commit must never point at blocks that do not exist.\n- **Sync latency** of a few seconds for small changes; bandwidth efficiency (do not re-upload a 2 GB file because one byte changed).\n- Availability: reads and sync should survive the loss of a zone; brief write unavailability is better than lost data.\n\n**Out of scope (say so):** real-time co-editing inside a document, full-text search, previews/thumbnails (mention as async workers), and the desktop file-system driver itself."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 2 — Estimation",
+      "content": "Assume **500M registered users, 100M DAU**, average **10 GB** stored per user (most users store far less than their quota).\n- **Logical storage**: 500M × 10 GB = **5 EB**. Cross-user dedup and compression typically save a meaningful fraction, but plan for exabyte scale. This number alone tells you that the blob store must be an object store (or a custom one — Dropbox moved most data off S3 onto its own Magic Pocket system around 2016 for cost).\n- **Write rate**: 100M DAU × 4 file changes/day = 400M commits/day ≈ **4,600 commits/s** average (1 day ≈ 86,400 s). Plan for ~3× at peak (working hours across time zones): ~14k/s.\n- **Ingress**: if the average change uploads 1 MB of *new* blocks after dedup and delta, 400M × 1 MB = 400 TB/day ≈ **37 Gbps** sustained. Without delta sync (re-upload whole files, say 10 MB average), it would be 370 Gbps — which is why chunking is not an optimisation, it is the design.\n- **Metadata**: 500M users × 2,000 files = 10^12 file rows. At ~300 bytes each that is **~300 TB** of metadata before indexes and history. Too big for one database: shard by namespace.\n- **Block index**: 5 EB ÷ 4 MB blocks ≈ 1.25 × 10^12 blocks; at ~64 bytes per index entry (32-byte SHA-256 + location) that is ~80 TB — also sharded, keyed by hash.\n- **Notification connections**: if 50M devices hold an open long poll or WebSocket and one server comfortably holds ~100k–500k idle connections, you need **100–500 notification servers**.\n\nRead/write ratio is closer to balanced than a social feed: every write is followed by reads on N other devices. The heavy traffic is **bytes**, not requests."
+    },
+    {
+      "type": "explanation",
+      "title": "Steps 3–4 — API and Data Model",
+      "content": "**API.** Clients never stream file bytes through your application servers. The metadata API hands out **presigned URLs**; bytes go straight to the object store.\n\n- `POST /v1/uploads` `{ path, size, block_hashes: [...] }` → `{ upload_id, missing: [hash...], urls: { hash: presignedPutUrl } }`. The server answers with only the blocks it does not already have — dedup happens *before* any bytes move.\n- `PUT <presigned URL>` — the client uploads each missing block directly to the object store, in parallel, retrying individual blocks.\n- `POST /v1/commit` `{ upload_id, path, parent_rev, block_hashes }` → `200 { rev, journal_id }` or `409 { current_rev }` on conflict, or `400 { missing }` if a block never arrived.\n- `GET /v1/delta?cursor=...` → `{ entries: [...], cursor, has_more }` — every change after the cursor.\n- `GET /v1/longpoll?cursor=...&timeout=90` → `{ changes: true|false, backoff? }` — a doorbell, never data.\n- `GET /v1/files/{id}?rev=...` → block list + presigned GET URLs; `GET /v1/files/{id}/revisions`; `POST /v1/files/{id}/restore { rev }`.\n- `POST /v1/shares` `{ folder_id, user_or_email, role }`, `POST /v1/links` `{ file_id, expires_at }`.\n\nMention idempotency: `commit` carries the `upload_id`, so a retried commit after a timeout returns the same `rev` instead of creating a second revision.\n\n**Data model.** Two stores with very different shapes:\n\n**Object store (blocks).** Key = `hex(SHA-256(block))`, value = the bytes (compressed, encrypted at rest). Blocks are **immutable**: a key is written once and never changes, which makes caching, replication and CDN delivery trivial.\n\n**Metadata DB (relational, sharded by `ns_id`).** A *namespace* is a user's root folder or a shared folder; all paths inside it live on one shard so a commit is a single-shard transaction.\n- `namespaces(ns_id, latest_journal)` — the per-namespace counter.\n- `file_journal(ns_id, journal_id, path, rev, blocklist, is_deleted, committed_at)` — **append-only** log of every change; primary key `(ns_id, journal_id)`. Sync cursors point into it; version history is read from it.\n- `files(ns_id, path, rev, journal_id)` — the latest state per path (what directory listings and conflict checks read).\n- `blocks(hash, size, storage_key)` — the block index, sharded by hash, separate from namespace shards.\n- `mounts(user_id, ns_id, mount_path, role)` — which namespaces appear where in each user's tree (this is how sharing works).\n\nWhy relational and not a key-value store? Commits need multi-row atomicity (bump counter, compare-and-set the revision, append the journal) and listings need range scans by path prefix. Dropbox ran this on sharded MySQL for years. A wide-column store can work, but you would rebuild those transactions by hand."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  CL[\"Clients\"] --> LB[\"Load balancer / API gateway\"]\n  LB --> MS[\"Metadata service<br/>stateless\"]\n  LB --> NS[\"Notification service<br/>holds open connections\"]\n  MS --> MDB[(\"Metadata DB shards<br/>by ns_id\")]\n  MS --> BI[(\"Block index<br/>by hash\")]\n  MS -->|\"presign\"| OS[(\"Object store\")]\n  CL -->|\"PUT / GET blocks\"| OS\n  MDB -->|\"journal events / CDC\"| Q[\"Event bus\"]\n  Q --> NS\n  Q --> W[\"Async workers<br/>thumbnails, virus scan, search, GC\"]",
+      "caption": "High-level design. Bytes take the short path (client ↔ object store); metadata takes the consistent path (client ↔ metadata service ↔ sharded DB). Everything slow is asynchronous."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 5 — High-Level Design Walkthrough",
+      "content": "**Upload path.** The client's file watcher notices a change, waits a moment for the write to finish (editors often write a file several times), splits the file into blocks and hashes each one. It calls `POST /uploads` with the hash list. The metadata service checks the block index and returns presigned PUT URLs only for the missing blocks. The client uploads them in parallel straight to the object store, then calls `commit` with the parent revision it started from.\n\n**Commit.** In one transaction on the namespace's shard: compare-and-set the revision, verify every referenced block exists, bump the namespace's journal counter, append a journal row, update the `files` row. The commit is the **only** moment the new version becomes visible, so a half-finished upload is never observable.\n\n**Fan-out.** The new journal row is published (from the database's change stream or a transactional outbox) to an event bus. The notification service looks up which devices are subscribed to that namespace and wakes their long polls. Each woken device calls `GET /delta` with its cursor, receives the new entries, downloads only the blocks it lacks, and rebuilds the file locally.\n\n**Async side work** — thumbnails, virus scanning, indexing for search, and garbage collection of unreferenced blocks — hangs off the same event stream and never blocks a commit."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 1 — Chunking: Fixed-Size vs Content-Defined",
+      "content": "Splitting files into blocks buys you parallel and resumable transfer, dedup, and delta sync. *How* you split matters.\n\n**Fixed-size chunking** cuts every N bytes (Dropbox uses 4 MB blocks). It is simple, fast, and works perfectly when edits overwrite bytes in place (databases, VM images, most binary formats). But **insert one byte at the start** of a file and every later boundary shifts by one: every block hash changes and you re-upload the whole file.\n\n**Content-defined chunking (CDC)** cuts where a *rolling hash* over the last few dozen bytes matches a pattern (for example, the low 13 bits are all zero → on average one cut every 8 KB). Because boundaries depend on the content, not the offset, an insertion only changes the chunk it lands in; the next boundary is found at the same content as before and everything after it hashes identically. Rabin fingerprints are the classic rolling hash (the backup tool restic uses them); **Gear hashing / FastCDC** is a newer, much faster variant built on the same idea.\n\nPractical knobs: set a **minimum and maximum** chunk size (so pathological data can't create 1-byte or 1-GB chunks), and pick an average size that balances dedup ratio against metadata overhead — smaller chunks dedup better but multiply index rows and per-request costs. For a sync service, chunks in the 1–8 MB range are typical; backup systems that dedup across snapshots often go smaller.\n\nIn an interview: start with fixed 4 MB blocks (simple, good enough), then say \"if insertions in large files are common, switch to content-defined chunking\" and explain why. That sentence is a senior signal."
+    },
+    {
+      "type": "code_example",
+      "language": "typescript",
+      "label": "Gear-hash CDC vs fixed chunks",
+      "code": "import { createHash } from 'node:crypto';\n\n// Gear-hash content-defined chunking (the core idea behind FastCDC).\n// A boundary is cut where the rolling hash matches a bit mask, so boundaries\n// depend on the bytes themselves, not on their offset in the file.\nconst GEAR = new Uint32Array(256);\nlet seed = 0x2545f491;\nfor (let i = 0; i < 256; i++) {          // deterministic pseudo-random table\n  seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;\n  GEAR[i] = seed >>> 0;\n}\n\nconst MIN = 2 * 1024, MAX = 64 * 1024;   // demo sizes; a sync service would use MBs\nconst MASK = (1 << 13) - 1;              // 13 bits → a cut every ~8 KB after MIN\n\nfunction chunk(data: Buffer): Buffer[] {\n  const out: Buffer[] = [];\n  let start = 0, h = 0;\n  for (let i = 0; i < data.length; i++) {\n    h = ((h << 1) + GEAR[data[i]]) >>> 0;  // old bytes shift out after 32 steps\n    const len = i - start + 1;\n    if ((len >= MIN && (h & MASK) === 0) || len >= MAX) {\n      out.push(data.subarray(start, i + 1));\n      start = i + 1; h = 0;\n    }\n  }\n  if (start < data.length) out.push(data.subarray(start));\n  return out;\n}\n\nfunction fixed(data: Buffer, size = 8 * 1024): Buffer[] {\n  const out: Buffer[] = [];\n  for (let i = 0; i < data.length; i += size) out.push(data.subarray(i, i + size));\n  return out;\n}\n\nconst sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');\n\n// 1 MB of pseudo-random bytes, then the same file with 10 bytes inserted at the front\nconst original = Buffer.alloc(1024 * 1024);\nfor (let i = 0, x = 7; i < original.length; i++) { x = (Math.imul(x, 1103515245) + 12345) >>> 0; original[i] = x >>> 24; }\nconst edited = Buffer.concat([Buffer.from('HELLO-NEW!'), original]);\n\nfor (const [name, fn] of [['fixed', fixed], ['cdc', chunk]] as const) {\n  const before = new Set(fn(original).map(sha));\n  const after = fn(edited).map(sha);\n  const reused = after.filter((h) => before.has(h)).length;\n  console.log(`${name}: ${after.length} chunks, ${reused} reused, ${after.length - reused} to upload`);\n}\n// fixed: 129 chunks, 0 reused, 129 to upload\n// cdc: 90 chunks, 89 reused, 1 to upload",
+      "explanation": "Run it with Node 23+ (`node cdc.ts` strips the types). Inserting 10 bytes at the front of a 1 MB file invalidates **every** fixed-size chunk, because every boundary shifts. With content-defined chunking only the first chunk changes: after the next content-based cut point the chunker is back in step with the original, so 89 of 90 chunk hashes are already on the server and only one chunk is uploaded. The `MIN`/`MAX` guards keep chunk sizes bounded on pathological input (for example a file of all zeros, where the mask may never match)."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 2 — Dedup by Hash, and Its Traps",
+      "content": "Once blocks are named by `SHA-256(content)`, dedup is a lookup: if the block index already has the hash, skip the upload. **Within one user** this saves re-uploads of moved or copied files. **Across users** it saves a lot more (the same installer, PDF or photo stored by millions of people) — and it opens a hole.\n\n**The hash-as-proof trap.** If the server accepts \"I have a block with hash X\" as proof of possession, anyone who learns a hash can claim the file and download it. Dropbox hit exactly this in 2011 (the \"Dropship\" tool shared files by hash list). It also leaks information: a fast \"already have it\" response tells an attacker whether *anyone* has stored a given file. Mitigations: dedup only within a user or team; or for cross-user dedup, still require the client to upload (or prove possession with a challenge over random byte ranges) before linking the block to their account, and keep timing identical either way.\n\n**Encryption interacts with dedup.** If each user's blocks are encrypted with their own key, identical plaintexts produce different ciphertexts and cross-user dedup is impossible. End-to-end encrypted products accept that cost; mainstream sync services encrypt at rest with service-managed keys and dedup underneath.\n\n**Garbage collection.** A block can be deleted only when no revision of any file in any namespace references it — including versions still inside the retention window. Per-block reference counts look simple but drift under retries and partial failures (a lost decrement leaks storage, a double decrement **loses data**). The safer pattern is **mark-and-sweep**: periodically scan live block lists, mark referenced hashes, and delete unmarked blocks only after a grace period longer than any in-flight upload (so a block uploaded but not yet committed is not swept). Losing storage is a cost problem; deleting a live block is an incident."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 3 — Presigned, Multipart and Resumable Uploads",
+      "content": "**Never proxy bytes through app servers.** A presigned URL is a URL to the object store with the bucket, key, method, expiry and a signature computed from your service's credentials. The client can `PUT` exactly that key until the URL expires and nothing else. Your stateless metadata service stays small, and the object store's huge front end absorbs the bandwidth. On S3, SigV4 presigned URLs can be valid for at most 7 days; for uploads, minutes to an hour is the sensible choice. Scope each URL to one content-addressed key, so a leaked URL can only write the bytes that hash to that name (the server should verify the hash after upload, or have the client send a checksum header the store enforces).\n\n**Large single objects.** If you store whole files rather than blocks (common for a simpler \"file hosting\" design), use **multipart upload**: S3 parts are 5 MiB to 5 GiB, at most 10,000 parts per upload, and parts upload in parallel and can be retried individually. A single PUT is capped at 5 GB; as of December 2025 S3's maximum object size is 50 TB. Configure a lifecycle rule to abort incomplete multipart uploads, or orphaned parts silently accumulate cost.\n\n**Resumable uploads** matter on mobile. With block-level uploads you get resumability for free: after a crash the client re-asks `POST /uploads` and the `missing` list shrinks to whatever never arrived. For whole-file protocols, resumable schemes (Google Cloud Storage resumable uploads, the open **tus** protocol) give an upload session URL; the client asks \"how many bytes do you have?\" and continues from that offset.\n\n**Commit only after all blocks are durable.** The metadata commit re-checks that every hash exists. This ordering — data first, then the metadata pointer — is what makes a crash at any point safe: the worst case is an orphan block that GC later removes, never a file that points to missing data."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant C as Client\n  participant M as Metadata service\n  participant S as Object store\n  participant D as Metadata DB\n  C->>M: POST /uploads with path and block hashes\n  M->>D: which hashes are unknown?\n  M-->>C: missing hashes + presigned PUT URLs\n  C->>S: PUT missing blocks in parallel\n  S-->>C: 200 per block\n  C->>M: POST /commit with parent_rev and block list\n  M->>D: CAS rev, verify blocks, append journal\n  D-->>M: committed rev 8, journal 1001\n  M-->>C: 200 rev 8\n  Note over M,D: event published to notify other devices",
+      "caption": "Upload and commit. Dedup happens before any bytes move; the metadata commit is the single atomic step that makes the new revision visible, and it only happens after every block is stored."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 4 — The Sync Protocol: Journal, Cursor and Doorbell",
+      "content": "The question \"how does my laptop learn what changed while it was asleep for three days?\" has one robust answer: **an ordered, per-namespace change journal plus a client-held cursor.**\n\n- Every commit appends a row with a monotonically increasing `journal_id` *within its namespace*. A per-namespace counter (not a global one) keeps commits on one shard and avoids a global sequencer bottleneck.\n- A device's cursor is essentially `{ns_id: last_journal_id}` for each namespace it has mounted, encoded as an opaque string so you can change the format later.\n- `GET /delta?cursor=` returns entries with `journal_id > cursor` in order, a page at a time, plus the new cursor. The client applies each entry, **then** persists the new cursor. If it crashes in between, it replays a few entries — so applying an entry must be **idempotent** (compare the entry's `rev` with the local one and skip if already applied).\n- Only the **latest** entry per path matters for catching up. If a device is far behind, the server can compact: return the current state of changed paths instead of every intermediate revision. If the cursor is older than the journal's retention, return `reset` and the client does a full listing and re-hash.\n\nWhy not timestamps? Clocks on servers differ, many commits share the same millisecond, and \"give me everything after 10:00:00.123\" either misses or duplicates rows. A per-shard sequence number has none of those problems.\n\n**Notification is a doorbell, not a mailbox.** The notification channel only says \"namespace 42 changed\". The client then pulls the delta with its cursor. This keeps notifications tiny, lets you drop or coalesce them freely (a missed doorbell is fixed by the next pull or a periodic safety poll), and keeps exactly one source of truth: the journal. Dropbox's public API exposes exactly this pair: `list_folder/continue` for the delta and `list_folder/longpoll` for the doorbell.\n\n**Delivering the doorbell** — options, from simplest to most capable:\n- **Short polling** every 30–60 s: trivial, but 50M devices × 1 request/min ≈ 830k requests/s of almost always empty answers, and up to a minute of sync latency.\n- **Long polling**: the client sends a request that the server holds open until something changes in the subscribed namespaces or a timeout (30–90 s) passes. Works through every proxy and firewall, is easy to load-balance, and on reconnect the client already has its cursor. Dropbox's desktop client has long used this model.\n- **WebSockets / SSE**: one persistent connection with push in both directions; lower overhead per event, but you must manage connection state, heartbeats and sticky routing.\n- **Mobile push (APNs / FCM)**: phones cannot keep sockets open in the background, so send a silent push (\"namespace changed\") and let the app pull the delta when it wakes.\n\n**Routing a change to the right connections**: the notification service keeps an in-memory map `ns_id → set of connections` on each node and subscribes that node to the namespaces it holds (via a pub/sub layer such as Redis pub/sub, or partitions of the event bus). A commit to namespace 42 publishes one tiny event; only nodes holding a subscriber for 42 receive it.\n\n**Thundering herd**: after a notification-tier restart, millions of clients reconnect and pull deltas at once. Add jittered reconnect delays, have the server send a `backoff` value when overloaded, and keep the delta endpoint cheap (primary-key range scans)."
+    },
+    {
+      "type": "code_concept",
+      "language": "typescript",
+      "label": "Client sync loop (concept)",
+      "code": "// Remote → local: pull the journal from a persisted cursor, then wait on the doorbell\nasync function syncNamespace(ns: string): Promise<never> {\n  let cursor = await localDb.getCursor(ns);             // survives restarts\n  for (;;) {\n    let page;\n    do {\n      page = await api.delta(cursor);                   // { entries, cursor, hasMore, reset }\n      if (page.reset) { cursor = await fullRescan(ns); break; }\n      for (const e of page.entries) await applyIdempotently(e); // skip if local rev >= e.rev\n      cursor = page.cursor;\n      await localDb.saveCursor(ns, cursor);             // AFTER applying → replay-safe\n    } while (page.hasMore);\n\n    // Doorbell: returns early when ns changes, otherwise times out (~90 s)\n    const { backoff } = await api.longpoll(cursor, 90);\n    if (backoff) await sleep(backoff * 1000 + Math.random() * 1000); // jitter\n  }\n}\n\n// Local → remote: upload only missing blocks, then commit against the parent revision\nasync function pushLocalEdit(path: string, parentRev: number): Promise<void> {\n  const blocks = await chunkAndHash(path);              // [{ hash, bytes }]\n  const { uploadId, missing, urls } = await api.startUpload(path, blocks.map((b) => b.hash));\n  await Promise.all(missing.map((h) => putWithRetry(urls[h], blocks.find((b) => b.hash === h)!.bytes)));\n  const res = await api.commit({ uploadId, path, parentRev, hashes: blocks.map((b) => b.hash) });\n  if (res.status === 409) await saveAsConflictedCopy(path); // never overwrite a newer remote rev\n}",
+      "explanation": "Two loops run per namespace. The pull loop is the heart of sync: it persists the cursor only after the entries are applied, so a crash causes replay, and replay is harmless because applying an entry is idempotent. The push loop never sends bytes the server already has and never overwrites someone else's newer revision: a `409` from the compare-and-set turns into a conflicted copy instead of silent data loss. `api`, `localDb` and the helpers stand for the client's HTTP and SQLite layers."
+    },
+    {
+      "type": "code_example",
+      "language": "sql",
+      "label": "Metadata schema, commit and delta (PostgreSQL)",
+      "code": "-- Content-addressed blocks: the blob lives in S3, the row proves it exists\nCREATE TABLE blocks (\n  hash        bytea  PRIMARY KEY,          -- SHA-256 of the block bytes\n  size_bytes  int    NOT NULL,\n  storage_key text   NOT NULL              -- e.g. 'blocks/9f/86/9f86d0...'\n);\n\n-- A namespace = one user's root or one shared folder; the unit of sharding\nCREATE TABLE namespaces (\n  ns_id          bigint PRIMARY KEY,\n  latest_journal bigint NOT NULL DEFAULT 0  -- per-namespace change counter\n);\n\n-- Append-only change log: what sync cursors point into\nCREATE TABLE file_journal (\n  ns_id        bigint  NOT NULL REFERENCES namespaces,\n  journal_id   bigint  NOT NULL,\n  path         text    NOT NULL,\n  rev          bigint  NOT NULL,\n  blocklist    bytea[] NOT NULL,           -- ordered block hashes ('{}' for a delete)\n  is_deleted   boolean NOT NULL DEFAULT false,\n  committed_at timestamptz NOT NULL DEFAULT now(),\n  PRIMARY KEY (ns_id, journal_id)\n);\n\n-- Latest state per path: what list_folder and conflict checks read\nCREATE TABLE files (\n  ns_id      bigint NOT NULL REFERENCES namespaces,\n  path       text   NOT NULL,\n  rev        bigint NOT NULL,\n  journal_id bigint NOT NULL,\n  PRIMARY KEY (ns_id, path)\n);\n\n-- COMMIT: the client edited rev 7 of /docs/plan.md; new blocklist = {\\x01, \\x03}\nBEGIN;\n-- 1. Compare-and-set on the parent revision. 0 rows = someone committed first\n--    → ROLLBACK and answer 409 so the client makes a \"conflicted copy\".\nUPDATE files SET rev = rev + 1\n WHERE ns_id = 42 AND path = '/docs/plan.md' AND rev = 7\nRETURNING rev;                                            -- 8\n-- 2. Every block in the new blocklist must already be stored (else 400 + missing list)\nSELECT count(*) = 2 AS all_blocks_present\n  FROM blocks WHERE hash = ANY ('{\"\\\\x01\",\"\\\\x03\"}'::bytea[]);\n-- 3. Allocate the next journal id (the row lock serializes commits per namespace)\nUPDATE namespaces SET latest_journal = latest_journal + 1\n WHERE ns_id = 42 RETURNING latest_journal;               -- 1001\n-- 4. Append to the log and point the current row at it\nINSERT INTO file_journal (ns_id, journal_id, path, rev, blocklist)\nVALUES (42, 1001, '/docs/plan.md', 8, '{\"\\\\x01\",\"\\\\x03\"}');\nUPDATE files SET journal_id = 1001 WHERE ns_id = 42 AND path = '/docs/plan.md';\nCOMMIT;\n\n-- DELTA: a device whose cursor is (ns 42, journal 1000) asks \"what changed?\"\nSELECT journal_id, path, rev, is_deleted, blocklist\n  FROM file_journal\n WHERE ns_id = 42 AND journal_id > 1000\n ORDER BY journal_id\n LIMIT 500;                                               -- new cursor = last journal_id",
+      "explanation": "The commit is a single-shard transaction because everything is keyed by `ns_id`. The `UPDATE … WHERE rev = 7` is an optimistic compare-and-set: if another device committed rev 8 first, zero rows change and the server returns `409`. The row lock on `namespaces` hands out journal ids in commit order, so a cursor never skips a row that commits later with a smaller id. The delta query is a primary-key range scan — cheap no matter how big the table gets. In production the block-existence check reads the block index (a different shard), which is safe because blocks are immutable and are only garbage-collected after a grace period."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 5 — Conflicts, Offline Edits and Versioning",
+      "content": "**Detecting a conflict** is easy with the revision CAS above: a commit carries `parent_rev`; if the server's current revision differs, someone else got there first. **Resolving** it is a product decision, and you should name the options:\n- **Last-writer-wins** — simplest, and silently destroys one person's work. Acceptable for metadata like \"last opened\", not for file contents.\n- **Conflicted copy** (Dropbox's choice) — keep the server version at the path and save the losing version as `plan (Duy's conflicted copy 2026-11-22).md`. No data is lost; a human merges.\n- **Automatic merge** — three-way merge for text-like formats using the common ancestor (the `parent_rev`), falling back to a conflicted copy when hunks overlap.\n- **Real-time co-editing** (operational transforms or CRDTs) — only for document editors that own the file format. Out of scope for a general file sync service.\n\n**Tricky cases** interviewers like: edit on device A while device B deletes the file (usual answer: the edit wins and the file is resurrected — deleting someone's unsynced work is worse); rename vs edit (track files by a stable `file_id`, not by path, so a rename is a metadata change and the edit still applies); a folder moved while a device is offline (moves are journal entries too, applied in order).\n\n**Versioning** is almost free with content-addressed blocks: every journal row *is* a version — a block list. Restoring rev 5 means committing a new rev whose block list equals rev 5's; no bytes are copied. Retention (e.g. 30 or 180 days) is enforced by trimming journal history, after which GC may reclaim blocks no remaining version references. Deleted files are just journal entries with `is_deleted = true`, which is why \"restore deleted file\" works."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "stateDiagram-v2\n  [*] --> Synced\n  Synced --> LocallyModified: user edits file\n  LocallyModified --> Uploading: debounce done, blocks hashed\n  Uploading --> Synced: commit 200 with new rev\n  Uploading --> Conflict: commit 409, remote rev is newer\n  Conflict --> Synced: save conflicted copy, apply remote rev\n  Synced --> Downloading: delta shows newer remote rev\n  Downloading --> Synced: missing blocks fetched, file rebuilt\n  Uploading --> Uploading: network error, retry missing blocks",
+      "caption": "A file's lifecycle on a client. The only way out of \"uploading\" into \"synced\" is a successful compare-and-set commit; a lost race goes to \"conflict\", which never discards either version."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 6 — Sharing and Permissions",
+      "content": "Model a shared folder as **its own namespace** that is *mounted* into each member's tree (`mounts(user_id, ns_id, mount_path, role)`). Consequences you should state:\n- Permission checks happen once at the namespace boundary: \"does this user have a mount of `ns_id` with role ≥ editor?\" — not per file.\n- A commit inside the shared folder appends to the shared namespace's journal, and every member's device that mounts it is notified. Each device's cursor holds one position per mounted namespace.\n- Moving a file **between** namespaces (from your private root into a team folder) is a cross-shard operation: implement it as copy-into-destination (block lists only, no bytes) plus delete-from-source, with an idempotent move id, rather than a distributed transaction.\n- **Links**: a share link is a random, unguessable token (128 bits) mapped to `(file_id or ns_id, role, expires_at, password_hash?)`. Downloads through a link get **short-lived presigned GET URLs** (minutes), so revoking the link takes effect quickly, and the long-lived token never touches the object store.\n- **Revocation** removes the mount; the device's next delta call returns a \"namespace unmounted\" entry and the client deletes its local copy.\n\nLarge team folders are the hot spots: a namespace with 50,000 members turns one commit into 50,000 notifications. Coalesce notifications per namespace (at most one doorbell per device per second) and let devices pull."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 7 — Bandwidth and Cost",
+      "content": "At exabyte scale the architecture is driven by the bill:\n- **Transfer less**: block-level delta sync, dedup before upload, compression of compressible blocks (skip already-compressed formats like JPEG and ZIP), and **LAN sync** (devices on the same network fetch blocks from each other — Dropbox shipped this to save both its egress and customers' internet links).\n- **Store less per byte**: replication of every block 3× costs 200% overhead; **erasure coding** (for example 6 data + 3 parity fragments) tolerates losing several fragments with ~50% overhead. Object stores do this internally; if you build your own storage, it is the main lever.\n- **Tier by age**: most blocks are rarely read after a few weeks. Lifecycle rules move cold blocks to infrequent-access or archive tiers (cheaper storage, more expensive and slower retrieval). Old versions are perfect candidates.\n- **Egress is often the expensive line**: cloud providers charge for data leaving their network, so downloads, shared-link traffic and viral public files deserve a CDN in front of the immutable block URLs (immutable keys cache perfectly).\n- **Small files** have a fixed per-object cost (requests, metadata). Pack many tiny blocks into larger container objects in the storage layer and keep an index of offsets.\n\nMake the cost point concrete in an interview: \"5 EB in a standard object storage tier at a list price of roughly $20 per TB per month would be about $100M a month before discounts — so dedup ratio, tiering and eventually owning the storage layer are first-order design decisions.\""
+    },
+    {
+      "type": "explanation",
+      "title": "Step 7 — Bottlenecks, Failure Modes and Common Mistakes",
+      "content": "- **Hot namespace**: all commits in one namespace serialize on its counter row. A giant team folder can saturate one shard. Mitigations: keep transactions tiny, split very large shared trees into sub-namespaces, and move side work (thumbnails, search indexing) off the commit path.\n- **Metadata DB growth**: the journal grows forever. Partition it by time, compact old history beyond the retention window, and keep the `files` table (current state) small and hot.\n- **Block index lookups** on every upload: cache recent hashes; a Bloom filter per shard can answer \"definitely not present\" without a disk read.\n- **Object store throttling**: per-prefix request-rate limits exist on S3 (thousands of requests per second per prefix), so spread keys by hash prefix — content-addressed names do this naturally.\n- **Clients misbehaving**: a buggy client in a loop re-committing the same file, or a sync storm after a bad release. Rate-limit per device and per namespace (see the Rate Limiting chapter), and make every endpoint idempotent.\n- **Correctness monitoring**: run a background **integrity checker** that samples files, re-reads their blocks, and verifies the hashes. Silent corruption is the failure that matters most and announces itself least.\n- **Disaster recovery**: metadata is small enough to back up continuously (point-in-time recovery); blocks are replicated across zones or regions by the object store. Test restores, not just backups.\n\n**Common mistakes to avoid:**\n- Streaming file bytes through the API servers instead of presigned URLs — your app tier becomes a bandwidth bottleneck and a memory hazard.\n- Storing whole files and re-uploading them on every change; no chunking, so no delta sync, dedup or resumability.\n- Using timestamps instead of per-namespace sequence numbers for \"what changed since\", which loses or duplicates changes.\n- Pushing full change data through WebSockets as the source of truth — a dropped message means a device is silently out of sync. Use a doorbell plus a pull from the journal.\n- Committing metadata before all blocks are stored, so a crash leaves a file pointing at missing data.\n- Last-writer-wins for file content: it silently destroys work. Say \"conflicted copy\" and why.\n- Treating \"the client has the hash\" as proof of possession in cross-user dedup.\n- Reference-count GC without a grace period — the one bug class here that deletes customer data."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "**Typical prompts:** \"Design Dropbox / Google Drive / iCloud Drive.\" \"Design a file upload service for 10 GB files on mobile networks.\" Follow-ups: \"Two devices edit the same file offline — what happens?\", \"How does a device learn about changes?\", \"How would you save storage?\", \"How do you share a folder with 10,000 people?\"\n\n**A strong 45-minute shape:** 5 min requirements (call out durability and sync), 5 min estimation (storage in EB, ingress in Gbps, metadata too big for one DB), 5 min API (presigned URLs, commit with `parent_rev`, delta with cursor), 10 min high-level design (two planes, journal, notification), 15 min deep dives the interviewer picks, 5 min bottlenecks.\n\n**What a mid-level answer says:** files go to S3, metadata in a database, upload through presigned URLs, split into chunks so uploads resume, WebSocket notifications, keep old versions.\n\n**What a senior answer adds:**\n- Content-addressed blocks → dedup, delta sync and versioning are one mechanism, not three features; CDC vs fixed-size chunking and when each wins.\n- Commit ordering: data first, metadata pointer last, compare-and-set on revision → no torn files, defined conflicts.\n- Journal + cursor per namespace, notifications as doorbells, idempotent apply and cursor-after-apply — the reasoning for why sync converges after any crash.\n- Namespaces as the unit of sharding *and* sharing; cross-namespace moves avoided as distributed transactions.\n- Security and cost: the hash-as-proof attack, short-lived presigned URLs, GC grace periods, erasure coding and tiering, egress.\n\n**Sample sound bite:** \"I'd treat the blob store as an immutable, content-addressed key-value store and put all the hard consistency into a small metadata transaction per namespace. Sync is then just reading a per-namespace log from a cursor — the notification only tells you when to read.\""
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "content": "**Durability bugs hide in background jobs, not in the upload path.** Most real data-loss incidents in storage systems come from garbage collection, migrations and retention jobs deleting something still referenced. Whatever design you present, say how GC decides a block is dead (mark-and-sweep over all live versions, plus a grace period longer than any in-flight upload) and that deletion is soft first (quarantine, then hard delete days later)."
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "content": "**Numbers to have ready:** 4 MB fixed blocks (Dropbox); S3 multipart parts 5 MiB–5 GiB, at most 10,000 parts, single PUT ≤ 5 GB, objects up to 50 TB (since Dec 2025); SigV4 presigned URLs valid ≤ 7 days; object-store durability designed for 11 nines; 1 PB/day ≈ 93 Gbps; replication 3× = 200% overhead vs erasure coding ~50%."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Two planes**: immutable, content-addressed blocks in an object store; small, strongly consistent metadata (path → ordered block hashes, rev) in a database sharded by namespace.",
+        "**Chunking is the design, not an optimisation**: it gives parallel and resumable transfer, dedup and delta sync. Fixed 4 MB blocks are simple; content-defined chunking survives insertions.",
+        "**Dedup by SHA-256** before any bytes move — but never accept a hash as proof of possession across users, and remember per-user encryption disables cross-user dedup.",
+        "**Bytes bypass app servers** via short-lived presigned URLs; large objects use multipart (S3: 5 MiB–5 GiB parts, ≤ 10,000 parts); block uploads are resumable by asking \"which blocks are missing?\".",
+        "**Commit last**: verify all blocks exist, compare-and-set `parent_rev`, append a journal row, all in one single-shard transaction — a crash can leave orphans, never a broken file.",
+        "**Sync = per-namespace journal + client cursor**; persist the cursor after applying entries and make apply idempotent. Notifications (long poll, WebSocket, mobile push) are only a doorbell.",
+        "**Conflicts**: detect with revision CAS; resolve with conflicted copies (or merge for text), never silent last-writer-wins for content.",
+        "**Versioning is nearly free** (a version is an old block list); retention plus mark-and-sweep GC with a grace period reclaims space safely.",
+        "**Sharing** = a shared folder is its own namespace mounted into members' trees; links are random tokens that mint short-lived download URLs.",
+        "**Cost levers at EB scale**: dedup ratio, compression, erasure coding over replication, cold tiers, CDN for egress, packing small files."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "A user inserts one paragraph near the start of a 500 MB file that the service stores as fixed 4 MB blocks. What is the main problem, and what fixes it?",
+      "type": "mcq",
+      "options": [
+        "Nothing changes, because block hashes ignore position",
+        "The file needs a new namespace, which a shared folder fixes",
+        "Every block boundary after the insertion shifts, so almost all block hashes change; content-defined chunking fixes it",
+        "Only the last block changes; resumable uploads fix it"
+      ],
+      "correct": 2,
+      "explanation": "With fixed-size chunking, boundaries are at fixed offsets, so inserting bytes shifts every later boundary and changes every later block hash — the client re-uploads almost the whole file. Content-defined chunking places boundaries based on content (a rolling hash), so only the chunk containing the insertion changes."
+    },
+    {
+      "id": "q2",
+      "question": "Why should the client upload file bytes to the object store with presigned URLs instead of sending them through the application servers?",
+      "type": "mcq",
+      "options": [
+        "Presigned URLs encrypt the data end to end",
+        "App servers stay small and stateless, and the object store's front end absorbs the bandwidth, while each URL grants only one scoped, expiring operation",
+        "Object stores reject uploads that do not use presigned URLs",
+        "Presigned URLs remove the need for a metadata database"
+      ],
+      "correct": 1,
+      "explanation": "Proxying gigabytes through app servers makes them a bandwidth and memory bottleneck. A presigned URL is signed with the service's credentials and authorizes exactly one method on one key until it expires, so the client talks to the object store directly. It is not an encryption mechanism and does not replace metadata."
+    },
+    {
+      "id": "q3",
+      "question": "In the commit transaction, what does `UPDATE files SET rev = rev + 1 WHERE ns_id = 42 AND path = '/docs/plan.md' AND rev = 7` returning zero rows mean?",
+      "type": "mcq",
+      "options": [
+        "The file does not exist, so the server should create it",
+        "The blocks have not finished uploading",
+        "The database is overloaded and the client should retry the same commit immediately",
+        "Another device committed a newer revision first, so this commit is a conflict (409)"
+      ],
+      "correct": 3,
+      "explanation": "The `rev = 7` condition is an optimistic compare-and-set on the parent revision the client edited. Zero rows updated means the current revision is no longer 7 — someone else committed first — so the server rejects with 409 and the client creates a conflicted copy instead of overwriting."
+    },
+    {
+      "id": "q4",
+      "question": "A laptop was offline for three days. What is the most robust way for it to catch up?",
+      "type": "mcq",
+      "options": [
+        "Send its per-namespace cursor and read journal entries with a higher journal id, page by page, then persist the new cursor",
+        "Ask for all files modified after its last-sync timestamp",
+        "Wait for the WebSocket server to replay the notifications it missed",
+        "Re-download every file in the account"
+      ],
+      "correct": 0,
+      "explanation": "A per-namespace, monotonically increasing journal id plus a client-held cursor gives an exact, gap-free \"what changed since\". Timestamps lose or duplicate changes because of clock differences and ties. Notifications are only a doorbell and are not stored for replay. A full re-download is the fallback only when the cursor is older than the journal's retention."
+    },
+    {
+      "id": "q5",
+      "question": "Why is the notification channel designed to carry only \"namespace X changed\" rather than the changed file data?",
+      "type": "mcq",
+      "options": [
+        "WebSockets cannot carry binary data",
+        "Long polling cannot return a response body",
+        "The journal stays the single source of truth, so a dropped or coalesced notification is harmless — the next delta pull from the cursor fixes it",
+        "It prevents the client from needing a cursor"
+      ],
+      "correct": 2,
+      "explanation": "If notifications carried the data, a single dropped message would leave a device silently out of sync. As a doorbell, notifications can be dropped, batched or coalesced; the device always pulls from the journal using its cursor, which is ordered and complete."
+    },
+    {
+      "id": "q6",
+      "question": "What is the security risk of cross-user dedup where the server skips the upload whenever it already has a block with the claimed hash?",
+      "type": "mcq",
+      "options": [
+        "SHA-256 collisions let attackers overwrite other users' blocks",
+        "Anyone who knows a file's hashes can claim and download it, and the fast \"already stored\" response leaks whether someone has that file",
+        "Dedup forces all users to share one encryption key",
+        "It makes resumable uploads impossible"
+      ],
+      "correct": 1,
+      "explanation": "If the hash alone proves possession, a list of hashes becomes a way to obtain the file (Dropbox's 2011 \"Dropship\" issue), and response timing reveals whether a file exists anywhere. Mitigations: dedup only within a user or team, or require upload or a proof-of-possession challenge before linking a block. Practical SHA-256 collisions are not the issue."
+    },
+    {
+      "id": "q7",
+      "question": "A sync service garbage-collects blocks. Which approach is safest?",
+      "type": "mcq",
+      "options": [
+        "Delete a block as soon as its reference count reaches zero",
+        "Delete blocks older than 30 days",
+        "Delete any block not referenced by the current revision of any file",
+        "Mark all blocks referenced by any retained version, then sweep unmarked blocks only after a grace period longer than any in-flight upload"
+      ],
+      "correct": 3,
+      "explanation": "Reference counts drift under retries and partial failures, and a double decrement deletes live data. Deleting by age or by \"current revision only\" breaks version history and in-flight uploads. Mark-and-sweep over all retained versions with a grace period (and soft delete first) only risks keeping garbage a little longer."
+    },
+    {
+      "id": "q8",
+      "question": "How should a shared folder be modelled so that permission checks and change notifications stay simple?",
+      "type": "mcq",
+      "options": [
+        "As its own namespace with its own journal, mounted into each member's tree, with the role checked at the namespace boundary",
+        "As a copy of the folder in every member's namespace, kept in sync by a background job",
+        "As per-file ACL rows checked on every block download",
+        "As a public link that every member bookmarks"
+      ],
+      "correct": 0,
+      "explanation": "Making the shared folder a separate namespace means one journal for all members, one permission check per mount, and one shard per commit. Copying into every member's namespace multiplies writes and creates consistency problems; per-file ACLs on every block make the hot path slow."
+    },
+    {
+      "id": "q9",
+      "question": "Your estimate is 400M commits per day, each adding 1 MB of new block data. Roughly what sustained ingress bandwidth is that?",
+      "type": "mcq",
+      "options": [
+        "~3.7 Gbps",
+        "~37 Gbps",
+        "~370 Gbps",
+        "~4.6 Gbps"
+      ],
+      "correct": 1,
+      "explanation": "400M × 1 MB = 400 TB/day. 400 × 10^12 bytes × 8 bits ÷ 86,400 s ≈ 3.7 × 10^10 bits/s ≈ 37 Gbps. (4,600 is the commits per second, not Gbps; 370 Gbps would be the figure with 10 MB per commit, i.e. without delta sync.)"
+    },
+    {
+      "id": "q10",
+      "question": "Device A edits a file offline while device B deletes the same file. A syncs later. Which outcome do most file sync services choose, and why?",
+      "type": "mcq",
+      "options": [
+        "The delete wins, because it happened first",
+        "The edit is discarded, because deletes are final",
+        "The edit wins and the file is restored with the new content, because losing unsynced work is worse than resurrecting a deleted file",
+        "The server refuses both changes until a human decides"
+      ],
+      "correct": 2,
+      "explanation": "Deleting someone's unsynced work is the worse failure, so services typically let the edit resurrect the file (and the delete remains visible in history). Last-writer-wins or delete-wins silently loses data; blocking both changes leaves the user stuck."
+    }
+  ]
+}

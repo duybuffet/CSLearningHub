@@ -1,0 +1,242 @@
+{
+  "sourceHash": "076f411f602d",
+  "title": "Thiết kế: Dịch vụ tìm quanh đây (Proximity Service)",
+  "tagline": "Thiết kế tính năng \"tìm quanh đây\" cho địa điểm và cho tài xế đang di chuyển: độ chính xác và ô lân cận của geohash, quadtree, ô S2 và H3, PostGIS và Redis GEO, pipeline vị trí nặng về ghi và ghép chuyến.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "\"Tìm quán cà phê trong bán kính 1 km\" và \"tìm tài xế rảnh gần nhất\" nghe như cùng một query, và cả hai đều bắt đầu từ cùng một nhận xét: **index thông thường của database là một chiều, còn vị trí là hai chiều**. Một B-tree trên vĩ độ tìm ra một dải ngang mỏng quanh hành tinh, một B-tree trên kinh độ tìm ra một dải dọc, và phần giao của chúng là ô vuông nhỏ bạn cần — sau khi đã quét hai dải khổng lồ. Mọi thiết kế geospatial đều là một cách ánh xạ không gian 2 chiều lên các key mà database có thể range-scan, hoặc lên một cây có thể tìm kiếm theo không gian.\n\nNhưng hai sản phẩm này có workload ngược nhau, và interview thực chất là để xem bạn có nhận ra điều đó không:\n- **Địa điểm quanh đây** (Yelp, tìm kiếm trên Google Maps): hàng trăm triệu địa điểm hiếm khi di chuyển, được tìm hàng nghìn lần mỗi giây. **Nặng về đọc, gần như tĩnh.** Toàn bộ geo index vừa trong RAM — hãy replicate và cache nó.\n- **Tài xế quanh đây** (Uber, Grab): vài triệu xe báo vị trí mỗi vài giây. **Nặng về ghi và ngắn hạn.** Phần khó là hấp thụ hàng trăm nghìn lượt cập nhật vị trí mỗi giây và ghép một khách với một tài xế mà không giao một tài xế cho hai chuyến.\n\nChương này đi qua khung interview cho cả hai. Các deep dive gồm geohash (bảng độ chính xác, ô lân cận, vấn đề ở biên), quadtree, ô S2 của Google và H3 của Uber, các lựa chọn có sẵn (PostGIS, Redis GEO, Elasticsearch), pipeline vị trí tài xế, ghép chuyến, và caching."
+    },
+    {
+      "type": "analogy",
+      "title": "Mã bưu chính và tuyến giao thư",
+      "content": "Bưu điện không lục cả nước để giao một lá thư. Họ chia đất thành vùng, vùng thành quận, quận thành phố — một mã bưu chính như `70000` → `70010` → `70010-123` là một đường đi xuống cây phân cấp đó, và **chung tiền tố nghĩa là \"gần nhau\"**. Để tìm mọi cửa hàng gần bạn, bưu điện tra quận của bạn và các quận giáp ranh, rồi đi qua vài con phố đó và đo khoảng cách chính xác.\n\nCó hai cái bẫy. Thứ nhất, hai ngôi nhà đối diện nhau qua ranh giới quận có mã bưu chính khác nhau, dù chỉ cách nhau 20 mét — nên bạn luôn phải xem cả **các quận lân cận**. Thứ hai, có quận chật kín cửa hàng (trung tâm thành phố) và có quận là đồng không; một lưới cố định lãng phí công sức ở cả hai nơi, đó là lý do một số hệ thống dùng những quận **tự chia nhỏ khi quá đông** (quadtree).\n\nTài xế giao hàng là bài toán còn lại: bưu điện không in lại bản đồ mỗi khi một chiếc xe di chuyển. Họ giữ một bảng trắng trực tiếp ghi \"xe nào đang ở quận nào lúc này\" và xóa các mục đã cũ."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 1 — Requirements",
+      "content": "Làm rõ bạn đang thiết kế sản phẩm nào; nhiều interviewer muốn bàn cả hai nửa.\n\n**Địa điểm quanh đây (chức năng):** tìm địa điểm theo vị trí + bán kính (hoặc \"trong khung bản đồ này\"), có bộ lọc category tùy chọn và xếp hạng (khoảng cách, rating, đang mở cửa); xem chi tiết địa điểm; chủ địa điểm thêm và cập nhật thông tin.\n**Tài xế quanh đây (chức năng):** tài xế stream vị trí của họ; khách thấy xe quanh mình trên bản đồ; một yêu cầu đặt xe được **ghép** với một tài xế rảnh gần đó, người chấp nhận trong vài giây.\n\n**Phi chức năng:**\n- Địa điểm: p99 latency tìm kiếm dưới ~100–200 ms; availability cao; cập nhật địa điểm có thể mất vài phút hoặc thậm chí tới hôm sau mới hiện (nói rõ ra — đây là một sự đơn giản hóa rất lớn).\n- Tài xế: vị trí mới trong vòng vài giây; ghép chuyến trong vài giây; **một tài xế không bao giờ được giao cho hai chuyến**; dữ liệu vị trí là nhạy cảm, nên thời gian lưu và quyền truy cập bị giới hạn.\n- Scale toàn cầu; các thành phố đông đúc (TP.HCM giờ cao điểm, Manhattan) không được làm quá tải từng shard riêng lẻ.\n\n**Ngoài phạm vi:** render bản đồ, chỉ đường từng chặng, tính giá — dù việc ghép chuyến phụ thuộc vào một ETA service, thứ bạn coi là một dependency."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 2 — Estimation",
+      "content": "**Địa điểm:**\n- 200M địa điểm toàn cầu; 100M DAU × 5 lượt tìm/ngày = 500M lượt tìm/ngày ≈ **5,800 QPS** trung bình (÷ 86,400), ~**17k QPS** lúc cao điểm.\n- Bản ghi địa điểm ~1 KB mỗi cái → ~200 GB trong database chính.\n- **Geo index** chỉ cần `(place_id, lat, lng, cell)` ≈ 32 byte → 200M × 32 B ≈ **6.4 GB**. Vừa RAM của một máy. **Index không cần shard; nó cần replicate** để có throughput đọc và availability. Chỉ một phép tính này đã thay đổi toàn bộ thiết kế, và là một tín hiệu senior mạnh.\n- Ghi: có lẽ 100k thay đổi địa điểm/ngày ≈ 1/s — không đáng kể.\n\n**Tài xế:**\n- 2M tài xế online lúc cao điểm toàn cầu, mỗi người gửi vị trí mỗi **4 s** → **500k cập nhật vị trí/s**.\n- Mỗi cập nhật ~100 byte → 50 MB/s, ~4.3 TB/ngày nếu giữ lịch sử (bạn sẽ giữ, cho model ETA, tranh chấp và an toàn — trong một log, không phải trong database).\n- Trạng thái hiện tại: 2M tài xế × ~100–200 B ≈ dưới 1 GB. **Bộ nhớ không phải vấn đề; số thao tác mỗi giây mới là.** Với khoảng 100k+ thao tác đơn giản/s trên mỗi Redis primary và 2–3 thao tác cho mỗi cập nhật, bạn cần cỡ 10–30 shard.\n- Chuyến đi: 30M/ngày ≈ 350 lần ghép/s trung bình — nhỏ so với dòng vị trí.\n\nTỉ lệ đọc/ghi: địa điểm ~6,000 : 1; kho vị trí tài xế thì ngược lại, ~1,000 lần ghi cho mỗi lần ghép."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 3–4 — API và data model",
+      "content": "**API địa điểm:**\n- `GET /v1/places/search?lat=10.7725&lng=106.698&radius_m=1000&category=cafe&limit=20&page_token=…` → `{ places: [{ id, name, lat, lng, distance_m, rating }], next_page_token }`. Giới hạn bán kính (ví dụ 50 km) và kích thước trang.\n- `GET /v1/places/{id}`; `POST/PATCH /v1/places` cho chủ địa điểm (được index bất đồng bộ).\n\n**API tài xế:**\n- Cập nhật vị trí qua một kết nối lâu dài (WebSocket, gRPC stream hoặc MQTT) thay vì một HTTPS request mỗi 4 giây: `{ driver_id, lat, lng, heading, speed, accuracy_m, ts, seq }`. Client gom lô khi mạng yếu; server bỏ các cập nhật có `seq` cũ hơn.\n- `POST /v1/rides { pickup, dropoff }` → `202 { ride_id }`, sau đó push cập nhật (`driver_assigned`, `driver_location`) cho khách.\n\n**Data model — địa điểm:**\n- `places(id, name, category, lat, lng, geohash6, rating, hours, …)` trong một relational DB, có index trên `geohash6` (hoặc một cột `geography` của PostGIS với GiST index).\n- Tùy chọn một bảng `geo_index(cell, place_id)` riêng hoặc một cấu trúc trong bộ nhớ: mỗi địa điểm một dòng cho mỗi cell — rẻ để dựng lại hằng đêm từ nguồn sự thật.\n\n**Data model — tài xế:**\n- Kho trong bộ nhớ (Redis), shard theo thành phố/khu vực: một geo set chứa các tài xế **rảnh** cho mỗi thành phố (`drivers:{city}:available`), một hash cho mỗi tài xế (`status, ride_id, last_seen`), và một sorted set các timestamp last-seen để loại tài xế đã cũ.\n- Một log chỉ append (Kafka) cho mọi cập nhật vị trí → các stream processor (ETA, surge pricing, chống gian lận) và cold storage.\n- Chuyến đi và việc giao chuyến nằm trong một database transactional bền vững — nơi bất biến \"một tài xế, một chuyến\" cuối cùng được ghi lại."
+    },
+    {
+      "type": "diagram",
+      "caption": "High-level design. Đường địa điểm chỉ đọc và cache được; đường tài xế là một dòng tốc độ cao đi vào kho geo trong bộ nhớ cộng một log; việc ghép chuyến nối hai thế giới đó lại vào lúc đặt xe."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 5 — Đi qua high-level design",
+      "content": "**Tìm địa điểm.** Search service chuyển `(lat, lng, radius)` thành một tập cell (geohash, lá quadtree hoặc cell S2/H3), lấy id địa điểm ứng viên cho các cell đó từ cache hoặc index trong bộ nhớ, tải chi tiết của các ứng viên, lọc theo khoảng cách **chính xác** và category, xếp hạng, rồi trả về một trang. Chỉnh sửa địa điểm đi vào places DB; một indexer dựng lại hoặc vá geo index một cách bất đồng bộ (vài phút tới một ngày sau là chấp nhận được — thống nhất điều này từ đầu).\n\n**Vị trí tài xế.** App tài xế giữ một kết nối lâu dài tới location gateway. Mỗi cập nhật được append vào Kafka (bền vững, phát lại được) và áp dụng vào kho geo trong bộ nhớ của thành phố tài xế đang ở: di chuyển tài xế trong geo set \"available\" và làm mới `last_seen`. Một sweeper loại các tài xế không xuất hiện trong ~30 giây, để một chiếc điện thoại mất sóng thôi không nhận đề nghị chuyến.\n\n**Ghép chuyến.** Một yêu cầu đặt xe đi tới matching service của thành phố đó. Nó tìm trong tập available quanh điểm đón với bán kính mở rộng dần, xếp hạng ứng viên theo **ETA trên mạng đường** (không phải khoảng cách đường chim bay), **giữ chỗ (reserve) một cách atomic** một tài xế, và gửi cho tài xế đó một đề nghị có timeout. Khi chấp nhận, việc giao chuyến được commit vào rides DB; khi từ chối hoặc hết giờ, chỗ giữ được nhả ra và thử ứng viên kế tiếp.\n\n**Hiển thị xe quanh đây cho khách** là cùng query theo bán kính đó ở độ chính xác và tần suất thấp hơn, phục vụ từ cùng kho — và nó có thể hơi cũ và gần đúng."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 1 — Geohash: độ chính xác, ô lân cận và vấn đề ở biên",
+      "content": "**Cách hoạt động.** Chia đôi khoảng kinh độ, ghi 1 bit (nửa đông hay nửa tây); chia đôi khoảng vĩ độ, ghi 1 bit; luân phiên như vậy. Việc đan xen các bit vẽ ra một đường cong Z-order (Morton) phủ lên bản đồ. Cứ 5 bit thành một ký tự base-32. Kết quả là một chuỗi mà **tiền tố chung càng dài thì ô chung càng nhỏ**, nên \"mọi địa điểm trong cell `w3gv2`\" là khoảng tiền tố index được `geohash LIKE 'w3gv2%'` — một range scan B-tree bình thường.\n\n**Bảng độ chính xác** (kích thước cell ở xích đạo; chiều đông–tây co lại theo vĩ độ):\n\n| Độ dài | Kích thước cell (xấp xỉ) |\n|---|---|\n| 4 | 39.1 km × 19.5 km |\n| 5 | 4.89 km × 4.89 km |\n| 6 | 1.22 km × 0.61 km |\n| 7 | 153 m × 153 m |\n| 8 | 38.2 m × 19.1 m |\n| 9 | 4.77 m × 4.77 m |\n\n**Chọn độ chính xác.** Chọn geohash dài nhất mà cell vẫn lớn ít nhất bằng bán kính tìm kiếm, để khối 3 × 3 cell quanh user phủ hết vòng tròn: bán kính ≤ 0.5 km → độ dài 6; tới ~4 km → độ dài 5; tới ~19 km → độ dài 4. Lưu nhiều độ chính xác cho mỗi địa điểm (hoặc chỉ lưu bản dài nhất và dùng tiền tố).\n\n**Vấn đề ở biên.** Hai địa điểm cách nhau 20 m có thể nằm hai bên một ranh giới cell và **không chung tiền tố nào** — ở kinh tuyến gốc hay xích đạo, ngay bit đầu tiên đã khác. Nên \"cùng tiền tố\" không phải là \"ở gần\". Cách sửa luôn như nhau: tìm trong cell của user **và 8 cell lân cận**, rồi lọc ứng viên theo **khoảng cách chính xác** (haversine). Việc khớp cell chỉ là một bộ lọc sơ bộ rẻ tiền.\n\n**Không đủ kết quả?** Bỏ đi một ký tự (mỗi bước làm diện tích cell lớn lên ~32×) và tìm lại — hoặc mở rộng từng vòng một. **Quá nhiều?** Ở khu vực đông đúc, bán kính 1 km có thể chứa 5,000 địa điểm; hãy xếp hạng, giới hạn và phân trang thay vì trả về tất cả.\n\nĐiểm yếu của geohash là cell cố định: cùng một độ chính xác là quá thô ở trung tâm Tokyo và mịn một cách lãng phí ở sa mạc Sahara. Điều đó dẫn tới các cấu trúc thích ứng."
+    },
+    {
+      "type": "diagram",
+      "caption": "Vòng lặp tìm kiếm chung cho geohash, S2 và H3: một lần tra cell rẻ tiền cho ra ứng viên, kiểm tra khoảng cách chính xác loại bỏ false positive, và bán kính chỉ nới rộng khi có quá ít kết quả."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Chạy bằng Node 23+ (`node geohash.ts`). Encoder tái tạo đúng test vector chuẩn `u4pruydqqvj`. Demo đặt hai điểm cách nhau 21 m ở hai bên kinh tuyến Greenwich: geohash 6 ký tự của chúng (`gcpuzg` và `u10hb5`) không chung nổi ký tự đầu tiên, nên chỉ tìm theo tiền tố thì sẽ không bao giờ thấy điểm này từ điểm kia. Thêm 8 cell lân cận là tìm thấy; sau đó kiểm tra haversine loại bỏ các ứng viên ở góc khối 3 × 3 nằm ngoài bán kính thật.",
+      "label": "Geohash encode, ô lân cận và lọc theo khoảng cách"
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 2 — Quadtree: cell thích ứng theo mật độ",
+      "content": "**Quadtree** chia đệ quy một vùng vuông thành bốn con mỗi khi nó chứa quá một ngưỡng (ví dụ 100 địa điểm). Khu trung tâm đông đúc thành nhiều lá tí hon; đại dương vẫn là một lá khổng lồ. Một query theo bán kính đi xuống cây, chỉ ghé các node có khung giao với vòng tròn tìm kiếm, rồi lọc điểm theo khoảng cách chính xác. Một query **k-nearest** (\"20 điểm gần nhất, dù xa bao nhiêu\") cũng rất tự nhiên: duyệt các node theo thứ tự khoảng cách tới user bằng một priority queue.\n\n**Ước lượng kích thước** (một câu hỏi nối tiếp kinh điển): 200M địa điểm ÷ 100 mỗi lá ≈ 2M lá, cộng ~0.7M node trong. Với ~64 byte mỗi node và 8 byte mỗi place id, tổng cộng khoảng 0.2 GB cho node cộng 1.6 GB cho id ≈ **2 GB RAM** — dễ dàng giữ trên mọi search server.\n\n**Trade-off khi vận hành:**\n- Cây nằm **trong bộ nhớ** và được dựng lại từ database lúc khởi động, có thể mất vài phút cho 200M điểm. Deploy bằng rolling restart và giữ đủ replica phục vụ trong khi các replica khác đang khởi động.\n- Cập nhật tăng dần (thêm, xóa, di chuyển) cần lock hoặc copy-on-write. Với địa điểm hiếm khi đổi, dựng lại hằng đêm và hoán đổi cả cây một cách atomic đơn giản hơn.\n- Quadtree rất hợp với địa điểm. Nó không hợp với 2M tài xế, mỗi người di chuyển mỗi 4 giây — 500k cập nhật cấu trúc mỗi giây trên một cây dùng chung — đó là lý do theo dõi tài xế dùng cell cố định (geohash, S2, H3).\n\n**Geohash so với quadtree trong một câu:** geohash *không có trạng thái* (server nào cũng tính được key, nó sống trong index của bất kỳ database nào) nhưng kích thước cell cố định; quadtree *thích ứng* theo mật độ nhưng là một cấu trúc trong bộ nhớ mà bạn phải tự dựng, replicate và cập nhật."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 3 — S2 và H3: hệ thống cell dùng trong production",
+      "content": "**S2 (Google).** Chiếu mặt cầu lên sáu mặt của một hình lập phương và sắp thứ tự mỗi mặt bằng **đường cong Hilbert**, thứ giữ tính cục bộ tốt hơn đường Z-order của geohash (ít cú nhảy lớn giữa các cell liên tiếp hơn). Cell tạo thành một cây phân cấp 31 level (level 0–30; một cell level 30 cỡ một centimet vuông), mỗi cell được định danh bằng một số nguyên 64 bit, nên một cell và mọi hậu duệ của nó là một **khoảng số nguyên liên tục** — hoàn hảo cho B-tree hoặc key-value store. S2 có thể tính một **region covering**: một tập nhỏ các cell, trộn nhiều level, phủ một vòng tròn hoặc đa giác bất kỳ, tốt hơn \"3 × 3 cell ở một độ chính xác\". Google Maps dùng nó, và index `2dsphere` của MongoDB được xây trên S2.\n\n**H3 (Uber, mã nguồn mở từ 2018).** Lát kín địa cầu bằng **lục giác** ở 16 resolution (0–15); ví dụ cell resolution 7 trung bình ~5.2 km², resolution 8 ~0.74 km² và resolution 9 ~0.1 km². Sáu ô lân cận của một lục giác đều **cách đều** tâm của nó (lưới vuông có 4 ô lân cận chung cạnh và 4 ô chung góc xa hơn), nên các \"vòng\" cell (`gridDisk(cell, k)`, tên là `kRing` trong H3 v3) xấp xỉ tốt một vòng tròn, và lục giác lý tưởng cho **tổng hợp số liệu** — cung và cầu theo từng cell, surge pricing, heat map. Hai lưu ý: lục giác không lồng nhau hoàn hảo được, nên một cell con chỉ nằm xấp xỉ bên trong cell cha; và mỗi resolution có đúng 12 ngũ giác, code phải xử lý chúng.\n\n| | Geohash | Quadtree | S2 | H3 |\n|---|---|---|---|---|\n| Hình dạng cell | Chữ nhật | Vuông, thích ứng | Tứ giác trên mặt lập phương | Lục giác |\n| Key | Chuỗi base-32 | Đường đi trong cây / trong bộ nhớ | Số nguyên 64 bit | Số nguyên 64 bit |\n| Thích ứng mật độ | Không | Có | Qua covering trộn level | Không |\n| Hợp nhất cho | Tìm kiếm đơn giản dùng index DB | Tìm địa điểm trong bộ nhớ | Region covering, phân cấp chính xác | Tổng hợp số liệu, vòng cell, gọi xe |\n\nTrong interview, geohash là dễ giải thích nhất trên bảng trắng. Hãy nhắc tới S2/H3 như thứ các công ty lớn dùng trong production và lý do vì sao."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 4 — Công cụ có sẵn: PostGIS, Redis GEO, Elasticsearch",
+      "content": "Bạn hiếm khi phải tự cài đặt những thứ này. Hãy biết nên dùng gì:\n\n**PostGIS** (extension của PostgreSQL). Lưu một cột `geography(Point, 4326)`, index nó bằng **GiST** (một index kiểu R-tree), và query bằng `ST_DWithin(location, point, metres)`, thứ dùng được index. Toán tử `<->` cho thứ tự **k-nearest-neighbour** có index hỗ trợ. Với 200M dòng, read replica gánh QPS tìm kiếm; primary gánh dòng cập nhật địa điểm nhỏ giọt. Với nhiều công ty, đây là toàn bộ câu trả lời cho phía địa điểm.\n\n**Redis GEO.** `GEOADD` lưu mỗi member trong một **sorted set** với score là một geohash 52 bit; `GEOSEARCH` (Redis 6.2+, thay cho `GEORADIUS` đã deprecated) tìm member theo bán kính hoặc theo khung và có thể sắp theo khoảng cách. Cập nhật một tài xế chỉ là `GEOADD` với cùng member — nó sẽ di chuyển. Member không tự hết hạn riêng lẻ, nên giữ thêm một sorted set các timestamp last-seen và quét bỏ tài xế đã cũ:\n\n```bash\n# Places, one key per city (lng first, then lat)\nGEOADD places:hcmc 106.6980 10.7725 place:1001 106.7009 10.7769 place:1002\nGEOSEARCH places:hcmc FROMLONLAT 106.6990 10.7740 BYRADIUS 1 km ASC COUNT 20 WITHDIST\n\n# Drivers: same member = move; track liveness separately\nGEOADD drivers:hcmc:available 106.6950 10.7800 driver:77\nZADD   drivers:hcmc:last_seen 1795400000 driver:77\n# sweeper: drivers silent for 30 s leave the available set\nZRANGE drivers:hcmc:last_seen -inf 1795399970 BYSCORE   # then ZREM from both sets\n```\n\n**Elasticsearch / OpenSearch.** Trường `geo_point` với query `geo_distance`, kết hợp full-text search, bộ lọc và ranking trong một query — hợp khi \"quanh đây\" chỉ là một mệnh đề trong một bài toán tìm kiếm phong phú hơn (\"ramen chay gần đây, đang mở cửa, 4 sao trở lên\").\n\nCách chọn: PostGIS cho một nguồn sự thật relational có query không gian; Redis GEO cho vị trí thay đổi nhanh, nằm trong bộ nhớ; Elasticsearch khi geo là một phần của bài toán độ liên quan trong tìm kiếm."
+    },
+    {
+      "type": "code_example",
+      "explanation": "`ST_MakePoint` nhận **kinh độ trước**, rồi mới tới vĩ độ — lỗi phổ biến nhất trong code địa lý. Ép kiểu sang `geography` làm khoảng cách được tính trên mặt cầu và theo mét; với `geometry` thường ở SRID 4326, đơn vị sẽ là độ. `ST_DWithin` là predicate đúng cho bán kính vì nó dùng được GiST index; viết `WHERE ST_Distance(...) < 1000` thay vào đó sẽ tính khoảng cách cho mọi dòng. Dạng `<->` trả lời \"N điểm gần nhất\" khi bạn không biết bán kính hợp lý (vùng nông thôn). Kết hợp bộ lọc category với spatial index cần cẩn thận: nếu phần lớn địa điểm là quán cà phê, spatial index một mình đã đủ chọn lọc; nếu quán cà phê hiếm, một partial index cho mỗi category phổ biến có thể giúp ích.",
+      "label": "Query theo bán kính và k-nearest với PostGIS"
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 5 — Pipeline vị trí tài xế (nặng về ghi)",
+      "content": "500k cập nhật mỗi giây thay đổi mọi quyết định:\n- **Không bao giờ ghi từng ping vào relational database.** Mỗi ping một lần update dòng sẽ là hàng trăm nghìn lần ghi transactional mỗi giây cho dữ liệu đã cũ sau bốn giây. Vị trí hiện tại nằm **trong bộ nhớ**; lịch sử đi vào một **log chỉ append**.\n- **Kết nối lâu dài.** Tài xế giữ một kết nối WebSocket, gRPC stream hoặc MQTT tới một location gateway stateless; điều này tránh một lần TLS handshake cho mỗi cập nhật và cho phép server push đề nghị chuyến trên cùng kênh.\n- **Kafka làm xương sống**, chia partition theo `driver_id` (để cập nhật của mỗi tài xế giữ đúng thứ tự). Các consumer: location service (cập nhật Redis), model ETA và giao thông, surge pricing (tổng hợp nguồn cung theo cell H3), ghi lại hành trình, phát hiện gian lận, và cold storage.\n- **Shard kho trực tiếp theo địa lý** — theo thành phố, hoặc theo một cell H3/S2 thô cho thành phố lớn — để một query bán kính chỉ chạm một shard. Tài xế gần ranh giới shard được ghi vào cả hai (hoặc query fan out ra các shard kề bên); cố giữ ranh giới tránh xa các trung tâm đông đúc.\n- **Thứ tự và độ cũ**: điện thoại gửi điểm sai thứ tự hoặc trễ; chỉ giữ cập nhật nếu `seq`/timestamp của nó mới hơn, và coi tài xế là không rảnh khi `last_seen` cũ hơn ~30 s.\n- **Tần suất cập nhật thích ứng**: thưa hơn khi tài xế đang đỗ hoặc tắt nhận chuyến, dày hơn khi đang chạy chuyến; điều này tiết kiệm pin, dữ liệu di động và một phần lớn tải ghi.\n- **Map matching và làm mượt** (khớp nhiễu GPS vào đường) chạy trên stream, không nằm trên đường nóng của mỗi cập nhật.\n\nNếu một shard trong bộ nhớ chết, dựng lại nó trong vài giây: tài xế đằng nào cũng gửi vị trí mới mỗi vài giây, nên kho trực tiếp là **soft state** — một trade-off nhỏ, có chủ đích, về durability."
+    },
+    {
+      "type": "diagram",
+      "caption": "Đường ghi cho vị trí tài xế. Mỗi cập nhật được log một lần rồi fan out tới các consumer; chỉ location service chạm vào kho geo trực tiếp, và nó chỉ di chuyển tài xế trong đúng shard của thành phố."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 6 — Ghép chuyến và caching",
+      "content": "**Các bước ghép chuyến:**\n1. Tìm tài xế rảnh quanh điểm đón — một vòng H3 hoặc một lệnh Redis `GEOSEARCH` — bắt đầu nhỏ (ví dụ 1 km) và mở rộng dần cho tới khi đủ ứng viên.\n2. **Xếp hạng theo ETA**, không theo khoảng cách đường chim bay: một tài xế cách 300 m nhưng ở bên kia sông hoặc kẹt trong hệ thống đường một chiều có thể cách 10 phút. Gọi routing/ETA service cho N ứng viên đứng đầu.\n3. **Giữ chỗ một cách atomic**: cùng một tài xế có thể là ứng viên tốt nhất cho nhiều chuyến cùng lúc. Chiếm tài xế bằng compare-and-set (Redis `SET driver:77:lock ride:123 NX PX 15000`, hoặc một update có điều kiện trên trạng thái tài xế trong database) trước khi gửi đề nghị.\n4. **Đề nghị có timeout** (khoảng 10–15 s). Khi chấp nhận, commit việc giao chuyến vào rides DB — bản ghi bền vững của \"một tài xế, một chuyến\" — và gỡ tài xế khỏi tập available. Khi từ chối hoặc hết giờ, nhả chỗ giữ (chỉ khi nó vẫn đang mang ride id của bạn) và thử ứng viên kế tiếp.\n5. Ở mật độ rất cao, **ghép theo lô** — gom yêu cầu trong một hai giây rồi giải một bài toán phân công trên mọi khách và tài xế trong một khu vực — cho kết quả tổng thể tốt hơn ghép tham lam từng cái một.\n\n**Caching cho địa điểm:**\n- Cache **cell → place ids** (ví dụ `geohash6 → [ids]`): mọi user trong cùng một cell dùng chung entry, nên hit rate cao dù vị trí chính xác của mỗi user là duy nhất. *Đừng* cache theo `(lat, lng, radius)` thô — gần như mọi key sẽ là duy nhất.\n- Cache **chi tiết địa điểm** riêng theo id, để một lần sửa địa điểm chỉ invalidate một key, không phải mọi cell.\n- TTL dài là ổn vì địa điểm thay đổi chậm; tính trước các cell nóng cho thành phố lớn.\n\n**Caching cho tài xế** thì ngược lại: chẳng có gì để cache, vì dữ liệu chỉ có giá trị trong vài giây. Kho trong bộ nhớ chính là cache và cũng là nguồn sự thật cho vị trí hiện tại."
+    },
+    {
+      "type": "diagram",
+      "caption": "Ghép một chuyến. Việc giữ chỗ là thứ đảm bảo một tài xế không bao giờ được đề nghị cho hai khách cùng lúc; việc giao chuyến bền vững chỉ được ghi sau khi tài xế chấp nhận."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "Vòng lặp chỉ nới rộng tìm kiếm khi bán kính nhỏ không có ai, xếp hạng theo thời gian di chuyển thật, và không bao giờ gửi hai đề nghị cho cùng một tài xế cùng lúc vì việc giữ chỗ là một lệnh `SET … NX` atomic duy nhất có thời hạn (thời hạn giải phóng tài xế nếu matcher crash giữa lúc đang đề nghị). Nhả chỗ theo kiểu \"chỉ xóa nếu giá trị vẫn là ride id của tôi\" (một Lua script nhỏ trong Redis) ngăn một matcher xóa chỗ giữ mới hơn của matcher khác. Rides DB vẫn đảm bảo bất biến một cách bền vững, ví dụ bằng một unique index trên chuyến đang hoạt động của tài xế. `geo`, `kv`, `eta`, `offers` và `ridesDb` đại diện cho các lớp bọc mỏng quanh Redis, ETA service, kênh push và database.",
+      "label": "Ghép chuyến với giữ chỗ atomic (concept)"
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 7 — Bottleneck, failure mode và lỗi thường gặp",
+      "content": "- **Điểm nóng**: một sân vận động vừa tan trận hoặc đêm giao thừa dồn hàng chục nghìn khách và tài xế vào vài cell. Shard thành phố lớn theo cell mịn hơn, rate-limit việc làm mới danh sách xe quanh đây, và xuống cấp có kiểm soát (hiển thị vị trí xe gần đúng).\n- **Ranh giới shard**: một query bán kính gần mép shard của thành phố phải tính cả shard lân cận. Đặt ranh giới shard ở vùng thưa và fan out khi vòng tìm kiếm cắt qua ranh giới.\n- **Vùng đông và vùng thưa**: độ chính xác cố định trả về hàng nghìn kết quả ở trung tâm và không có gì ở nông thôn — dùng mở rộng thích ứng, giới hạn số lượng và query k-nearest.\n- **Vị trí cũ hoặc bị giả mạo**: cho hết hạn tài xế im lặng, từ chối các cú nhảy bất khả thi (tài xế di chuyển 900 km/h), và xác minh vị trí trong chuyến ở phía server.\n- **Dựng lại index** cho địa điểm: dựng index mới offline rồi hoán đổi atomic; không bao giờ phục vụ một index dựng dở.\n- **Quyền riêng tư**: lịch sử vị trí chính xác là dữ liệu cá nhân nhạy cảm. Giới hạn thời gian lưu, hạn chế quyền truy cập, làm tròn tọa độ cho mục đích phân tích, và không bao giờ để lộ vị trí chính xác của tài xế hay user vượt quá mức sản phẩm cần.\n\n**Lỗi thường gặp cần tránh:**\n- Hai B-tree index riêng trên vĩ độ và kinh độ rồi gọi đó là spatial index.\n- Coi chung tiền tố geohash là \"ở gần\" và quên 8 cell lân cận cộng bộ lọc khoảng cách chính xác.\n- Đảo vĩ độ và kinh độ (`ST_MakePoint` và Redis nhận **kinh độ trước**).\n- Shard một places index 6 GB vốn chỉ cần replicate.\n- Ghi mọi ping của tài xế vào relational DB.\n- Xếp hạng tài xế theo khoảng cách đường chim bay, và giao một tài xế cho hai chuyến vì không có giữ chỗ atomic.\n- Cache kết quả tìm kiếm theo tọa độ chính xác (hit rate gần bằng 0) thay vì theo cell."
+    },
+    {
+      "type": "explanation",
+      "title": "Câu hỏi này xuất hiện thế nào trong interview",
+      "content": "**Đề bài thường gặp:** \"Thiết kế Yelp / nhà hàng quanh đây.\" \"Thiết kế phần 'tìm tài xế quanh đây' của Uber hay Grab.\" \"Thiết kế một dịch vụ dựa trên vị trí như bộ lọc khoảng cách của Tinder hay Find My Friends.\" Câu hỏi nối tiếp: \"Bạn index vị trí thế nào?\", \"Nếu user đứng ngay ranh giới cell thì sao?\", \"Xử lý 500k cập nhật vị trí mỗi giây thế nào?\", \"Làm sao tránh giao một tài xế hai lần?\", \"Geohash hay quadtree?\"\n\n**Câu trả lời mid-level nói:** lưu vĩ độ và kinh độ, dùng geohash để tìm địa điểm quanh đây, cache các lượt tìm phổ biến, dùng Redis cho vị trí tài xế, ghép với tài xế gần nhất.\n\n**Câu trả lời senior bổ sung:**\n- Tách bài toán theo workload: **địa điểm tĩnh, nặng về đọc** (replicate một index ~6 GB, cache theo cell) so với **tài xế ngắn hạn, nặng về ghi** (kho trong bộ nhớ đã shard + log, soft state).\n- Giải thích vì sao B-tree trên lat/lng thất bại, geohash biến 2 chiều thành khoảng tiền tố ra sao, **bảng độ chính xác**, **vấn đề ở biên** và cách sửa bằng 8 ô lân cận + khoảng cách chính xác.\n- So sánh geohash, quadtree, S2 và H3 với trade-off thẳng thắn (không trạng thái so với thích ứng, covering, vòng lục giác cho tổng hợp số liệu).\n- Biết công cụ: PostGIS `ST_DWithin` + GiST, Redis `GEOSEARCH`, Elasticsearch `geo_distance` — và kinh độ đi trước.\n- Coi ghép chuyến là bài toán concurrency: xếp hạng theo ETA, **giữ chỗ atomic** có thời hạn, giao chuyến bền vững, ghép theo lô ở mật độ cao.\n\n**Câu chốt mẫu:** \"Places index chỉ vài gigabyte, nên tôi sẽ replicate nó trong bộ nhớ thay vì shard. Tài xế thì ngược lại: nửa triệu lượt ghi mỗi giây cho dữ liệu cũ sau bốn giây, nên chúng đi vào một kho geo trong bộ nhớ shard theo thành phố với một log Kafka phía sau, và việc ghép chuyến giữ chỗ tài xế một cách atomic trước khi gửi đề nghị.\""
+    },
+    {
+      "type": "callout",
+      "content": "**\"Cùng tiền tố\" không phải là \"ở gần\", và \"ở gần\" không phải là \"gần theo đường đi\".** Cell geohash và quadtree chỉ là bộ lọc ứng viên: luôn bao gồm các cell lân cận và kết thúc bằng một lần kiểm tra khoảng cách chính xác. Với dịch vụ gọi xe, ngay cả khoảng cách đường chim bay chính xác cũng chỉ là bộ lọc sơ bộ — thứ hạng thực sự quan trọng là ETA trên mạng đường."
+    },
+    {
+      "type": "callout",
+      "content": "**Những con số nên thuộc:** geohash độ dài 5 ≈ 4.9 km, 6 ≈ 1.2 × 0.6 km, 7 ≈ 153 m, 8 ≈ 38 × 19 m; mỗi ký tự thêm vào ≈ diện tích nhỏ đi 32×. H3 có 16 resolution (res 7 ≈ 5.2 km², res 9 ≈ 0.1 km²); S2 có 31 level với cell id 64 bit. 200M địa điểm × 32 B ≈ index 6.4 GB; 2M tài xế / 4 s ≈ 500k cập nhật/s. Redis `GEOSEARCH` từ 6.2; PostGIS `ST_DWithin` + GiST; kinh độ trước."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**2 chiều cần spatial index**: B-tree riêng trên vĩ độ và kinh độ phải quét hai dải khổng lồ; hãy ánh xạ không gian thành key cell (geohash/S2/H3) hoặc dùng một cây không gian (quadtree, R-tree/GiST).",
+        "**Geohash** đan xen bit kinh độ/vĩ độ thành base-32; tiền tố chung dài hơn = cell chung nhỏ hơn. Độ dài 6 ≈ 1.2 × 0.6 km, 5 ≈ 4.9 km, 7 ≈ 153 m.",
+        "**Vấn đề ở biên**: hai điểm lân cận qua một ranh giới có thể không chung tiền tố nào — luôn tìm cell cùng 8 cell lân cận, rồi lọc theo khoảng cách chính xác (haversine).",
+        "**Quadtree** thích ứng theo mật độ (chia ở ~100 điểm); ~2 GB RAM cho 200M địa điểm; rất hợp với địa điểm tĩnh, kém với tài xế di chuyển liên tục.",
+        "**S2** (lập phương + đường Hilbert, 31 level, id 64 bit, region covering) và **H3** (lục giác, 16 resolution, ô lân cận cách đều, rất hợp để tổng hợp số liệu) là lựa chọn trong production.",
+        "**Địa điểm nặng về đọc và gần như tĩnh**: replicate một index vài GB, cache theo cell (không theo tọa độ chính xác), chấp nhận cập nhật trễ.",
+        "**Tài xế nặng về ghi và ngắn hạn**: ~500k cập nhật/s đi vào kho geo trong bộ nhớ shard theo thành phố cộng một log Kafka — không bao giờ một lần update dòng DB cho mỗi ping.",
+        "**Ghép chuyến**: tìm mở rộng dần → xếp hạng theo ETA trên đường → **giữ chỗ atomic có thời hạn** → đề nghị có timeout → giao chuyến bền vững; ghép theo lô ở mật độ cao.",
+        "**Công cụ**: PostGIS `geography` + GiST + `ST_DWithin` / `<->`; Redis `GEOADD`/`GEOSEARCH` (6.2+) với một sweeper theo last-seen; Elasticsearch `geo_distance` khi geo là một mệnh đề trong tìm kiếm.",
+        "**Luôn đặt kinh độ trước** trong PostGIS và Redis, và coi lịch sử vị trí là dữ liệu nhạy cảm với thời gian lưu giới hạn."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Tại sao một cặp B-tree index thông thường trên `lat` và `lng` là cách kém để trả lời \"địa điểm trong bán kính 1 km\"?",
+      "options": [
+        "B-tree không lưu được số thực",
+        "B-tree chỉ hỗ trợ tra cứu bằng",
+        "Mỗi index riêng lẻ khớp một dải dài cắt qua cả bản đồ, nên database quét nhiều dòng hơn hẳn ô vuông nhỏ bạn cần",
+        "Vĩ độ và kinh độ phải nằm trong cùng một cột mới index được"
+      ],
+      "explanation": "Index một chiều trên vĩ độ tìm ra một dải quanh hành tinh, index trên kinh độ tìm ra một dải khác; database phải đọc một dải khổng lồ (hoặc lấy giao của hai dải) để tìm ra vùng nhỏ. Spatial index (tiền tố geohash, R-tree/GiST, quadtree) biến chính vùng không gian thành đơn vị được index."
+    },
+    {
+      "id": "q2",
+      "question": "Bạn tìm kiếm bằng geohash 6 ký tự (cell khoảng 1.2 km × 0.6 km). Tại sao query phải bao gồm 8 cell lân cận?",
+      "options": [
+        "Một địa điểm ở gần có thể nằm ngay bên kia ranh giới cell và chung rất ít hoặc không chung tiền tố geohash nào với user",
+        "Các cell geohash chồng lên nhau, nên mỗi địa điểm được lưu trong nhiều cell",
+        "Cell của chính user không bao giờ chứa địa điểm nào",
+        "Redis yêu cầu ít nhất chín key cho mỗi query"
+      ],
+      "explanation": "Các cell geohash rời nhau, và hai điểm cách nhau vài mét ở hai bên ranh giới có thể có hash hoàn toàn khác (ở kinh tuyến gốc, ngay ký tự đầu đã khác). Tìm trong khối 3 × 3 đảm bảo phủ được bán kính tới kích thước cell; sau đó bộ lọc khoảng cách chính xác loại các điểm nằm ngoài bán kính."
+    },
+    {
+      "id": "q3",
+      "question": "Mỗi ký tự geohash thêm vào làm diện tích cell nhỏ đi khoảng bao nhiêu lần?",
+      "options": [
+        "2×",
+        "4×",
+        "8×",
+        "32×"
+      ],
+      "explanation": "Mỗi ký tự mã hóa 5 bit, và mỗi bit chia đôi cell theo một chiều, nên một ký tự chia diện tích cho 2^5 = 32. Đó là lý do bước từ độ dài 6 (~1.2 km × 0.6 km) sang độ dài 7 (~153 m × 153 m) là một bước nhảy lớn như vậy."
+    },
+    {
+      "id": "q4",
+      "question": "Geo index cho 200M địa điểm cần khoảng 32 byte mỗi địa điểm. Điều này nói gì về thiết kế?",
+      "options": [
+        "Index phải được shard ra ít nhất 100 máy",
+        "Index ~6.4 GB vừa RAM của một máy, nên hãy replicate nó để có throughput đọc thay vì shard",
+        "Index phải nằm trên đĩa, vì nó quá lớn cho bộ nhớ",
+        "Nó cho thấy places service nặng về ghi"
+      ],
+      "explanation": "200M × 32 B ≈ 6.4 GB, vừa thoải mái trong bộ nhớ. Nút thắt là QPS đọc và availability, thứ mà replication giải quyết; shard sẽ thêm query xuyên shard mà chẳng được lợi gì. Ước lượng điều này trước khi thiết kế là một tín hiệu mạnh trong interview."
+    },
+    {
+      "id": "q5",
+      "question": "Tại sao quadtree kém phù hợp cho việc theo dõi 2 triệu tài xế đang di chuyển so với việc index nhà hàng?",
+      "options": [
+        "Quadtree không trả lời được query k-nearest",
+        "Quadtree chỉ dùng được cho các quốc gia hình chữ nhật",
+        "Tài xế di chuyển mỗi vài giây, nên cây dùng chung trong bộ nhớ sẽ cần hàng trăm nghìn lần cập nhật cấu trúc mỗi giây, trong khi nhà hàng hiếm khi di chuyển",
+        "Quadtree tốn nhiều bộ nhớ mỗi điểm hơn chuỗi geohash"
+      ],
+      "explanation": "Quadtree tỏa sáng với các điểm gần như tĩnh: dựng một lần, query nhanh, thích ứng theo mật độ. Với 500k cập nhật vị trí mỗi giây, mỗi cập nhật là một lần xóa và một lần chèn trên một cây dùng chung, kèm lock và cân bằng lại. Hệ thống cell cố định (geohash, S2, H3) cho phép mỗi cập nhật chỉ là một thay đổi key độc lập."
+    },
+    {
+      "id": "q6",
+      "question": "Một lý do then chốt khiến các hệ thống gọi xe như Uber chuộng lục giác H3 cho các tác vụ tổng hợp như surge pricing là gì?",
+      "options": [
+        "Lục giác lồng hoàn hảo vào cell cha ở mọi resolution",
+        "Cell id của H3 là chuỗi dễ đọc cho người",
+        "H3 không có ngũ giác nào",
+        "Cả sáu ô lân cận của một lục giác đều cách đều tâm của nó, nên các vòng cell xấp xỉ hình tròn và phân tích lân cận diễn ra đồng đều"
+      ],
+      "explanation": "Trong lưới vuông, ô chung cạnh gần hơn ô chung góc; lục giác có sáu ô lân cận cách đều, khiến k-ring và việc làm mượt qua các cell lân cận hoạt động tốt. Lục giác H3 không lồng nhau hoàn hảo (cell con chỉ nằm xấp xỉ trong cell cha), mỗi resolution có 12 ngũ giác, và id là số nguyên 64 bit."
+    },
+    {
+      "id": "q7",
+      "question": "Trong PostGIS, dạng query nào tìm đúng các địa điểm trong bán kính 1,000 mét và dùng được spatial index?",
+      "options": [
+        "`WHERE ST_Distance(location, pt) < 1000` trên một cột `geometry` ở SRID 4326",
+        "`WHERE ST_DWithin(location, pt, 1000)` trên một cột `geography` có GiST index",
+        "`WHERE lat BETWEEN ... AND lng BETWEEN ...` với B-tree index",
+        "`ORDER BY ST_Distance(location, pt)` không có mệnh đề `WHERE` hay `LIMIT`"
+      ],
+      "explanation": "`ST_DWithin` biết dùng index, và trên `geography` khoảng cách tính bằng mét. `ST_Distance(...) < 1000` không dùng được index (nó tính khoảng cách cho mọi dòng), và trên `geometry` ở SRID 4326 đơn vị sẽ là độ, không phải mét. Sắp cả bảng theo khoảng cách mà không có limit là quét toàn bộ."
+    },
+    {
+      "id": "q8",
+      "question": "2M tài xế online, mỗi người gửi vị trí mỗi 4 giây. Các cập nhật đó nên đi đâu?",
+      "options": [
+        "Một kho geo trong bộ nhớ shard theo thành phố cho vị trí hiện tại, cộng một log chỉ append như Kafka cho lịch sử và các consumer phía sau",
+        "Một lệnh `UPDATE drivers SET lat, lng` cho mỗi ping trên relational database chính",
+        "Một CDN cache key theo driver id",
+        "Một object S3 cho mỗi cập nhật, được matching service liệt kê"
+      ],
+      "explanation": "2M ÷ 4 s = 500k cập nhật/s cho dữ liệu cũ đi trong vài giây. Update dòng transactional ở tốc độ đó vừa lãng phí vừa mong manh. Kho trực tiếp là soft state trong bộ nhớ (dựng lại từ các ping mới sau sự cố), còn log cung cấp lịch sử có thứ tự, bền vững cho model ETA, tính giá và kiểm toán."
+    },
+    {
+      "id": "q9",
+      "question": "Hai matching worker cùng chọn tài xế 77 là ứng viên tốt nhất cho hai khách khác nhau. Điều gì ngăn việc giao trùng?",
+      "options": [
+        "Xếp hạng tài xế theo ETA thay vì khoảng cách",
+        "Dùng độ chính xác geohash nhỏ hơn",
+        "Một lần giữ chỗ atomic, như `SET driver:77:lock <ride> NX PX 15000`, trước khi gửi đề nghị, cộng một kiểm tra unique bền vững khi commit việc giao chuyến",
+        "Gửi đề nghị cho tài xế hai lần và để tài xế tự chọn"
+      ],
+      "explanation": "Chỉ một compare-and-set atomic mới cho phép đúng một worker giữ tài xế trong khi đề nghị đang chờ; thời hạn giải phóng tài xế nếu worker đó crash. Rides database đảm bảo bất biến một cách bền vững (ví dụ mỗi tài xế chỉ có một chuyến đang hoạt động). Xếp hạng và độ chính xác không giải quyết được vấn đề concurrency."
+    },
+    {
+      "id": "q10",
+      "question": "Tại sao cache kết quả tìm địa điểm theo đúng `(lat, lng, radius)` của mỗi request là ý tưởng tồi?",
+      "options": [
+        "Redis không lưu được key là số thực",
+        "Tọa độ của hầu như mọi user đều khác nhau, nên gần như mọi key là duy nhất và hit rate gần bằng 0; key theo cell cho phép các user ở gần dùng chung entry",
+        "Dữ liệu địa điểm thay đổi mỗi vài giây, nên cache luôn cũ",
+        "Kết quả đã cache không thể lọc theo khoảng cách sau đó"
+      ],
+      "explanation": "Tọa độ GPS thực tế là duy nhất cho mỗi request. Cache id địa điểm ứng viên theo cell (ví dụ theo geohash6) cho phép mọi user trong cell đó dùng chung một entry, rồi mỗi request tự áp bộ lọc khoảng cách chính xác của mình. Địa điểm thay đổi chậm, nên TTL dài là ổn."
+    }
+  ]
+}

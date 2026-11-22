@@ -1,0 +1,252 @@
+{
+  "sourceHash": "6c5f9b249fc2",
+  "title": "Debug Node.js trên production",
+  "tagline": "Xử lý lỗi, request context, memory leak, CPU profile, metric của event loop, p99 latency và graceful shutdown: phải làm gì khi một service Node đang chạy thật bắt đầu có vấn đề.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Ở máy local, một bug Node.js chỉ là một stack trace trong terminal. Trên production, nó hiện ra mơ hồ hơn nhiều: pod restart với exit code 1 hoặc 137, bộ nhớ tăng dần suốt sáu tiếng cho tới khi container bị `OOMKilled`, p99 latency nhảy từ 80 ms lên 900 ms trong khi CPU trung bình chỉ 30%, hay một loạt lỗi 502 mỗi lần deploy. Bạn không thể gắn debugger vào rồi chạy từng bước, và vấn đề thường không tái hiện được trên laptop.\n\nChương này là bộ công cụ dành riêng cho Node trong những tình huống đó. Chương giả định bạn đã nắm phương pháp chung (tái hiện, đặt giả thuyết có thể bác bỏ, bisect; xem chương Debugging Strategies) và nền tảng observability gồm structured log, correlation ID và tracing bằng OpenTelemetry (xem chương Logging & Distributed Tracing). Ở đây ta đi sâu vào những gì đặc thù của runtime Node:\n\n- **Mô hình lỗi**: operational error và programmer error khác nhau thế nào, Node hiện nay làm gì với uncaught exception hay unhandled rejection, và vì sao \"crash rồi restart\" là mặc định đúng.\n- **Request context**: async stack trace và `AsyncLocalStorage`, để mọi dòng log đều biết nó thuộc request nào.\n- **Memory leak**: các nguyên nhân thường gặp và quy trình dùng heap snapshot để tìm ra chúng.\n- **CPU và latency**: CPU profile, flame graph, event loop delay và event loop utilization, cùng một quy trình cho tình huống \"p99 cao\".\n- **Vòng đời process**: graceful shutdown khi nhận `SIGTERM`, xả các kết nối keep-alive, `preStop` của Kubernetes và health check.\n\nBản thân phần bên trong của runtime (các phase của libuv, thread pool, các tầng của V8) và việc scale bằng cluster/worker thread nằm ở các chương Node bên cạnh. Chương này tập trung vào việc tìm ra điều gì đang sai với một process đã chạy trên production. Các lệnh và giá trị mặc định ở đây khớp với các dòng LTS hiện tại (Node 24 và 26, tính đến cuối 2026)."
+    },
+    {
+      "type": "diagram",
+      "caption": "Hãy bắt đầu từ triệu chứng chứ không phải từ công cụ. Mỗi nhánh có bước đầu tiên khác nhau, và phần lớn chương này là đi sâu vào từng nhánh đó."
+    },
+    {
+      "type": "analogy",
+      "title": "Monitor ICU, xét nghiệm máu và giao ca",
+      "content": "Phòng hồi sức tích cực (ICU) không đợi bệnh nhân gục mới phản ứng. Màn hình cạnh giường hiển thị **dấu hiệu sinh tồn** liên tục: nhịp tim, huyết áp, oxy. Chúng rẻ, luôn bật và cho bạn biết *rằng* có gì đó không ổn. Với một process Node, dấu hiệu sinh tồn là event loop delay, event loop utilization, heap đã dùng, RSS và các percentile của latency.\n\nKhi một chỉ số lệch đi, bác sĩ chỉ định **xét nghiệm cụ thể**: xét nghiệm máu, chụp X-quang. Chúng đắt và có mục tiêu: không ai chụp X-quang mọi bệnh nhân mỗi phút. Tương đương trong Node là heap snapshot (một tấm X-quang của bộ nhớ, khiến bệnh nhân \"đứng hình\" trong chốc lát) và CPU profile (bản ghi xem công sức của tim dồn vào đâu). Bạn chụp chúng có chủ đích, trên một instance, khi các chỉ số sinh tồn mách bạn nên làm.\n\nVà khi hết ca, y tá không bỏ đi ngay. Họ làm xong việc đang dở, bàn giao các ca còn mở rồi mới về. Đó chính là graceful shutdown: ngừng nhận bệnh nhân mới, hoàn tất các request đang xử lý, đóng kết nối rồi mới thoát. Một bệnh viện bỏ rơi bệnh nhân mỗi lần giao ca cũng giống một service trả 502 mỗi lần deploy."
+    },
+    {
+      "type": "explanation",
+      "title": "Operational error và programmer error",
+      "content": "Phân biệt hữu ích nhất trong xử lý lỗi ở Node (được phổ biến qua hướng dẫn xử lý lỗi của Joyent và đến giờ vẫn là câu trả lời chuẩn) là giữa hai loại thất bại:\n\n| | Operational error | Programmer error |\n|---|---|---|\n| Bản chất | Thất bại đã lường trước trong một chương trình đúng | Một bug |\n| Ví dụ | Input không hợp lệ, DB timeout, `ECONNREFUSED`, dependency trả 404, đầy ổ đĩa, bị rate limit | `TypeError: Cannot read properties of undefined`, sai kiểu tham số, quên `await`, vi phạm invariant |\n| Cách phản ứng đúng | Xử lý nó: retry, trả 4xx/503, fallback, log ở mức `warn` | Đừng \"xử lý\": log ở mức `fatal`, để process crash, sửa code |\n| Ai nhìn thấy | Client nhận một response lỗi gọn gàng | Supervisor restart process |\n\nSao không bắt hết mọi lỗi rồi chạy tiếp? Vì sau một programmer error, bạn không còn biết trạng thái của process ra sao nữa. Exception có thể bị ném ra giữa lúc đang cập nhật một cache trong bộ nhớ, sau khi đã lấy lock hay connection từ pool nhưng chưa trả lại, hoặc giữa lúc đang ghi response. Chạy tiếp nghĩa là phục vụ request từ một process mà các invariant đã hỏng, tệ hơn nhiều so với một lần restart mất 2 giây.\n\nThực tế việc này chỉ cần một ít code. Định nghĩa một class lỗi của ứng dụng có cờ `isOperational` (hoặc có `status` và `code` ổn định), ném nó cho các thất bại đã lường trước, rồi chuyển nó thành HTTP response ở đúng một chỗ: error handler của framework. Bất cứ lỗi nào *không* được nhận diện là operational thì là bug: trả 500 chung chung mà không lộ stack, log đầy đủ stack cùng request ID, và bắn alert. Dùng `new Error(msg, { cause })` để bọc lỗi tầng thấp, nhờ vậy lỗi `ECONNRESET` gốc vẫn hiện trong log khi bạn trả ra một lỗi dễ hiểu hơn như `PaymentProviderUnavailable`.\n\nMột mẹo cho người review: `if (err.code === 'ECONNREFUSED')` là đang xử lý operational error; còn `try { ... } catch {}` bọc quanh đoạn code \"thỉnh thoảng ném lỗi undefined\" là đang che giấu programmer error."
+    },
+    {
+      "type": "explanation",
+      "title": "Uncaught exception và unhandled rejection trong Node hiện nay",
+      "content": "Có hai event ở cấp process bắt các lỗi đã lọt qua mọi `try/catch`:\n\n- **`uncaughtException`**: một lỗi ném đồng bộ đã unwind hết stack, ví dụ bên trong một timer hay callback của event emitter. Nếu không có listener, Node in stack ra stderr và thoát với code **1**.\n- **`unhandledRejection`**: một promise bị reject và không có handler nào được gắn vào trước khi lượt microtask hiện tại kết thúc. Từ **Node 15**, chế độ mặc định là `--unhandled-rejections=throw`: nếu không có listener `unhandledRejection`, rejection bị ném lại như một uncaught exception, nên process **crash với exit code 1**. (Trước Node 15 nó chỉ in ra một cảnh báo deprecation, và rất nhiều bài blog cũ vẫn mô tả hành vi đó.)\n\nThêm listener sẽ làm thay đổi mặc định: có listener `unhandledRejection` thì process *không* tự crash nữa, có listener `uncaughtException` thì process *không* thoát. Đó chính là lý do các listener này nguy hiểm. Tài liệu Node nói rõ `uncaughtException` là cơ chế cuối cùng và **không an toàn để tiếp tục hoạt động bình thường** sau nó: listener chỉ nên dọn dẹp đồng bộ, ghi log, rồi thoát.\n\nPattern vững chắc là **crash rồi restart**:\n\n1. Trong listener, ghi đúng một dòng log `fatal` có cấu trúc (error, stack, request ID nếu có).\n2. Đặt `process.exitCode = 1`, cho logger chút thời gian để flush, rồi gọi `process.exit(1)`.\n3. Để supervisor restart process: Kubernetes restart container, systemd có `Restart=always`, PM2 restart worker. Chạy nhiều replica để một lần crash không ảnh hưởng tới người dùng.\n4. Alert theo số lần restart. Crash loop (`CrashLoopBackOff`) là một bug report, không phải thứ để retry mãi.\n\nĐừng nhầm các exit code bạn sẽ thấy trong `kubectl describe pod`: **1** là lỗi không được bắt; **137** (128 + 9, SIGKILL) thường nghĩa là container vượt giới hạn bộ nhớ (`OOMKilled`) hoặc không dừng kịp trong grace period; **143** (128 + 15, SIGTERM) là tín hiệu dừng bình thường mà code của bạn không xử lý."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "Chạy thử sẽ in ra response 200, rồi `{ status: 400, body: { code: 'BAD_ID' } }`, rồi dòng JSON `fatal` cho rejection bị bỏ quên, và process thoát với code 1. ID không hợp lệ là operational error nên trở thành response; promise bị reject mà không ai await là bug nên đi vào nhánh crash. `setTimeout(...).unref()` cho logger bất đồng bộ tối đa một giây để flush, nhưng không giữ process sống nếu không còn việc gì. Hãy để ý điều mà lưới an toàn này *không* làm: nó không cố tiếp tục phục vụ traffic.",
+      "label": "Mô hình lỗi"
+    },
+    {
+      "type": "diagram",
+      "caption": "Lỗi bên trong một request trở thành response. Lỗi thoát hẳn ra ngoài request là bug và kéo process sập; process được restart trong lúc các replica khác gánh traffic."
+    },
+    {
+      "type": "explanation",
+      "title": "Async stack trace và AsyncLocalStorage",
+      "content": "Node chạy hàng nghìn request đồng thời trên một thread, nên sinh ra hai bài toán khi debug: *lỗi này từ đâu ra?* và *đây là request nào?*\n\n**Async stack trace.** Stack thông thường chỉ hiện các frame đang nằm trên call stack. Sau một `await`, frame của hàm gọi đã biến mất, vì phần tiếp theo chạy sau đó từ microtask queue. Tính năng async stack trace \"zero-cost\" của V8 (bật mặc định từ Node 12) dựng lại chuỗi các hàm đang await và in chúng thành các frame `at async handler (...)`. Hai hệ quả thực tế:\n\n- Nó chỉ hoạt động qua **`await`**. Nếu bạn nối các callback `.then()` hoặc bọc callback trong `new Promise`, chuỗi thường bị đứt. Đây là lý do nên dùng `async/await` xuyên suốt và viết `return await` bên trong khối `try`.\n- Stack mặc định bị giới hạn **10 frame**. Với stack framework sâu, hãy tăng lên bằng `--stack-trace-limit=50` (hoặc `Error.stackTraceLimit`) trong lúc điều tra. Nếu bạn ship TypeScript đã compile, chạy với `--enable-source-maps` để frame trỏ về dòng `.ts` chứ không phải JavaScript đã bundle.\n\n**`AsyncLocalStorage` (ALS).** Nằm trong `node:async_hooks`, ALS cho bạn một giá trị đi theo một request logic qua mọi `await`, timer và callback mà request đó sinh ra, tương đương thread-local storage cho event loop. Bạn gọi `als.run(store, fn)` một lần trong middleware lúc request bắt đầu; mọi đoạn code sâu bên dưới gọi `als.getStore()` là lấy được store của request đó, không cần truyền tham số `ctx` qua từng hàm. Nội dung thường gặp: request ID, trace ID, ID của user/tenant đã xác thực, một child logger.\n\nALS đã stable, được OpenTelemetry dùng bên dưới cho context propagation, các APM agent cũng dùng nó, và từ **Node 24** nó mặc định chạy trên `AsyncContextFrame`, một cách hiện thực nhanh hơn bản cũ dựa trên async hooks. Hai quy tắc giữ cho nó đúng:\n\n- Giữ store nhỏ và coi nó gần như chỉ để đọc. Store sống chừng nào còn công việc async nào được khởi tạo từ request, nên nhét object lớn vào là một đường dẫn tới memory leak.\n- Context có thể bị mất ở những ranh giới đưa công việc vào hàng đợi nằm ngoài chuỗi async của bạn: một số connection pool và thư viện callback cũ gọi lại callback trong một context khác. Nếu một dòng log sâu trong lời gọi DB không có request ID, thường là do ranh giới đó; `AsyncResource.bind()` hoặc nâng cấp thư viện sẽ khắc phục."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Output (đã rút gọn path): `req-A start`, `req-B start`, rồi request B xong trước vì lời gọi DB giả của nó nhanh hơn, và các dòng log của nó vẫn ghi `req-B` dù hai request đan xen trên cùng một thread. Stack của lỗi có `at loadOrders (...)` rồi tới `at async ...`, chính là hàm gọi đang await mà V8 đã nối lại. Code nằm ngoài mọi `run()` sẽ thấy `getStore()` trả về `undefined`, nên ra `reqId: null`. Trong service thật, hàm `log` là một pino logger có `mixin()` đọc store, nên mọi dòng log tự động mang request ID.",
+      "label": "Request context"
+    },
+    {
+      "type": "explanation",
+      "title": "Memory leak: trông như thế nào và đến từ đâu",
+      "content": "V8 là runtime có garbage collection, nên \"leak\" trong Node nghĩa là **bộ nhớ vẫn còn được tham chiếu tới nhưng không còn hữu ích**. Một thứ sống lâu (biến cấp module, singleton, event emitter, timer) đang giữ reference, nên garbage collector buộc phải giữ lại nó.\n\n**Trông như thế nào trên biểu đồ.** Heap khỏe mạnh có hình *răng cưa*: tăng khi request cấp phát, giảm ở mỗi lần major GC, và các đáy nằm ngang. Leak có hình *bậc thang*: đáy sau mỗi lần GC cứ cao dần. Khi heap tiến gần giới hạn, GC chạy dày hơn và lâu hơn, nên latency xấu đi *trước* khi crash. Cuối cùng bạn nhận được `FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory`, hoặc kernel kill container trước (exit 137).\n\n**Các nguyên nhân thường gặp, xếp gần đúng theo mức độ hay gặp:**\n\n1. **Cache không giới hạn**: một `Map` hay object ở cấp module dùng làm cache mà không có giới hạn kích thước hay TTL. Key là user ID, request ID hay URL thì nó lớn mãi. Dùng LRU có max size (ví dụ `lru-cache`), TTL, hoặc chuyển cache sang Redis.\n2. **Event listener thêm vào theo từng request** trên một emitter sống lâu (một socket, một config bus, `process`). Closure của mỗi listener giữ các object của request đó sống mãi. Node cảnh báo bằng `MaxListenersExceededWarning` khi tới 11 listener; hãy coi cảnh báo đó là bug, đừng tắt nó bằng `setMaxListeners(0)`.\n3. **Closure** giữ nhiều hơn mức cần: một callback được lưu ở nơi sống lâu nhưng tham chiếu tới một `req` lớn, một payload đã parse hay một kết quả DB.\n4. **Timer**: `setInterval` tạo theo từng connection hay từng job mà không bao giờ clear; mỗi cái giữ callback và closure của nó.\n5. **Biến global và global vô tình**: mảng được append thêm \"để debug\", metric có giá trị label không giới hạn (label `userId` tạo một time series mới cho mỗi user), object theo từng tenant không bao giờ được dọn.\n6. **Bên ngoài V8 heap**: `Buffer` và native addon cấp phát bộ nhớ mà `heapUsed` không hiển thị. Nếu RSS tăng trong khi `heapUsed` đứng yên, hãy xem `external`/`arrayBuffers` trong `process.memoryUsage()`, stream bị buffer mà không có backpressure, hoặc native module.\n\nCũng cần loại trừ trường hợp không phải leak: V8 tăng kích thước heap từ từ theo nhu cầu, và RSS không co lại ngay sau một đợt tăng đột biến. Một process lớn lên 400 MB rồi đứng yên ở đó dưới tải ổn định thường không sao. Leak là khi bộ nhớ tiếp tục tăng trong khi tải giữ nguyên."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Output: `cache entries: 20000`, `reload listeners: 11`, `arrayBuffers grew by 195.3 MB` (20,000 × 10 KB), kèm `MaxListenersExceededWarning: Possible EventEmitter memory leak detected. 11 reload listeners added`. Cả hai bug đều trông vô hại khi code review vì mỗi request chỉ thêm một chút. Cách sửa cho cache là đặt giới hạn (LRU có số entry tối đa, TTL) hoặc dùng store bên ngoài; cách sửa cho listener là subscribe một lần lúc khởi động, hoặc gọi `off()` trong handler `finish`/`close` của request. Để ý rằng các buffer được tính vào `arrayBuffers` chứ không phải `heapUsed`, nên khi săn leak hãy xem toàn bộ `process.memoryUsage()`.",
+      "label": "Hai leak kinh điển"
+    },
+    {
+      "type": "explanation",
+      "title": "Tìm leak bằng heap snapshot",
+      "content": "**Heap snapshot** là toàn bộ đồ thị của mọi object trên V8 heap và ai đang tham chiếu tới chúng. Bạn mở nó bằng Chrome DevTools (tab Memory) và đặt câu hỏi: cái gì đang chiếm chỗ, và cái gì đang giữ nó sống?\n\n**Các cách chụp:**\n\n- **Tương tác trực tiếp**: khởi động với `node --inspect` (bind vào `127.0.0.1:9229`), hoặc gửi `SIGUSR1` tới một process đang chạy (`kill -USR1 <pid>`) để bật inspector. Truy cập qua `kubectl port-forward` hoặc SSH tunnel rồi mở `chrome://inspect`.\n- **Theo signal**: `node --heapsnapshot-signal=SIGUSR2 server.js`, sau đó `kill -USR2 <pid>` sẽ ghi một file `.heapsnapshot` vào thư mục làm việc.\n- **Từ code**: gọi `v8.writeHeapSnapshot()` sau một endpoint chỉ dành cho admin.\n- **Tự động khi gần giới hạn**: `--heapsnapshot-near-heap-limit=2` ghi tối đa hai snapshot khi heap sắp cạn, nhờ vậy bằng chứng còn lại sau khi crash. Kết hợp với `--diagnostic-dir` trỏ vào một volume đã mount.\n\n**Kỹ thuật ba snapshot:** chụp snapshot 1 sau khi warm-up, cho chạy tải thực tế (hoặc đợi một tiếng), chụp snapshot 2, lặp lại, chụp snapshot 3. Trong DevTools chọn snapshot 3, dùng view **Comparison** so với snapshot 2 (hoặc \"Objects allocated between snapshots 1 and 2\"), rồi sắp xếp theo **size delta**. Những object tăng đều qua cả ba lần là ứng viên leak. Sau đó chọn một object và đọc panel **Retainers** từ dưới lên: nó cho thấy chuỗi tham chiếu (ví dụ `Map` trong `sessionCache` thuộc module `cache.js`) đang giữ object sống. Chuỗi đó chỉ ra dòng code cần sửa.\n\n**Chi phí cần tôn trọng trên production:** ghi snapshot là thao tác **đồng bộ**, event loop bị đóng băng hàng giây với heap lớn, và cần thêm khoảng chừng ấy bộ nhớ nữa so với chính heap. Một pod đang ở 90% giới hạn bộ nhớ có thể bị OOM kill *vì chính* snapshot. Vì vậy hãy chụp trên một instance đã được rút khỏi load balancer, và chừa đủ bộ nhớ dư. Với leak chỉ xuất hiện ở quy mô production, `--heap-prof` (sampling heap profiler) hoặc allocation profiler của APM rẻ hơn snapshot đầy đủ.\n\nCuối cùng, hãy chủ động đặt kích thước heap. Trong container, đặt `--max-old-space-size` (tính bằng MB) khoảng 75% giới hạn bộ nhớ, chừa chỗ cho buffer, bộ nhớ native và stack. Khi đó leak sẽ thất bại nhanh với một thông báo heap rõ ràng của V8 và một snapshot, thay vì bị kernel OOM kill trong im lặng."
+    },
+    {
+      "type": "diagram",
+      "caption": "Kỹ thuật ba snapshot tách phần tăng một lần (warm-up, cache lấp đầy tới giới hạn) khỏi leak thật, là thứ tăng ở mọi khoảng."
+    },
+    {
+      "type": "explanation",
+      "title": "CPU profiling và flame graph",
+      "content": "Khi CPU gần 100% hoặc một route chậm ngay cả lúc server rảnh, bạn cần biết hàm nào đang đốt CPU. **Sampling CPU profiler** ngắt process hàng nghìn lần mỗi giây và ghi lại JavaScript stack hiện tại; hàm nào xuất hiện trong nhiều sample là nơi thời gian bị tiêu tốn.\n\n**Các công cụ dùng được hiện nay:**\n\n- **`node --cpu-prof server.js`**: có sẵn. Ghi file `.cpuprofile` khi process thoát (`--cpu-prof-dir` để chọn nơi lưu). Mở bằng Chrome DevTools (panel Performance) hoặc speedscope.\n- **Inspector**: gắn vào bằng `--inspect` hoặc `SIGUSR1`, mở DevTools, ghi profile 30 giây dưới tải thật. Đây là cách phổ biến nhất để profile một instance đang chạy.\n- **`0x`**: bọc process của bạn và tạo flame graph HTML tương tác. Vẫn được phát hành và là công cụ local tốt.\n- **Clinic.js** (`clinic doctor`, `flame`, `bubbleprof`): README của nó giờ ghi rõ là **không còn được bảo trì tích cực** và có thể cho kết quả không chính xác trên các phiên bản Node hiện tại. Có thể nhắc tới trong interview như bối cảnh lịch sử, nhưng đừng xây quy trình làm việc dựa vào nó.\n- **`perf` của Linux** với `node --perf-basic-prof`: thấy được cả frame native (GC, libuv, C++ addon), hữu ích khi JavaScript profile không giải thích được mức CPU.\n- **Continuous profiling** (Grafana Pyroscope, Datadog, Elastic): profile luôn bật, overhead thấp, từ mọi instance, nên bạn có thể so \"trước khi deploy\" với \"sau khi deploy\" thay vì phải tái hiện.\n\n**Đọc flame graph.** Mỗi ô là một hàm; ô nằm trên là hàm mà nó gọi. **Độ rộng là tỉ lệ sample**, tức thời gian CPU, còn trục dọc là độ sâu của stack. Trục ngang *không phải* thời gian: các stack được gộp và sắp xếp, nên thứ tự trái sang phải không mang ý nghĩa gì. (View \"flame chart\" của DevTools mới là biến thể theo thứ tự thời gian.) Hãy tìm **các \"cao nguyên\" rộng**: một ô rộng ở đỉnh một tháp là hàm đang tự làm việc. Nghi phạm thường gặp trong backend Node: `JSON.parse`/`JSON.stringify` payload nhiều megabyte, regex bị catastrophic backtracking, crypto đồng bộ (`pbkdf2Sync`, các biến thể sync của `bcrypt`), render template, sort hoặc deep-clone mảng lớn, và việc serialize log ở mức `debug` trên production.\n\nMột ô `(garbage collector)` rộng nghĩa là áp lực cấp phát chứ không phải code chậm: cách sửa là cấp phát ít hơn (stream thay vì buffer toàn bộ, tránh dựng các mảng trung gian khổng lồ) hoặc sửa leak đang giữ heap sát giới hạn."
+    },
+    {
+      "type": "explanation",
+      "title": "Event loop delay và event loop utilization",
+      "content": "CPU trung bình là chỉ số sinh tồn sai với Node. Một process có thể hiện 40% CPU trong khi từng request bị treo 300 ms, vì chỉ một khối việc đồng bộ 300 ms là chặn mọi thứ xếp hàng phía sau. Hai metric của runtime đo trực tiếp điều này:\n\n- **Event loop delay (lag)**: một timer kích hoạt trễ bao lâu so với thời điểm được lên lịch. `perf_hooks.monitorEventLoopDelay({ resolution: 10 })` trả về một histogram (giá trị tính bằng **nanosecond**) với `min`, `max`, `mean` và `percentile(p)`. Mức nền xấp xỉ độ phân giải lấy mẫu (ở đây 10 ms); phần vượt trên đó là thời gian loop bận làm việc khác. Hãy export **p99 và max** theo từng khoảng; giá trị mean che đi đúng những lần treo làm hỏng tail latency của bạn.\n- **Event loop utilization (ELU)**: `performance.eventLoopUtilization()` trả về tỉ lệ thời gian loop *không* ngồi chờ I/O, từ 0 đến 1. Truyền vào một lần đo trước đó để lấy phần chênh lệch cho một khoảng. ELU gần 1 nghĩa là main thread đã bão hòa CPU: thêm traffic chỉ làm hàng đợi dài thêm. Với Node, ELU là tín hiệu autoscaling tốt hơn CPU của container, vì nó đo đúng thread quan trọng nhất.\n\nĐọc hai chỉ số cùng nhau:\n\n| Event loop delay | ELU | Ý nghĩa |\n|---|---|---|\n| Thấp | Thấp | Khỏe mạnh, hoặc đang chờ thứ gì đó bên ngoài |\n| p99 có gai, mean thấp | Vừa phải | Thỉnh thoảng có khối việc đồng bộ lớn: tìm chúng bằng CPU profile |\n| Cao | ~1.0 | Main thread bão hòa: tối ưu code nóng, đẩy sang worker thread, hoặc thêm instance |\n| Thấp | Thấp, nhưng latency cao | Thời gian bị tiêu vào việc *chờ* chứ không phải tính toán: hãy nhìn ra ngoài loop |\n\nPhần lớn APM agent và default metrics của `prom-client` đã export event loop lag; hãy kiểm tra công cụ của bạn báo cáo gì (mean hay p99) trước khi dựa vào nó."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "Một lần chạy điển hình in ra `lag p50=11.0ms p99=159.9ms max=160.2ms` và `event loop utilization=30%`. p50 chỉ là độ phân giải lấy mẫu 10 ms: phần lớn thời gian loop rảnh. p99 lộ ra các khối 150 ms: request nào tới đúng lúc đó phải chờ tới 150 ms trước khi Node kịp đọc nó. ELU là 30% vì 4 khối × 150 ms = 600 ms trên tổng 2,000 ms là thời gian bận. CPU trung bình trông vẫn ổn trong trường hợp này; chính p99 lag mới giải thích được các request chậm.",
+      "label": "Sức khỏe event loop"
+    },
+    {
+      "type": "explanation",
+      "title": "Chẩn đoán p99 latency cao",
+      "content": "\"p50 ổn nhưng p99 là 900 ms\" là câu hỏi interview về hiệu năng Node phổ biến nhất, vì nó kiểm tra xem bạn có tách được *tính toán* khỏi *chờ đợi* hay không. Đi qua theo thứ tự sau:\n\n1. **Xảy ra ở mọi nơi hay chỉ một route/tenant?** Chia latency theo route, status và instance. Chỉ một instance thì nghĩ tới noisy neighbour, một node lỗi, hoặc leak trên pod đó. Chỉ một route thì profile route đó.\n2. **Event loop có bị chặn không?** Xem event loop delay p99 và ELU. Nếu gai của lag khớp với gai của latency, thời gian đang bị tiêu vào việc đồng bộ trên main thread: chụp CPU profile dưới tải và tìm các cao nguyên rộng. Thủ phạm thường gặp: `JSON.stringify` một response lớn, crypto đồng bộ, regex backtracking, một lệnh `fs.readFileSync` \"nhỏ thôi\" nằm trên đường nóng.\n3. **Có phải GC không?** Heap sát giới hạn gây ra các lần major GC dài và dày. `--trace-gc` hoặc metric GC của APM cho thấy thời gian pause. Leak thường lộ ra đầu tiên dưới dạng vấn đề p99, vài giờ trước khi OOM.\n4. **Có đang chờ pool không?** Nếu lag thấp mà latency cao, request đang chờ. Trường hợp kinh điển là **connection pool của DB**: `Pool` của `pg` mặc định `max: 10`. Có 10 query chậm đang chạy thì request thứ 11 xếp hàng ngay trong process của bạn; DB trông rảnh còn trace có một khoảng trống trước span của query. Hãy đo thời gian chờ pool. Thread pool của libuv (mặc định 4 thread, dùng cho `fs`, `dns.lookup`, `crypto.pbkdf2` và `zlib`) cũng có thể bão hòa theo cách tương tự; xem chương Node runtime internals.\n5. **Có phải downstream không?** Distributed trace cho thấy span con nào dài ra. Dependency chậm cần timeout (`AbortSignal.timeout(ms)` trên `fetch`), circuit breaker, và riêng với tail latency thì cần hedged request hoặc cache.\n6. **Có phải do nền tảng không?** Trong Kubernetes, CPU **limit** gây ra CFS throttling: khi đã dùng hết quota, container bị tạm dừng tới hết mỗi chu kỳ 100 ms, và điều này hiện ra thành các gai latency định kỳ dù CPU trung bình không cao. Kiểm tra các metric `container_cpu_cfs_throttled`. Cũng nên xem cold start sau deploy (JIT warm-up, cache rỗng, kết nối TLS mới) và DNS lookup không có cache.\n\nLuôn xác nhận bằng dữ liệu trước khi sửa: một giả thuyết như \"là do GC\" phải dự đoán được điều gì đó đo được (metric GC pause khớp với các gai latency), rồi bạn kiểm tra điều đó."
+    },
+    {
+      "type": "diagram",
+      "caption": "Phép tách đầu tiên là bản thân event loop có bận hay không. Bận thì profile CPU. Không bận nghĩa là request đang chờ ở đâu đó: một pool, một dependency, hoặc nền tảng."
+    },
+    {
+      "type": "explanation",
+      "title": "Graceful shutdown trên Kubernetes",
+      "content": "Mỗi lần deploy, scale-down hay drain node đều terminate pod. Nếu process chết ngay, các request đang xử lý thất bại và client thấy 502/503. Graceful shutdown phải tính tới cách Kubernetes thực sự terminate một pod:\n\n1. Pod được đánh dấu **Terminating**. Sau đó hai việc diễn ra **song song**: pod bị gỡ khỏi endpoints của Service (thay đổi này lan tới kube-proxy, ingress controller và load balancer của cloud trong vài giây tiếp theo), và kubelet chạy **hook `preStop`** của container, rồi gửi **`SIGTERM`** tới PID 1.\n2. Nếu container vẫn còn chạy sau **`terminationGracePeriodSeconds`** (mặc định **30 s**, *đã bao gồm* thời gian `preStop`), nó nhận `SIGKILL`.\n\nVì race condition ở bước 1, pod vẫn có thể nhận request mới trong vài giây sau `SIGTERM`. Cách khắc phục chuẩn là một lệnh sleep ngắn trong `preStop` (5–10 s): process tiếp tục phục vụ bình thường trong lúc các load balancer cập nhật, và chỉ sau đó mới nhận `SIGTERM`. Các phiên bản Kubernetes mới có action `sleep` gốc cho `preStop`; với bản cũ hơn dùng `exec: { command: [\"sleep\", \"5\"] }`, cách này cần có binary `sleep` trong image.\n\nKhi nhận `SIGTERM`, process Node nên:\n\n1. Tự đánh dấu là chưa sẵn sàng (readiness probe trả 503) và ngừng nhận kết nối mới: `server.close()`.\n2. Để các request đang xử lý chạy xong. Từ **Node 19**, `server.close()` cũng đóng các kết nối keep-alive đang rảnh; kết nối đang bận sẽ đóng sau khi xong response hiện tại. Đặt `Connection: close` trên các response được ghi trong lúc shutdown để client không dùng lại socket. `server.closeAllConnections()` (Node 18.2+) là cú dừng cứng khi hết hạn.\n3. Dừng công việc nền: queue consumer ngừng lấy message, xử lý xong hoặc nack message hiện tại; các timer kiểu cron được clear.\n4. Đóng tài nguyên theo thứ tự ngược với lúc tạo: HTTP server → consumer → DB pool (`pool.end()`) → Redis → flush telemetry và log.\n5. Thoát với code 0, kèm một timeout cứng (ngắn hơn hẳn grace period) để ép thoát nếu có gì đó bị treo.\n\nCó hai cạm bẫy container khiến mọi thứ trên trở nên vô nghĩa. Thứ nhất, hãy chạy **`node` trực tiếp làm PID 1** (`CMD [\"node\", \"server.js\"]`), đừng qua `npm start` hay dạng shell của `CMD`: lớp bọc có thể không chuyển tiếp `SIGTERM`, nên Node không bao giờ thấy nó và bị kill sau 30 s. Thứ hai, nếu Node là PID 1 mà bạn **không** cài handler cho `SIGTERM`, signal bị bỏ qua (kernel không áp dụng hành động mặc định nào cho PID 1), nên mỗi lần shutdown đều phải chờ hết grace period. Hoặc xử lý signal, hoặc dùng một init như `tini` (`docker run --init`).\n\n**Keep-alive timeout.** `server.keepAliveTimeout` của Node mặc định là **5 s**. AWS ALB mặc định giữ kết nối rảnh **60 s**. Nếu Node đóng một socket rảnh đúng lúc load balancer dùng lại nó, LB sẽ trả 502. Quy tắc: keep-alive timeout của server phía sau phải **dài hơn** idle timeout của load balancer, ví dụ `keepAliveTimeout = 65_000` khi đứng sau ALB."
+    },
+    {
+      "type": "diagram",
+      "caption": "Việc gỡ khỏi endpoints và SIGTERM chạy đua với nhau. Lệnh sleep trong preStop cho các load balancer thời gian ngừng định tuyến trước khi process bắt đầu drain. Toàn bộ chuỗi phải nằm gọn trong grace period."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Đã test bằng cách khởi động server, gửi một request tới `/slow`, rồi gửi `SIGTERM` sau 300 ms. Log cho thấy `SIGTERM: draining`, rồi request đang xử lý vẫn hoàn tất với `done`, rồi `closed cleanly` và exit 0. Một kết nối mới tạo sau `SIGTERM` bị từ chối vì listening socket đã đóng; đó chính là lý do lệnh sleep của `preStop` phải diễn ra *trước* `SIGTERM`, khi server vẫn còn nhận kết nối. Trên production, framework bọc sẵn việc này: Fastify có `fastify.close()` với các hook `onClose`, NestJS có `app.enableShutdownHooks()`, còn các thư viện như `http-terminator` hay `close-with-grace` lo phần quản lý timeout.",
+      "label": "Graceful shutdown"
+    },
+    {
+      "type": "explanation",
+      "title": "Structured logging với pino, và health check",
+      "content": "**pino** là structured logger mặc định trên thực tế cho backend Node (Fastify tích hợp sẵn). Nó ghi JSON theo từng dòng và nhanh vì làm rất ít việc trên đường nóng; việc format, gửi đi và pretty-print diễn ra ở chỗ khác: `pino-pretty` khi chạy local, hoặc **transport** chạy trong một worker thread. Những thực hành trên production quan trọng cho việc debug:\n\n- **Mỗi dòng một object JSON ra stdout**, để nền tảng thu thập (Fluent Bit, Vector, agent của cloud). Đừng ghi file log bên trong container.\n- **Request context trên mọi dòng** qua `logger.child({ reqId })` cho mỗi request, hoặc một `mixin()` đọc store của `AsyncLocalStorage`, cộng thêm `trace_id` của OpenTelemetry để log liên kết được với trace.\n- **Truyền lỗi dưới dạng `err`** (`log.error({ err }, 'charge failed')`) để serializer của pino ghi lại `type`, `message`, `stack` và `cause`.\n- **`redact` secret** (`req.headers.authorization`, `*.password`) ngay trong config, đừng trông vào sự cẩn thận của developer.\n- **Level đổi được mà không cần deploy**: một biến môi trường hay endpoint admin chuyển một instance sang `debug` trong mười phút có giá trị hơn nhiều so với bật `debug` mọi nơi mọi lúc.\n\n**Health check** báo cho orchestrator hai điều khác nhau, và nhầm lẫn chúng gây ra sự cố:\n\n- **Liveness** (`/healthz`): \"process này có bị kẹt và cần restart không?\" Giữ nó thật đơn giản: trả 200 nếu event loop còn trả lời được. **Đừng bao giờ kiểm tra database ở đây**: khi DB chập chờn, mọi pod đều fail liveness, Kubernetes restart tất cả cùng lúc, và một trục trặc DB ngắn trở thành sự cố toàn hệ thống.\n- **Readiness** (`/readyz`): \"instance này có nên nhận traffic ngay bây giờ không?\" Trả 503 khi đang khởi động, khi đang drain lúc shutdown, hoặc khi một dependency bắt buộc không dùng được. Fail readiness sẽ gỡ pod khỏi load balancer mà không restart nó.\n- **Startup probe**: dành cho quá trình khởi động chậm (migration, warm-up cache), để liveness không giết một pod vẫn đang khởi động.\n\nĐặt timeout của probe có tính tới event loop: nếu một job đồng bộ 2 giây chặn loop mà liveness timeout là 1 s, Kubernetes sẽ restart một pod hoàn toàn khỏe mạnh."
+    },
+    {
+      "type": "explanation",
+      "title": "Sai lầm phổ biến",
+      "content": "- **`process.on('uncaughtException', log)` rồi chạy tiếp.** Process tiếp tục phục vụ với trạng thái đã hỏng. Hãy log, rồi thoát.\n- **Nuốt rejection** bằng `.catch(() => {})`, hoặc gọi hàm `async` kiểu \"bắn rồi quên\" mà không có `.catch`. Cách đầu che giấu operational error; cách sau làm process crash trên Node 15+.\n- **Bắt mọi thứ thành 500**: lỗi validation và not-found thành 500, alert bị nhiễu, và bug thật lẫn vào trong đống nhiễu. Hãy map operational error sang đúng mã 4xx.\n- **Log lỗi mà thiếu stack hoặc request ID** (`log.error(err.message)`). Bạn sẽ biết *cái gì* nhưng không biết *ở đâu* hay *request nào*.\n- **Tăng `setMaxListeners` để tắt cảnh báo leak** thay vì tìm ra ai đang thêm listener theo từng request.\n- **Chụp heap snapshot trên một instance đang ở 90% bộ nhớ** mà vẫn phục vụ traffic. Snapshot làm nó đóng băng và có thể khiến nó bị OOM kill.\n- **Để nguyên `--inspect=0.0.0.0`.** Giao thức inspector cho phép thực thi code tùy ý; ai truy cập được cổng 9229 là chiếm được process. Hãy bind vào localhost và đi qua tunnel.\n- **Liveness probe kiểm tra database**, biến một trục trặc của dependency thành một cơn bão restart.\n- **`CMD npm start` trong Dockerfile**, khiến `SIGTERM` không bao giờ tới được Node, mỗi lần deploy phải chờ 30 s rồi rớt request.\n- **Keep-alive mặc định 5 s của Node đứng sau load balancer 60 s**, sinh ra những lỗi 502 lác đác mà không ai tái hiện được.\n- **Theo dõi CPU trung bình và latency trung bình.** Vấn đề của Node nằm ở phần đuôi: hãy theo dõi event loop delay p99, ELU và latency p99."
+    },
+    {
+      "type": "callout",
+      "content": "**Công cụ chẩn đoán có cái giá của nó.** Heap snapshot chặn event loop và có thể làm lượng bộ nhớ dùng tăng gần gấp đôi; CPU profile thêm overhead trong lúc ghi; `--inspect` mở ra một cổng cho phép thực thi code từ xa. Trên production: chọn một instance, rút nó khỏi load balancer trước (cho readiness fail), chừa bộ nhớ dư, bind inspector vào `127.0.0.1` và truy cập qua `kubectl port-forward`, rồi gỡ các flag debug khi xong việc. Với vấn đề chỉ lộ ra ở quy mô đầy đủ, hãy ưu tiên các tín hiệu luôn bật, overhead thấp (metric của event loop, continuous profiling, `--heapsnapshot-near-heap-limit`) thay vì chụp thủ công."
+    },
+    {
+      "type": "explanation",
+      "title": "Chủ đề này xuất hiện trong interview thế nào",
+      "content": "**\"Bộ nhớ của service Node bên mình tăng dần tới khi bị OOMKilled sau vài tiếng. Bạn debug thế nào?\"**\n- *Câu trả lời mức mid:* chụp heap snapshot và tìm object lớn; kiểm tra cache và listener.\n- *Senior bổ sung:* trước hết xác nhận đó là leak (đáy tăng dần dưới tải không đổi, không chỉ là warm-up) và nó nằm trong heap hay ngoài heap (`heapUsed` so với `external`/RSS). Đặt `--max-old-space-size` thấp hơn giới hạn của container và bật `--heapsnapshot-near-heap-limit` để lần crash tới để lại bằng chứng. Dùng phép so sánh ba snapshot và chuỗi Retainers để tìm ra thứ đang giữ. Đối chiếu thời điểm bắt đầu tăng với một lần deploy. Giảm thiểu ngắn hạn: thêm replica hoặc restart theo lịch trong lúc sửa, và nói rõ đó chỉ là biện pháp tạm. Thêm regression test hoặc kiểm tra mức tăng bộ nhớ trong load test.\n\n**\"p99 tăng từ 80 ms lên 900 ms, CPU là 30%. Bạn nhìn vào đâu?\"**\n- *Mid:* kiểm tra query DB chậm và thêm cache.\n- *Senior:* tách tính toán khỏi chờ đợi bằng event loop delay p99 và ELU. Nếu loop bị chặn, profile CPU dưới tải. Nếu không, tìm chỗ đang chờ: thời gian chờ pool (`pg` mặc định 10 connection), libuv pool, các span downstream, CFS throttling do CPU limit. Nhắc rằng giá trị trung bình che giấu điều này, và bạn sẽ xác nhận từng giả thuyết bằng một metric trước khi thay đổi gì.\n\n**\"Chuyện gì xảy ra khi một promise bị reject mà không ai bắt?\"**\n- *Mid:* bạn nhận được một cảnh báo.\n- *Senior:* từ Node 15, mặc định process crash với exit code 1 (`--unhandled-rejections=throw`), trừ khi có listener `unhandledRejection`. Giải thích operational error và programmer error, vì sao listener nên log rồi thoát, và vì sao supervisor cùng nhiều replica làm cho việc crash rồi restart trở nên an toàn.\n\n**\"Làm sao để deploy một Node API trên Kubernetes mà không downtime?\"**\n- *Khung câu trả lời senior:* rolling update có readiness probe; lệnh sleep trong `preStop` để bù thời gian lan truyền endpoints; khi nhận `SIGTERM` thì fail readiness, `server.close()`, xả keep-alive, dừng consumer, đóng pool, thoát trước khi hết grace period; `node` là PID 1; keep-alive timeout dài hơn idle timeout của LB; liveness không phụ thuộc DB.\n\n**\"Làm sao để request ID có trong mọi dòng log mà không phải truyền đi khắp nơi?\"**\n- Dùng `AsyncLocalStorage` đặt trong middleware đầu tiên, đọc bởi `mixin` của pino hoặc một child logger; nhắc rằng OpenTelemetry dùng cùng cơ chế, rằng Node 24 đã chuyển nó sang `AsyncContextFrame`, và context có thể bị mất ở ranh giới của một số thư viện."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Operational error** (input sai, timeout, ECONNREFUSED) được xử lý và chuyển thành response; **programmer error** (TypeError, vi phạm invariant) là bug: log ở mức fatal, thoát, để supervisor restart.",
+        "Từ **Node 15**, unhandled rejection làm process crash với exit code 1 trừ khi có listener `unhandledRejection`. Sau `uncaughtException` thì không an toàn để chạy tiếp: log, flush, `process.exit(1)`.",
+        "Exit code: **1** lỗi không được bắt, **137** SIGKILL (thường là OOMKilled hoặc quá grace period), **143** SIGTERM không được xử lý.",
+        "`AsyncLocalStorage` mang request context (request ID, trace ID, user) qua các `await`; async stack trace chỉ hoạt động qua `await`, và stack mặc định giới hạn 10 frame (`--stack-trace-limit`).",
+        "Leak = đáy heap tăng dần dưới tải không đổi. Nguyên nhân thường gặp: cache cấp module không giới hạn, listener thêm theo request, closure giữ dữ liệu, interval không clear, metric có cardinality cao; xem `external`/`arrayBuffers` cho phần tăng ngoài heap.",
+        "Tìm leak bằng **so sánh ba snapshot** cùng chuỗi Retainers; snapshot là thao tác đồng bộ và cần bộ nhớ dư, nên rút instance khỏi traffic trước. Dùng `--heapsnapshot-near-heap-limit` và đặt `--max-old-space-size` khoảng 75% giới hạn container.",
+        "CPU: dùng `--cpu-prof` hoặc inspector, đọc flame graph theo **độ rộng** (trục ngang không phải thời gian). 0x vẫn dùng được; **Clinic.js không còn được bảo trì tích cực**.",
+        "Theo dõi **event loop delay p99** (`monitorEventLoopDelay`, đơn vị nanosecond) và **ELU** (`performance.eventLoopUtilization()`), không phải CPU trung bình. Lag cao nghĩa là loop bận (profile); latency cao mà lag thấp nghĩa là đang chờ (pool, downstream, throttling).",
+        "Graceful shutdown: sleep trong `preStop` → SIGTERM → fail readiness → `server.close()` (đóng keep-alive rảnh từ Node 19) → drain → đóng pool → exit 0 trước `terminationGracePeriodSeconds` (30 s). Chạy `node` làm PID 1, và đặt `keepAliveTimeout` dài hơn idle timeout của LB (ALB 60 s so với Node 5 s).",
+        "Liveness không được kiểm tra dependency; readiness thì có thể. Log JSON ra stdout bằng pino, request ID trên mọi dòng, lỗi truyền dưới dạng `err`, secret được redact."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Một service Node 24 không có listener `unhandledRejection` hay `uncaughtException`. Một route gọi `sendEmail(user)` mà không `await` cũng không `.catch()`, và promise bị reject. Chuyện gì xảy ra?",
+      "options": [
+        "Một cảnh báo deprecation được in ra và request tiếp tục bình thường.",
+        "Rejection bị ném lại như một uncaught exception và process thoát với code 1.",
+        "Express bắt được nó và chỉ trả 500 cho request đó.",
+        "Không có gì cả: rejection bị bỏ qua lặng lẽ trừ khi sau đó có handler được gắn vào."
+      ],
+      "explanation": "Từ Node 15, mặc định là `--unhandled-rejections=throw`: khi không có listener `unhandledRejection`, rejection trở thành uncaught exception và process thoát với code 1. Hành vi chỉ cảnh báo là của trước Node 15. Framework không thể bắt một promise mà handler không hề return hay await."
+    },
+    {
+      "id": "q2",
+      "question": "Vì sao `process.on(\"uncaughtException\", (e) => logger.error(e))` mà không thoát được coi là có hại?",
+      "options": [
+        "Nó khiến process thoát ngay mà không flush log.",
+        "Node bỏ qua listener này ở chế độ production.",
+        "Process tiếp tục phục vụ request trong một trạng thái không xác định: lock, connection của pool hay dữ liệu trong bộ nhớ có thể mới cập nhật dở dang.",
+        "Nó tắt async stack trace cho tới hết vòng đời của process."
+      ],
+      "explanation": "Cài listener khiến Node không thoát nữa, và tài liệu Node nói không an toàn để tiếp tục hoạt động bình thường sau đó. Exception có thể đã cắt ngang code giữa chừng một thao tác cập nhật. Pattern đúng là log, flush, thoát, và để supervisor restart một process sạch."
+    },
+    {
+      "id": "q3",
+      "question": "Một pod hiện `Last State: Terminated, Exit Code: 137`. Nguyên nhân khả dĩ nhất là gì?",
+      "options": [
+        "Container bị SIGKILL, thường do vượt giới hạn bộ nhớ (OOMKilled) hoặc không thoát kịp trong grace period.",
+        "Một exception JavaScript không được bắt.",
+        "Readiness probe bị fail.",
+        "Process đã xử lý SIGTERM và thoát gọn gàng."
+      ],
+      "explanation": "137 = 128 + 9 (SIGKILL). Cả OOM killer của kernel lẫn kubelet sau `terminationGracePeriodSeconds` đều dùng SIGKILL. Uncaught exception cho exit 1. Readiness probe fail chỉ gỡ pod khỏi endpoints chứ không kill nó. Thoát gọn sau SIGTERM là 0."
+    },
+    {
+      "id": "q4",
+      "question": "Quan sát nào là bằng chứng mạnh nhất cho memory leak, thay vì hành vi bình thường của heap?",
+      "options": [
+        "RSS nhảy từ 150 MB lên 400 MB trong một đợt traffic tăng đột biến rồi giữ nguyên ở đó.",
+        "heapUsed tăng giữa các lần GC và giảm mạnh ở mỗi lần major GC.",
+        "Bộ nhớ tăng nhanh trong mười phút đầu sau deploy rồi đi ngang.",
+        "Dưới tải không đổi, mức heap thấp nhất sau GC cứ tăng dần giờ này qua giờ khác."
+      ],
+      "explanation": "Leak là bộ nhớ vẫn được tham chiếu nhưng vô dụng tích tụ lại, nên đáy sau GC tăng dần dưới tải ổn định (hình bậc thang). Hình răng cưa là bình thường; RSS không co lại sau đợt tăng đột biến là hành vi bình thường của V8/allocator; tăng sớm rồi đi ngang là warm-up hoặc một cache có giới hạn đang được lấp đầy."
+    },
+    {
+      "id": "q5",
+      "question": "Trong kỹ thuật ba snapshot, sau khi tìm được một loại object tăng ở mọi khoảng, điều gì cho bạn biết cần sửa code nào?",
+      "options": [
+        "Biểu đồ tròn Statistics của snapshot mới nhất.",
+        "Chuỗi Retainers của một trong các object đang tăng, cho thấy thứ gì giữ nó còn được tham chiếu.",
+        "Cột shallow size sắp xếp giảm dần.",
+        "Thứ tự các object xuất hiện trong view Summary."
+      ],
+      "explanation": "Mức tăng cho bạn biết cái gì đang leak; đường retainer (ví dụ một entry trong `Map` được `sessionCache` trong `cache.js` giữ) cho biết ai đang giữ nó, và chỉ ra dòng code. Kích thước và biểu đồ chỉ cho thấy cái gì lớn, không cho biết vì sao nó còn sống."
+    },
+    {
+      "id": "q6",
+      "question": "Trong một CPU flame graph, một ô hàm rất rộng gần đỉnh của một tháp. Điều đó nghĩa là gì?",
+      "options": [
+        "Hàm đó chạy sớm trong bản ghi, vì trục ngang là thời gian.",
+        "Hàm đó có một call stack sâu bên dưới.",
+        "Bản thân hàm đó đang chạy trên CPU trong một tỉ lệ lớn các sample: đó là điểm nóng.",
+        "Hàm đó được gọi nhiều lần, bất kể mỗi lần gọi mất bao lâu."
+      ],
+      "explanation": "Độ rộng là tỉ lệ sample (thời gian CPU); trục ngang được sắp xếp chứ không theo thời gian. Ô rộng ở đỉnh tháp là hàm tự làm việc chứ không phải các hàm con. Nhiều lần gọi rẻ và vài lần gọi đắt có thể trông giống nhau, vì chỉ thời gian được lấy mẫu mới tính."
+    },
+    {
+      "id": "q7",
+      "question": "Một service có p99 latency 900 ms. Event loop delay p99 là 12 ms và ELU là 0.2. Bước tiếp theo nào khớp nhất với bằng chứng?",
+      "options": [
+        "Tìm chỗ đang chờ bên ngoài loop: thời gian chờ pool DB, span downstream, CPU throttling.",
+        "Chụp CPU profile để tìm hàm đồng bộ đang nóng.",
+        "Chuyển việc xử lý request sang worker thread.",
+        "Tăng `--max-old-space-size` để giảm GC pause."
+      ],
+      "explanation": "Lag thấp và ELU thấp nghĩa là main thread phần lớn đang rảnh, nên request chậm vì đang chờ chứ không phải đang tính toán. CPU profile hay worker thread giải quyết loop bận. GC pause thì sẽ hiện ra trong event loop delay."
+    },
+    {
+      "id": "q8",
+      "question": "Đứng sau một AWS ALB (idle timeout 60 s), một service Node thỉnh thoảng trả 502 mà không ai tái hiện được. Thiết lập nào là nguyên nhân kinh điển?",
+      "options": [
+        "`server.headersTimeout` dài hơn timeout của ALB.",
+        "`UV_THREADPOOL_SIZE` để nguyên ở 4.",
+        "Chu kỳ của readiness probe quá ngắn.",
+        "`keepAliveTimeout` của Node (mặc định 5 s) ngắn hơn idle timeout của ALB, nên Node đóng những socket mà ALB sắp dùng lại."
+      ],
+      "explanation": "Nếu server phía sau đóng một kết nối keep-alive rảnh trước, load balancer có thể gửi request lên một socket đang bị đóng và trả 502. Keep-alive timeout của server phía sau phải dài hơn idle timeout của LB, ví dụ `keepAliveTimeout = 65_000`."
+    },
+    {
+      "id": "q9",
+      "question": "Vì sao các deployment Kubernetes cho service Node thường thêm lệnh sleep vài giây trong `preStop`?",
+      "options": [
+        "Để V8 có thời gian chạy một lần garbage collection cuối cùng.",
+        "Vì việc gỡ khỏi endpoints và SIGTERM diễn ra song song, nên pod vẫn có thể nhận request mới trong chốc lát. Lệnh sleep giữ nó tiếp tục phục vụ cho tới khi các load balancer ngừng định tuyến.",
+        "Vì Node bỏ qua SIGTERM đầu tiên nó nhận được.",
+        "Để kéo dài `terminationGracePeriodSeconds` quá 30 s."
+      ],
+      "explanation": "Việc gỡ khỏi endpoints của Service lan truyền bất đồng bộ trong khi kubelet chạy preStop và gửi SIGTERM. Không có lệnh sleep, server có thể đóng listener trong khi traffic vẫn đang được định tuyến tới nó. Thời gian preStop được tính vào grace period chứ không kéo dài nó."
+    },
+    {
+      "id": "q10",
+      "question": "Thiết kế liveness probe nào an toàn nhất cho một Node API phụ thuộc vào PostgreSQL?",
+      "options": [
+        "Liveness chạy `SELECT 1` để pod nào mất kết nối DB thì bị restart.",
+        "Liveness và readiness dùng chung một endpoint kiểm tra mọi dependency.",
+        "Liveness trả 200 nếu process còn phản hồi được; kiểm tra dependency và trạng thái drain đặt ở readiness.",
+        "Không dùng probe nào, trông vào việc process tự crash."
+      ],
+      "explanation": "Nếu liveness kiểm tra database, một lần DB gián đoạn ngắn làm mọi pod fail liveness và Kubernetes restart tất cả cùng lúc, biến một trục trặc nhỏ thành sự cố. Readiness mới là chỗ đúng cho việc kiểm tra dependency và trạng thái drain, vì fail readiness chỉ gỡ pod khỏi load balancing."
+    }
+  ]
+}

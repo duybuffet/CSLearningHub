@@ -1,0 +1,237 @@
+{
+  "sourceHash": "5f3576942384",
+  "title": "Bên trong runtime Node.js (Node.js Runtime Internals)",
+  "tagline": "Chuyện gì thực sự xảy ra giữa code JavaScript của bạn và hệ điều hành: V8, các phase của event loop libuv, threadpool, garbage collector và module loader.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Phần cơ bản về event loop thì bạn đã biết: code đồng bộ chạy trước, rồi tới microtask, rồi tới macrotask kế tiếp (hai chương Async & the Event Loop và JavaScript Event Loop đã nói kỹ). Interview Node.js ở mức senior sẽ hỏi sâu thêm một tầng. Họ hỏi *thread nào* chạy `fs.readFile` của bạn, vì sao tám lần hash `bcrypt` lại làm một lần đọc file chẳng liên quan bị chậm, vì sao `setTimeout(fn, 0)` và `setImmediate(fn)` đổi thứ tự giữa các lần chạy, `--max-old-space-size` nên đặt bao nhiêu trong container 1 GB, và một service CommonJS có `require()` được package chỉ có ESM không.\n\nChương này là tấm bản đồ runtime đứng sau những câu trả lời đó. Node.js gồm ba tầng ghép lại. **V8** chạy JavaScript và quản lý heap. **libuv** chạy event loop và một **threadpool** nhỏ. Các **binding** C++ của Node nối hai tầng này lại và đưa chúng ra thành `fs`, `net`, `crypto` cùng các module khác. Khi bạn chỉ ra được một thao tác nằm ở tầng nào, phần lớn hành vi \"kỳ lạ\" trên production trở nên dự đoán được: tail latency do loop bị block, threadpool âm thầm bị quá tải, GC pause, hay lỗi `ERR_REQUIRE_ASYNC_MODULE` sau khi nâng version một dependency.\n\nThông tin version trong chương này cập nhật tới tháng 11/2026: Node.js 26 là dòng Active LTS, còn 24 và 22 đang ở giai đoạn maintenance."
+    },
+    {
+      "type": "diagram",
+      "caption": "Một process Node.js. Code của bạn chạy trên một main thread bên trong V8. Network I/O đi qua API readiness của kernel (epoll/kqueue/IOCP) mà không cần thêm thread. Việc của file system, dns.lookup, crypto và zlib được đưa vào threadpool của libuv. Kết quả quay về main thread dưới dạng callback trong các phase của loop."
+    },
+    {
+      "type": "analogy",
+      "title": "Khách sạn chỉ có một lễ tân",
+      "content": "Hãy tưởng tượng một khách sạn chỉ có đúng **một lễ tân** (main thread). Lễ tân không bao giờ rời quầy và mỗi lúc chỉ tiếp một khách. Chính vì vậy khách sạn chạy nhanh: không họp hành, không bàn giao, và không có hai người giành cùng một booking (không cần lock).\n\nCó những yêu cầu chỉ cần một cuộc gọi. \"Báo tôi khi phòng 12 trống\" được giao cho hệ thống cảm biến của tòa nhà (epoll của kernel), và chuông sẽ reo khi phòng sẵn sàng. Bao nhiêu yêu cầu kiểu này cũng được, chẳng ai phải đứng chờ. Những việc khác thì cần người làm thật: khuân hành lý, xuống kho lưu trữ dưới tầng hầm lấy hồ sơ. Cho những việc đó khách sạn có **bốn porter** (threadpool của libuv). Nếu tám khách cùng cần khuân hành lý thì bốn người phải chờ, *và vị khách chỉ cần lấy một tập hồ sơ nhỏ trong kho cũng phải chờ theo*.\n\nCòn nếu một khách bắt lễ tân tự tay điền tờ khai 400 trang (một tác vụ CPU đồng bộ), cả sảnh phải đứng chờ: không ai check-in được, điện thoại reo không ai bắt, và quản lý (liveness probe của Kubernetes) kết luận là lễ tân đã chết."
+    },
+    {
+      "type": "explanation",
+      "title": "Ba tầng và ý nghĩa thật của \"single-threaded\"",
+      "content": "**V8** là JavaScript engine của Google. Nó parse và JIT-compile code của bạn (interpreter Ignition, sau đó các tầng Sparkplug, Maglev và TurboFan cho các hàm chạy nhiều), chạy code trên call stack, và sở hữu **JavaScript heap** cùng garbage collector. V8 không biết gì về file, socket hay timer.\n\n**libuv** là một thư viện C cung cấp **event loop**, I/O non-blocking chạy được trên nhiều nền tảng, timer, child process, signal, và một **threadpool** cho những việc mà hệ điều hành không làm bất đồng bộ được.\n\n**Binding và core library của Node** nối hai thứ trên. Khi bạn gọi `fs.readFile`, đoạn JavaScript trong `lib/fs.js` gọi một binding C++, binding này gửi một request vào libuv. Khi libuv báo xong, binding gọi ngược vào V8 để chạy callback của bạn.\n\n\"Node là single-threaded\" có nghĩa là **JavaScript của bạn chạy trên một thread**. Bản thân process thì có nhiều thread: main thread, threadpool của libuv (mặc định 4 thread, tạo ra ở lần dùng đầu tiên), vài thread platform của V8 cho việc marking GC song song và compile nền (`--v8-pool-size`), cộng thêm thread của inspector hay worker nếu có. Chạy `ps -M <pid>` (macOS) hoặc `ls /proc/<pid>/task` (Linux) trên một server đang rảnh, bạn thường sẽ thấy khoảng mười thread.\n\nHệ quả cần nói được trong interview: concurrency trong Node là kiểu **cooperative** (hợp tác). Hai request không bao giờ chạy JavaScript cùng một lúc, nên bạn không cần mutex cho một object thường. Nhưng mỗi callback phải xong thật nhanh, vì không gì có thể ngắt (preempt) nó."
+    },
+    {
+      "type": "explanation",
+      "title": "Hai kiểu async: readiness của kernel và threadpool",
+      "content": "libuv làm việc async theo hai cách rất khác nhau, và biết cái nào là cái nào giải thích được phần lớn các vấn đề về capacity.\n\n**1. I/O dựa trên readiness (không cần thêm thread).** Socket TCP và UDP, pipe, TTY, signal và I/O của child process dùng API readiness của hệ điều hành: **epoll** trên Linux, **kqueue** trên macOS/BSD, **IOCP** trên Windows. libuv đặt các file descriptor ở chế độ non-blocking rồi hỏi kernel \"báo tôi khi một trong 10.000 socket này có dữ liệu để đọc\". Một thread chờ được tất cả, nên một process Node có thể giữ hàng chục nghìn kết nối keep-alive hoặc WebSocket đang rảnh.\n\n**2. Threadpool (lời gọi blocking chạy ở chỗ khác).** Một số thao tác không có API non-blocking chung cho mọi nền tảng, nên libuv chạy lời gọi blocking trên một worker thread rồi báo cho loop khi xong:\n- **mọi API `fs` async** (cả callback lẫn `fs.promises`), trừ file watcher. Với epoll, file thường lúc nào cũng \"sẵn sàng\", nên readiness không giúp được gì. libuv có hỗ trợ io_uring thử nghiệm trên Linux, nhưng Node tắt nó theo mặc định.\n- **`dns.lookup()`**, vốn gọi hàm blocking `getaddrinfo()`. Đây là thứ `http.get('http://api.example.com')` dùng theo mặc định. Còn `dns.resolve*()` dùng thư viện c-ares qua socket và **không** dùng pool.\n- **`crypto` async**: `pbkdf2`, `scrypt`, `randomBytes`, `randomFill`, `generateKeyPair`. Native addon như `bcrypt` thường cũng đẩy việc vào chính pool này.\n- **`zlib` async**: nén gzip, deflate và brotli.\n\nPool được dùng chung bởi **mọi thứ** trong process. Một DNS server chậm, một đợt hash password hay một job gzip lớn có thể làm chậm những lần đọc file không liên quan. Chúng không block event loop, chúng chỉ chờ tới lượt có thread rảnh. Trên metric, triệu chứng là \"event loop delay vẫn ổn, nhưng một số request chậm\", một cái bẫy kinh điển khi debug production."
+    },
+    {
+      "type": "explanation",
+      "title": "Một vòng lặp của loop, nói cho chính xác",
+      "content": "Mỗi vòng của loop libuv chạy các phase sau theo đúng thứ tự (libuv 1.45 trở lên, có trong Node 20 trở đi):\n\n1. **pending callbacks**: các callback I/O bị hoãn từ vòng trước (ví dụ một số lỗi kết nối TCP).\n2. **idle, prepare**: hook nội bộ. Node dùng chúng để làm sổ sách, không chạy code của bạn.\n3. **poll**: tính timeout, chờ I/O trong epoll/kqueue, rồi chạy các callback I/O đã sẵn sàng: dữ liệu socket, job threadpool đã xong, kết nối mới. Có giới hạn cho mỗi vòng để poll không bỏ đói các phase khác.\n4. **check**: callback của `setImmediate`. Một immediate được tạo *trong* phase này sẽ chạy ở vòng **kế tiếp**, nên `setImmediate` đệ quy không thể bỏ đói I/O.\n5. **close callbacks**: event `'close'` của các handle đã bị hủy (`socket.destroy()`, `server.close()`).\n6. **timers**: callback `setTimeout`/`setInterval` đã tới hạn.\n\nCó hai chi tiết quan trọng. Thứ nhất, từ libuv 1.45 (Node 20), timer chạy **sau** poll trong mỗi vòng. Trước đó timer chạy ở đầu vòng. Để giữ tương thích, libuv vẫn chạy các timer đã tới hạn một lần *trước khi* vào loop. Thứ hai, **timeout của poll** quyết định process có ngủ hay không. Timeout bằng 0 (không block) nếu đang có immediate chờ hoặc có handle đang đóng, bằng thời gian tới timer gần nhất nếu có timer, và vô hạn nếu chỉ còn socket đang mở. Vì vậy một server Node đang rảnh dùng gần 0% CPU.\n\n**Khi nào process thoát?** Loop tiếp tục chạy chừng nào còn handle hoặc request được **ref**: một server đang listen, một socket đang mở, một timer đang chờ, một request fs đang chạy. `timer.unref()` và `socket.unref()` nói với libuv \"đừng sống tiếp chỉ vì tôi\". Cách này hữu ích cho interval flush metric, để nó không giữ một CLI chạy mãi."
+    },
+    {
+      "type": "diagram",
+      "caption": "Một vòng của loop libuv (Node 20+). Poll chỉ block khi không còn việc gì sẵn sàng: timeout của nó bằng 0 nếu có callback setImmediate đang chờ, nếu không thì bằng thời gian tới timer gần nhất."
+    },
+    {
+      "type": "explanation",
+      "title": "process.nextTick và microtask thực sự chạy ở đâu",
+      "content": "Quy tắc microtask không phải là một phase của libuv. Nó là **quy ước của Node.js bao quanh mỗi lần C++ gọi vào JavaScript**. Mỗi khi một phase của loop gọi một callback JS (timer, I/O xong, immediate), Node chạy `processTicksAndRejections()` ngay khi callback đó return:\n\n1. Chạy hết **hàng đợi `process.nextTick`**. Tick nào được thêm vào trong lúc chạy cũng chạy luôn trong lượt này.\n2. Chạy hết **hàng đợi microtask** của V8 (promise reaction, `queueMicrotask`, phần tiếp theo sau `await`).\n3. Nếu bước 2 sinh thêm tick mới, quay lại bước 1. Chỉ dừng khi cả hai hàng đợi đều rỗng.\n\nChỉ sau đó libuv mới chuyển sang callback kế tiếp trong phase. Hành vi \"sau mỗi callback\" này có từ Node 11, khi Node được chỉnh cho giống trình duyệt. Trước đó microtask chỉ chạy giữa các phase, nên các bài blog cũ cho ra thứ tự khác.\n\nĐã có Promise thì `nextTick` tồn tại để làm gì? Nó có từ trước (2010), và core dùng nó để giữ API **luôn bất đồng bộ một cách nhất quán**. Một `EventEmitter` tạo trong constructor có thể emit `'error'` ở tick kế tiếp, sau khi caller đã kịp gắn listener. Một hàm không bao giờ nên lúc thì gọi callback đồng bộ, lúc thì bất đồng bộ (vấn đề \"releasing Zalgo\"). Mặt trái của nó là nguy hiểm: `process.nextTick` đệ quy (hoặc một chuỗi promise không bao giờ chờ I/O) sẽ **bỏ đói loop**, vì nó không bao giờ trả quyền về libuv và poll không bao giờ được chạy. Tài liệu Node khuyên dùng `queueMicrotask` hoặc `setImmediate` cho code mới.\n\nNhắc lại từ chương trước: ở top level của một **ES module**, thân module tự nó chạy như một microtask, nên ở đó callback Promise chạy trước `nextTick`. Còn bên trong bất kỳ callback nào, tick luôn chạy trước."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Vòng lặp \"tick rồi tới microtask\" hiện rõ ở các dòng 1 đến 4. Promise do một tick tạo ra (3) chạy trước tick do một promise tạo ra (4), vì Node chạy hết từng hàng đợi rồi mới chuyển. Dòng 6 cho thấy việc chạy hết hàng đợi diễn ra sau **mỗi** immediate, không phải mỗi phase một lần: tick được tạo trong immediate A chạy trước khi immediate B bắt đầu. Timeout chạy cuối cùng vì ta đang ở poll, kế tiếp là check, và timers nằm ở cuối vòng. Thứ tự này xác định được chỉ vì mọi thứ bắt đầu bên trong một callback I/O.",
+      "label": "Ví dụ"
+    },
+    {
+      "type": "explanation",
+      "title": "setImmediate và setTimeout(fn, 0): khi nào thứ tự không xác định",
+      "content": "`setTimeout(fn, 0)` thực chất là `setTimeout(fn, 1)`: Node kẹp mọi delay dưới 1 ms (và trên 2^31−1 ms, kèm `TimeoutOverflowWarning`) về 1 ms. Một timer 1 ms đã hết hạn hay chưa là do đồng hồ thực quyết định, không phải loop.\n\n- **Gọi từ main module**: cả hai được đặt lịch trước khi loop bắt đầu. libuv chạy các timer đã tới hạn một lần trước khi vào loop. Nếu từ lúc gọi `setTimeout` tới đó mất hơn 1 ms, `timeout` in ra trước. Nếu chưa, loop đi tới poll (timeout 0 vì đang có immediate chờ), rồi check, và `immediate` in ra trước. **Kết quả phụ thuộc vào tốc độ máy và tải**, tức là không xác định. Trên laptop nhanh bạn có thể thấy cùng một thứ tự 100 lần liền, rồi lên CI lại ra thứ tự khác.\n- **Gọi từ callback I/O** (phase poll): check luôn đứng trước phase timers, nên `setImmediate` **luôn** chạy trước.\n- **Gọi từ callback `setImmediate`**: timer có thể chạy trong phase timers ở cuối vòng này nếu đã qua 1 ms. Immediate mới phải chờ phase check của vòng sau, nên một lần nữa kết quả tùy vào thời gian.\n\nQuy tắc thực tế: dùng `setImmediate` để **nhường loop** (cho I/O chạy, rồi làm tiếp). Chỉ dùng `setTimeout` khi bạn thật sự muốn nói tới thời gian thực. Đừng bao giờ viết test phụ thuộc vào thứ tự tương đối của hai cái này. Và nhớ rằng timer là delay *tối thiểu*: một timer 10 ms trên một loop bị block 400 ms sẽ chạy sau 400 ms."
+    },
+    {
+      "type": "explanation",
+      "title": "Threadpool của libuv trong thực tế",
+      "content": "**Kích thước.** Mặc định là **4 thread**. `UV_THREADPOOL_SIZE` đặt lại con số này, tối đa 1024 theo giới hạn của libuv. Hãy đặt nó **trong environment lúc process khởi động** (`UV_THREADPOOL_SIZE=16 node server.js`, hoặc trong env của Dockerfile/K8s). Gán `process.env.UV_THREADPOOL_SIZE` bên trong code thì không đảm bảo có tác dụng, vì có thể pool đã được tạo rồi. Các worker thread (`worker_threads`) dùng chung pool này.\n\n**Chọn kích thước.** Pool chủ yếu chạy việc *blocking*. Với việc chờ disk và DNS, số thread nhiều hơn số core cũng không sao. Với việc CPU (pbkdf2, scrypt, zlib), thread vượt quá số core chỉ chia nhau thời gian trên cùng những CPU đó. Điểm khởi đầu phổ biến cho một API server có hash password hoặc nén response là pool size ≈ số core, nhưng hãy đo. Trong container giới hạn 2 CPU, 64 thread pool chỉ làm tăng context switch.\n\n**Cái bẫy DNS.** Mỗi request HTTP đi ra một hostname mà không có kết nối keep-alive đều chạy `dns.lookup` trên pool. Nếu resolver chậm (timeout 5 s vì `/etc/resolv.conf` cấu hình sai, hoặc CoreDNS bị quá tải), bốn lần lookup chậm chiếm trọn pool, và việc đọc file lẫn hash password của bạn cũng đứng theo. Cách giảm thiểu: **agent keep-alive** (dùng lại kết nối, khỏi lookup cho mỗi request; global agent mặc định đã bật keep-alive từ Node 19), một DNS cache (ví dụ `cacheable-lookup`), hoặc một hàm `lookup` tùy chỉnh dùng `dns.resolve4`.\n\n**Không nằm trong pool:** network I/O, timer và các API đồng bộ. `fs.readFileSync`, `crypto.pbkdf2Sync` và `zlib.gzipSync` chạy **trên main thread** và block loop suốt thời gian chạy."
+    },
+    {
+      "type": "diagram",
+      "caption": "Threadpool là một hàng đợi FIFO dùng chung. Khi bốn lần hash dài chiếm hết thread, một lần đọc file 1 ms cũng phải chờ phía sau, dù bản thân event loop đang rảnh."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Hãy chạy trên máy của bạn với cả hai kích thước pool. Hình dạng hai đợt với 4 thread là dấu hiệu đặc trưng của pool bị bão hòa. Trên production nó hiện ra thành latency của fs hoặc DNS tăng theo lưu lượng hash password hay nén, trong khi event loop delay vẫn thấp. Để ý pool lớn hơn sửa được gì và không sửa được gì: việc xếp hàng biến mất, nhưng các lần hash nặng CPU vẫn tranh nhau cùng các core. Nếu hash mới là nút thắt thật, bạn cần thêm core hoặc thêm process, không phải thêm thread.",
+      "label": "Ví dụ"
+    },
+    {
+      "type": "explanation",
+      "title": "Block event loop: nguyên nhân, triệu chứng, cách phát hiện",
+      "content": "Bất cứ thứ gì giữ một callback chạy lâu đều block **mọi** kết nối trong process. Các thủ phạm thường gặp trong service thật:\n- **`JSON.parse`/`JSON.stringify` trên payload lớn.** Parse khoảng 100 MB mất cỡ một giây. Cẩn thận với các endpoint kiểu \"export toàn bộ order ra JSON\".\n- **Regular expression bị backtracking thảm họa (ReDoS).** Ví dụ `/^(a+)+$/` trên một chuỗi dài không khớp, hoặc các hàm validate email/URL viết ngây thơ áp lên input của người dùng.\n- **API đồng bộ trên đường nóng (hot path)**: `fs.*Sync`, `crypto.*Sync`, `zlib.*Sync`, `child_process.execSync`.\n- **Việc CPU trong JS**: sort hoặc group 1 triệu dòng trong bộ nhớ, xử lý ảnh hay PDF, render template cho trang khổng lồ, `bcryptjs` (bcrypt viết bằng JS thuần).\n- **Chuỗi microtask vô hạn** không bao giờ nhường, như đã nói ở trên.\n\n**Triệu chứng**: p99 latency của *mọi* endpoint cùng tăng, timer chạy trễ, health check bị timeout khiến orchestrator restart những pod \"vẫn ổn\", và heartbeat WebSocket bị rớt.\n\n**Cách phát hiện**, từ rẻ nhất tới sâu nhất:\n1. `perf_hooks.monitorEventLoopDelay()`: một histogram đo một timer lấy mẫu chạy trễ bao nhiêu. Đưa p99 và max lên metric.\n2. `performance.eventLoopUtilization()` (ELU): tỉ lệ thời gian loop bận thay vì nằm chờ trong poll. ELU gần 1 nghĩa là đang CPU-bound. Với Node, đây là tín hiệu autoscale tốt hơn CPU%.\n3. `node --trace-sync-io` cảnh báo khi có I/O đồng bộ sau tick đầu tiên. `node --cpu-prof` ghi ra file `.cpuprofile` để mở trong Chrome DevTools, và flame graph (0x, Clinic.js) cho thấy hàm nào đang giữ loop.\n\n**Cách sửa**: chuyển việc CPU sang `worker_threads` hoặc một service riêng (xem chương Concurrency & Scaling), chia vòng lặp dài thành từng phần có nhường bằng `setImmediate`, dùng stream thay vì gom hết vào buffer (xem chương Streams), giới hạn kích thước request body, và dùng regex an toàn (RE2, hoặc kiểm tra độ dài trước)."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Đây là bộ health check tối thiểu cho event loop mà service Node nào cũng nên export. Timer interval cho thấy cú khựng trực tiếp: một tick lẽ ra chạy ở 300 ms đã chạy ở 650 ms. Giá trị **max** của histogram bắt được cú khựng 400 ms duy nhất mà p99 che mất. ELU 0,40 nghĩa là loop bận 40% của một giây, và ở đây gần như toàn bộ là vòng busy-wait. Trên production, hãy nối các số này vào metric Prometheus hoặc OpenTelemetry và cảnh báo khi max delay liên tục vượt khoảng 100 ms.",
+      "label": "Ví dụ"
+    },
+    {
+      "type": "explanation",
+      "title": "V8 heap và garbage collection",
+      "content": "V8 dùng heap **phân thế hệ (generational)**, dựa trên quan sát rằng phần lớn object chết trẻ (object trong phạm vi một request, chuỗi tạm, closure):\n\n- **Young generation (new space)**: hai **semi-space** bằng nhau. Object mới được cấp phát kiểu bump (chỉ tăng con trỏ), cực rẻ. Khi space đầy, **Scavenger** (minor GC) copy các object còn sống sang semi-space còn lại và bỏ phần còn lại. Chi phí của nó tỉ lệ với số *object sống sót*, không phải số rác, nên nó nhanh (thường từ khoảng 1 ms trở xuống) và chạy song song trên các thread phụ, nhưng vẫn là một lần dừng toàn bộ (stop-the-world). Object sống sót qua hai lần scavenge sẽ được **promote** sang old space.\n- **Old generation (old space)**: object sống lâu như cache, state của module, connection pool. Nó được thu gom bằng **Mark-Sweep-Compact** (major GC). V8 hiện đại (dự án Orinoco) làm phần lớn việc marking **song song (concurrent)** trên thread nền và theo từng bước (incremental), sweep kiểu lazy, và compact song song. Nhờ vậy lần dừng trên main thread thường chỉ vài ms thay vì hàng trăm.\n- **Large object space** chứa các object lớn không bao giờ bị di chuyển. **Buffer và ArrayBuffer lưu byte của chúng ngoài V8 heap** (tính vào `external`/`arrayBuffers` trong `process.memoryUsage()`), nên RSS có thể lớn hơn `heapUsed` rất nhiều.\n\n**Giới hạn heap.** Nếu không có flag, giới hạn heap mặc định được suy ra từ bộ nhớ khả dụng: khoảng 4 GB trên laptop 16 GB, còn trong container thì Node đọc giới hạn cgroup và dùng chừng một nửa, tới một mức trần vài GB tùy version. Như vậy là phí headroom trên các pod nhỏ và thay đổi giữa các version, nên trong container hãy đặt `--max-old-space-size` (MiB) một cách tường minh, khoảng **75% giới hạn bộ nhớ của container**, chừa chỗ cho Buffer, bộ nhớ native, stack của thread và code cache. Nếu bạn đặt nó cao hơn giới hạn container, OOM killer của kernel sẽ `SIGKILL` process (exit code 137) mà không có stack trace JS nào. Nếu đặt quá thấp, bạn gặp lỗi V8 `FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory`. Các bản mới còn nhận thêm `--max-old-space-size-percentage`.\n\n```bash\nnode --max-old-space-size=768 server.js        # 1 GiB container: ~75% for the JS heap\nnode --max-semi-space-size=64 server.js        # bigger young gen: fewer scavenges for allocation-heavy APIs\nnode --trace-gc server.js                      # one line per GC: type, heap before -> after, pause ms\nnode --heapsnapshot-near-heap-limit=2 server.js  # write heap snapshots just before an OOM\n```\n\nKhi heap tiến gần giới hạn, V8 chạy major GC liên tục mà gần như không giải phóng được gì. Latency tăng dần trong nhiều phút **trước khi** crash, và \"vòng xoáy tử thần của GC\" đó thường là triệu chứng đầu tiên nhìn thấy được của một memory leak. Cách tìm leak (heap snapshot, so sánh retainer) nằm trong chương Debugging Node.js in Production."
+    },
+    {
+      "type": "diagram",
+      "caption": "Heap phân thế hệ của V8. Phần lớn object chết trong young generation và gần như không tốn gì. Object sống sót được promote, và leak luôn hiện ra thành old space tăng mãi mà major GC không thu hồi được."
+    },
+    {
+      "type": "explanation",
+      "title": "Hệ thống module: CommonJS và ES Modules",
+      "content": "Node có hai hệ thống module, và interviewer thích hỏi khác biệt giữa chúng vì nó giải thích những cái khổ thật khi nâng cấp.\n\n| | CommonJS (`require`) | ES modules (`import`) |\n|---|---|---|\n| Nạp module | đồng bộ, chạy ở lần `require` đầu tiên | parse → link → evaluate, có thể async |\n| Export | một object thường (`module.exports`), copy lúc require | **live binding**: nơi import thấy giá trị được cập nhật |\n| `await` ở top level | không | có |\n| Phân giải đường dẫn | extension và `index.js` không bắt buộc | đường dẫn tương đối đầy đủ kèm extension |\n| Biến toàn cục | `__dirname`, `__filename`, `require` | `import.meta.dirname`, `import.meta.filename`, `import.meta.url` |\n| File là ESM khi | `.cjs`, hoặc `.js` không có `\"type\": \"module\"` | `.mjs`, hoặc `.js` nằm dưới `\"type\": \"module\"` |\n\n**Interop (dùng qua lại):**\n- **ESM import CJS** thì lúc nào cũng chạy được. Default import là `module.exports`, còn named import chạy được khi Node phát hiện chúng bằng phân tích tĩnh (các mẫu `exports.x = …`).\n- **CJS require ESM** (`require(esm)`) trước đây ném lỗi `ERR_REQUIRE_ESM`, buộc phải `await import()` khắp nơi. Giờ nó **được bật mặc định** (bỏ flag từ 22.12 và 20.19, hết warning từ 22.13/23.5) và **được đánh dấu stable từ 25.4**. Giới hạn duy nhất: graph ESM phải **đồng bộ**. Nếu bất kỳ module nào trong đó dùng `await` ở top level, `require` ném lỗi `ERR_REQUIRE_ASYNC_MODULE` và bạn phải dùng `import()`. Đây là lý do nhiều library giờ có thể chỉ phát hành bản ESM.\n- **Dual package** phát hành cả hai bản qua các điều kiện trong `\"exports\"` (`\"import\"`/`\"require\"`). Chúng có nguy cơ gặp **dual package hazard**: bản CJS và bản ESM là hai instance module riêng biệt, nên phép kiểm tra `instanceof` và singleton sẽ hỏng nếu cả hai cùng được nạp.\n\nNode còn chạy thẳng file TypeScript nhờ **type stripping**: bật mặc định từ 23.6/22.18 và stable từ 25.2/24.12. Nó chỉ xóa type, nên `enum` và các cú pháp runtime riêng của TS cần flag hoặc một bước build."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "Bốn sự thật về interop cần thuộc lòng: `require(esm)` trả về **module namespace** (các named export cộng với `default`). Nó chỉ thất bại với `ERR_REQUIRE_ASYNC_MODULE` khi có `await` ở top level. ESM import được CJS, kể cả các named export phát hiện được. Và ESM không có `require`/`__dirname`. Dùng `import.meta.dirname` (Node 20.11+) hoặc `createRequire(import.meta.url)` khi cần tới chúng.",
+      "label": "Khái niệm"
+    },
+    {
+      "type": "explanation",
+      "title": "Các version Node.js cuối năm 2026",
+      "content": "Node công bố lịch phát hành (github.com/nodejs/Release). Tính tới tháng 11/2026:\n\n| Dòng | Codename | Trạng thái | End of life |\n|---|---|---|---|\n| **26** | Lithium | **Active LTS** từ 2026-10-28 | 2029-04-30 |\n| **24** | Krypton | Maintenance LTS từ 2026-10-20 | 2028-04-30 |\n| **22** | Jod | Maintenance LTS | 2027-04-30 |\n| 20 | Iron | **end of life** từ 2026-04-30 | — |\n\nBản thân lịch phát hành cũng đang thay đổi. Node 26 là dòng cuối cùng theo mô hình cũ \"mỗi năm hai major, số chẵn thành LTS\". Từ **Node 27**, mỗi năm chỉ có **một major**: kênh alpha mở vào tháng 10, bản chính thức ra vào tháng 4, và *mọi* major đều thành LTS vào tháng 10 (Node 27: tháng 4/2027, LTS tháng 10/2027). Số version sẽ khớp với năm phát hành.\n\nNên nói gì trong interview: production nên chạy một dòng **Active hoặc Maintenance LTS** (hiện tại là 26, hoặc 24 với những team thận trọng), nâng cấp theo lịch trước khi tới EOL (các service còn chạy Node 20 giờ không còn được hỗ trợ), và test kỹ khi nâng cấp vì thay đổi của V8 và OpenSSL. Các tính năng đáng nhắc tới: `require(esm)` và TypeScript type stripping (cả hai mới được đánh dấu stable), test runner tích hợp sẵn (`node --test`), các global `fetch` và `WebSocket`, `--watch`, và `--env-file`."
+    },
+    {
+      "type": "callout",
+      "content": "**Những lỗi về runtime hay gặp trong code review và sự cố:**\n- **\"Nó async nên không block đâu.\"** `fs.readFileSync`, `JSON.parse` một body khổng lồ và `crypto.pbkdf2Sync` đều chạy trên main thread. Bọc việc CPU trong một Promise không đưa nó ra khỏi loop.\n- **Tăng `UV_THREADPOOL_SIZE` từ bên trong app.** Hãy đặt nó trong environment lúc khởi động. Nó không thêm CPU, chỉ bỏ đi việc xếp hàng.\n- **Nghĩ rằng DNS miễn phí.** Không có keep-alive thì mỗi request đi ra đều gọi `dns.lookup` trên pool, và một resolver chậm sẽ làm đứng cả fs lẫn crypto.\n- **`process.nextTick` đệ quy hoặc chuỗi promise vô tận**, bỏ đói I/O. Dùng `setImmediate` để nhường.\n- **`--max-old-space-size` lớn hơn container.** OOM killer gửi SIGKILL mà không có stack trace. Giữ nó quanh 75% giới hạn bộ nhớ.\n- **Test thứ tự `setTimeout(0)` với `setImmediate`** từ main module. Thứ tự đó không xác định."
+    },
+    {
+      "type": "explanation",
+      "title": "Chủ đề này xuất hiện trong interview thế nào",
+      "content": "**\"Node.js có phải single-threaded không?\"** Câu trả lời mức mid: \"Đúng, nó dùng event loop.\" Câu trả lời mức senior: \"*Việc chạy JavaScript* là single-threaded trên mỗi isolate. Process có threadpool của libuv (mặc định 4) cho fs, dns.lookup, crypto và zlib, có thread nền của V8 cho GC và compile, và dùng async ở tầng kernel cho socket. Concurrency là kiểu cooperative, nên một callback chậm làm trễ tất cả.\"\n\n**\"Hãy mô tả các phase của event loop.\"** Kể tên timers, pending, poll, check và close. Giải thích rằng poll chỉ block khi không có việc gì sẵn sàng, và nextTick rồi tới microtask được chạy hết sau *mỗi* callback. Điểm cộng: từ Node 20 (libuv 1.45) timer chạy sau poll, đó là lý do `setImmediate` thắng bên trong callback I/O.\n\n**\"API của chúng tôi chậm khi nhiều người đăng nhập cùng lúc, nhưng CPU chỉ 40% và event loop delay vẫn ổn. Vì sao?\"** Đây là threadpool bị bão hòa: các job bcrypt/scrypt xếp hàng chờ 4 thread, và việc fs với DNS xếp hàng phía sau. Cách sửa: chỉnh `UV_THREADPOOL_SIZE` theo số core, chuyển việc hash sang một worker pool, hoặc scale out. Chứng minh bằng một bài test giống bài pbkdf2.\n\n**\"Bạn phát hiện và ngăn việc block event loop thế nào?\"** Kể `monitorEventLoopDelay` và ELU làm metric, `--cpu-prof` và flame graph để tìm thủ phạm, rồi tới cách sửa: worker, chia nhỏ, stream, regex an toàn với ReDoS, giới hạn body.\n\n**\"Một pod bị OOMKilled. Bạn kiểm tra gì?\"** So sánh `heapUsed` với RSS (Buffer nằm ngoài heap), kiểm tra `--max-old-space-size` so với giới hạn container, tìm dấu hiệu GC chạy dồn dập trong `--trace-gc`, và lấy heap snapshot khi gần chạm giới hạn.\n\n**\"Code CommonJS có dùng được package chỉ có ESM không?\"** Được, trên Node 20.19+/22.12+, nhờ `require(esm)`, trừ khi package dùng top-level await. Nếu vậy thì dùng `await import()`. Nhắc tới dual package hazard."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "Node = **V8** (chạy JS, heap, GC) + **libuv** (event loop, threadpool, I/O hệ điều hành) + **binding C++**. JS của bạn chạy trên một thread, nhưng process có nhiều thread.",
+        "**Socket dùng readiness của kernel** (epoll/kqueue/IOCP), không cần thêm thread. **fs, `dns.lookup`, crypto async và zlib dùng threadpool** (mặc định 4, đặt `UV_THREADPOOL_SIZE` lúc khởi động, tối đa 1024). `dns.resolve*` thì không.",
+        "Các phase của loop: **pending → poll → check (`setImmediate`) → close → timers**. Từ Node 20 / libuv 1.45 timer chạy sau poll, cộng thêm một lần trước khi loop bắt đầu.",
+        "Sau **mỗi** callback JS, Node chạy hết `process.nextTick`, rồi chạy hết microtask, lặp lại cho tới khi cả hai rỗng. nextTick đệ quy bỏ đói I/O, còn `setImmediate` đệ quy thì không.",
+        "`setTimeout(fn, 0)` thực chất là 1 ms. Thứ tự của nó so với `setImmediate` **không xác định khi gọi từ main module**, nhưng **`setImmediate` luôn thắng bên trong callback I/O**.",
+        "Threadpool bão hòa hiện ra thành fs/DNS/crypto chậm trong khi event loop delay trông vẫn ổn. Loop bị block hiện ra thành *mọi thứ* đều chậm. Đo bằng `monitorEventLoopDelay` (để ý max) và ELU.",
+        "GC của V8 là generational: **scavenge** rẻ ở young generation, **mark-compact** phần lớn chạy song song ở old generation. Buffer nằm ngoài heap. Đặt `--max-old-space-size` khoảng 75% giới hạn container.",
+        "`require(esm)` được bật mặc định (22.12+/20.19+) và stable từ 25.4. Nó chỉ thất bại với graph ESM có **top-level await** (`ERR_REQUIRE_ASYNC_MODULE`).",
+        "Version (11/2026): **26 Active LTS**, 24 và 22 Maintenance, 20 đã EOL. Từ Node 27, mỗi năm một major và mọi bản đều thành LTS."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Thao tác nào dưới đây KHÔNG dùng threadpool của libuv?",
+      "options": [
+        "`fs.promises.readFile('a.txt')`",
+        "`dns.lookup('api.example.com')`",
+        "Đọc dữ liệu từ một socket TCP đang mở",
+        "`crypto.scrypt(password, salt, 64, cb)`"
+      ],
+      "explanation": "Socket là file descriptor non-blocking được epoll/kqueue/IOCP theo dõi, nên không cần thread nào của pool. fs async, dns.lookup (gọi getaddrinfo blocking) và crypto async đều chạy trên threadpool."
+    },
+    {
+      "id": "q2",
+      "question": "Một service CommonJS chạy `setTimeout(() => log('T'), 0); setImmediate(() => log('I'));` ở top level của file main. Điều gì được đảm bảo?",
+      "options": [
+        "Thứ tự có thể khác nhau giữa các lần chạy, tùy process tới được loop nhanh hay chậm",
+        "T luôn in trước I",
+        "I luôn in trước T",
+        "Không cái nào chạy cho tới khi có một event I/O"
+      ],
+      "explanation": "Từ main module, timer 1 ms có thể đã hết hạn hoặc chưa vào lúc libuv kiểm tra timer lần đầu, nên thứ tự tùy vào thời gian. Chỉ bên trong callback I/O thì setImmediate mới chắc chắn chạy trước."
+    },
+    {
+      "id": "q3",
+      "question": "Bên trong callback của `fs.readFile`, bạn đặt lịch một nextTick, một `.then` của promise đã resolve, một `setImmediate` và một `setTimeout(fn, 0)`. Chúng chạy theo thứ tự nào?",
+      "options": [
+        "nextTick, promise, setImmediate, setTimeout",
+        "promise, nextTick, setTimeout, setImmediate",
+        "nextTick, promise, setTimeout, setImmediate",
+        "setImmediate, nextTick, promise, setTimeout"
+      ],
+      "explanation": "Khi callback return, Node chạy hết hàng đợi nextTick rồi tới hàng đợi microtask. Sau đó loop đi tiếp từ poll sang check (setImmediate), và mãi sau mới tới phase timers."
+    },
+    {
+      "id": "q4",
+      "question": "Trong một đợt đăng nhập dồn dập, việc hash password bằng `bcrypt` làm chậm các lời gọi `fs.readFile` không liên quan, nhưng event loop delay vẫn thấp. Nguyên nhân khả dĩ nhất là gì?",
+      "options": [
+        "Event loop bị bcrypt block",
+        "Garbage collection của V8 gây pause",
+        "Threadpool dùng chung của libuv bị bão hòa, nên các job fs xếp hàng sau các lần hash",
+        "epoll không theo dõi được file"
+      ],
+      "explanation": "Addon bcrypt chạy việc của nó trên threadpool của libuv, cũng là pool mà fs dùng. Khi 4 thread đều bận, lần đọc file phải chờ thread rảnh. Bản thân loop không bị block, đó là lý do loop delay trông vẫn khỏe."
+    },
+    {
+      "id": "q5",
+      "question": "Cách đúng để cho một process Node có threadpool 16 thread là gì?",
+      "options": [
+        "Gọi `process.env.UV_THREADPOOL_SIZE = 16` ở cuối file server",
+        "Khởi động process với biến môi trường `UV_THREADPOOL_SIZE=16`",
+        "Truyền `--max-old-space-size=16`",
+        "Tạo 16 worker_threads, mỗi cái có pool riêng"
+      ],
+      "explanation": "Pool được tạo khi runtime cần tới nó lần đầu. Đặt biến trong environment lúc khởi động là cách được tài liệu hướng dẫn. Đặt từ bên trong process thì không đảm bảo có tác dụng, và các worker thread dùng chung một pool."
+    },
+    {
+      "id": "q6",
+      "question": "Vì sao `process.nextTick` đệ quy có thể làm đứng server, còn `setImmediate` đệ quy thì không?",
+      "options": [
+        "Callback nextTick chạy trên một thread riêng",
+        "setImmediate có giới hạn cứng 1000 callback",
+        "nextTick đã bị deprecate và gây memory leak",
+        "Hàng đợi nextTick được chạy hết trước khi loop đi tiếp, nên I/O không bao giờ tới lượt, còn immediate được tạo trong phase check thì chờ tới vòng sau"
+      ],
+      "explanation": "Node cứ chạy tick (và microtask) cho tới khi cả hai hàng đợi rỗng rồi mới trả quyền về libuv. Immediate được thêm trong lúc check bị dời sang vòng kế tiếp, nên poll vẫn được chạy ở giữa."
+    },
+    {
+      "id": "q7",
+      "question": "Một service chạy trong container giới hạn bộ nhớ 1 GiB. Cấu hình nào hợp lý nhất?",
+      "options": [
+        "`--max-old-space-size=4096`, để heap không bao giờ đầy",
+        "`--max-old-space-size=768`, chừa headroom cho Buffer, bộ nhớ native và stack",
+        "`--max-old-space-size=1024`, cho khớp đúng giới hạn",
+        "`UV_THREADPOOL_SIZE=768`, để việc cấp phát diễn ra ngoài main thread"
+      ],
+      "explanation": "Buffer và các vùng cấp phát native nằm ngoài V8 heap nhưng vẫn tính vào RSS. Giới hạn heap bằng hoặc cao hơn giới hạn container khiến process bị OOM killer SIGKILL. Mặc định (khoảng một nửa giới hạn cgroup) thì bỏ phí bộ nhớ. Khoảng 75% là điểm khởi đầu thông dụng."
+    },
+    {
+      "id": "q8",
+      "question": "Trong GC phân thế hệ của V8, phần lớn object ngắn hạn của một request sẽ ra sao?",
+      "options": [
+        "Chúng được promote sang old space và thu gom bằng mark-compact",
+        "Chúng chết trong young generation, và scavenger thu hồi chúng rất rẻ vì chi phí của nó phụ thuộc vào số object sống sót",
+        "Chúng được đếm tham chiếu và giải phóng ngay lập tức",
+        "Chúng được lưu ngoài heap giống Buffer"
+      ],
+      "explanation": "Scavenger chỉ copy các object còn sống giữa hai semi-space, nên object young đã chết gần như không tốn gì. Chỉ object sống sót qua hai lần scavenge mới được promote sang old space."
+    },
+    {
+      "id": "q9",
+      "question": "Một app CommonJS chạy Node 22.12+ gọi `require('esm-only-lib')` và bị lỗi `ERR_REQUIRE_ASYNC_MODULE`. Vì sao?",
+      "options": [
+        "require(esm) vẫn còn nằm sau flag trên Node 22",
+        "Package thiếu trường `main`",
+        "CommonJS không bao giờ nạp được ES module",
+        "Graph ESM có top-level await, thứ mà `require` đồng bộ không thể chờ"
+      ],
+      "explanation": "require(esm) được bật mặc định từ 22.12 và 20.19, nhưng chỉ cho graph module đồng bộ. Khi có top-level await, hãy dùng `await import()`."
+    },
+    {
+      "id": "q10",
+      "question": "Một service production mới nên nhắm tới dòng Node.js nào vào tháng 11/2026?",
+      "options": [
+        "Node 20, vì nó đã chạy lâu nhất",
+        "Node 25, vì nó mới nhất",
+        "Node 26, dòng Active LTS",
+        "Node 27, vì giờ bản nào cũng là LTS"
+      ],
+      "explanation": "Node 26 vào Active LTS ngày 2026-10-28 và được hỗ trợ tới tháng 4/2029. Node 20 đã EOL từ tháng 4/2026, 25 là bản lẻ sống ngắn, còn 27 vẫn ở giai đoạn alpha cho tới khi phát hành vào tháng 4/2027."
+    }
+  ]
+}

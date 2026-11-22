@@ -1,0 +1,238 @@
+{
+  "sourceHash": "5bb569e8e28a",
+  "title": "Stream, Buffer và Backpressure",
+  "tagline": "Đưa hàng gigabyte dữ liệu qua một service Node.js mà bộ nhớ vẫn phẳng: Buffer và encoding, bốn loại stream, backpressure, và dùng pipeline() cho đúng.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Phần lớn sự cố bộ nhớ của Node.js có chung một gốc: có đoạn code giữ nguyên cả một khối dữ liệu trong bộ nhớ, trong khi nó chỉ cần từng phần một. Một job import CSV đọc file 2 GB bằng `fs.readFile`. Một endpoint upload gom cả request body vào một Buffer rồi mới gửi lên S3. Một endpoint export dựng ra một chuỗi JSON 500 MB. Lúc dev với file mẫu 3 MB thì cái nào cũng chạy, lên production thì làm sập pod.\n\n**Stream** là câu trả lời của Node. Stream xử lý dữ liệu từng chunk một, nên bộ nhớ phụ thuộc vào kích thước chunk chứ không phụ thuộc vào kích thước dữ liệu. Stream còn cho bạn **backpressure**: một consumer chậm tự động làm chậm một producer nhanh, kéo ngược về tận socket TCP. Bên dưới stream là **Buffer**, mảng byte thô của Node. Phần lớn bug về encoding đến từ việc đối xử với Buffer như chuỗi.\n\nChương này đi qua những gì interviewer hay hỏi và production hay trừng phạt: cái bẫy byte và ký tự, bốn loại stream, ý nghĩa thật của `highWaterMark`, hợp đồng `write()`/`'drain'`, vì sao `pipeline()` thay thế `.pipe()`, transform ở object mode và bằng async generator, interop với Web Streams, và ba thiết kế thực tế (import CSV, proxy upload lên S3, stream HTTP export)."
+    },
+    {
+      "type": "analogy",
+      "title": "Dây chuyền đóng chai có cảm biến",
+      "content": "Hãy hình dung một nhà máy đóng chai. Chai chạy trên băng chuyền từ **máy chiết** (Readable), qua **máy dán nhãn** (Transform), tới **trạm đóng thùng** (Writable). Giữa các máy có một **bàn đệm** nhỏ chứa được vài chai. Kích thước của bàn chính là `highWaterMark`.\n\nKhi trạm đóng thùng làm không kịp và bàn của nó đầy, cảm biến bật đèn đỏ (`write()` trả về `false`). Một dây chuyền vận hành tốt sẽ dừng máy dán nhãn, rồi tới máy chiết. Máy chiết ngừng lấy hàng từ kho (socket TCP ngừng đọc, và bên gửi chậm lại). Khi bàn trống, đèn xanh (`'drain'`) bật và mọi thứ chạy lại. Không có gì bị dồn ứ, và nhà máy không bao giờ cần nhiều chỗ hơn vài cái bàn.\n\nMột dây chuyền vận hành tệ thì lờ đi đèn đỏ. Chai vẫn tới và bị chất đống dưới sàn quanh trạm đóng thùng. Nhà máy vẫn chạy cho tới khi sàn đầy, rồi mọi thứ dừng một lượt. Đó chính là một process Node phình tới giới hạn heap vì có người lờ đi giá trị trả về của `write()`."
+    },
+    {
+      "type": "explanation",
+      "title": "Buffer: byte, không phải ký tự",
+      "content": "Một **`Buffer`** là một dãy byte có độ dài cố định. Nó là subclass của `Uint8Array`, và bộ nhớ của nó nằm **ngoài V8 heap** (hiện ra ở mục `arrayBuffers`/`external` trong `process.memoryUsage()`). Socket và file trả về Buffer. Chuỗi chỉ xuất hiện khi bạn decode chúng.\n\nNhững quy tắc giúp tránh bug thật:\n- **Độ dài không phải kích thước.** `'chào'.length` bằng 4 (đơn vị mã UTF-16), nhưng trong UTF-8 nó là 5 byte. Một emoji là 2 đơn vị mã và 4 byte. Dùng `Buffer.byteLength(str)` cho `Content-Length` và cho các giới hạn kích thước.\n- **Encoding**: `utf8` (mặc định), `base64`, `base64url` (an toàn cho URL, dùng trong JWT), `hex`, `latin1`, `ascii`, `utf16le`. `Buffer.from(str, enc)` để encode và `buf.toString(enc)` để decode.\n- **Chunk có thể cắt đôi ký tự.** Một chunk mạng có thể kết thúc giữa một ký tự nhiều byte. Decode riêng từng chunk sẽ sinh ra ký tự thay thế `U+FFFD` (bug \"chữ tiếng Việt thỉnh thoảng hiện thành �\"). Dùng `readable.setEncoding('utf8')` hoặc một `StringDecoder`, nó giữ lại các byte chưa đủ cho tới khi chunk sau tới.\n- **`subarray()` là một view, không phải bản copy.** Ghi vào view sẽ thấy ở bản gốc, và giữ một view 10 byte của một Buffer 50 MB sẽ giữ sống cả 50 MB. Dùng `Buffer.from(view)` để copy phần bạn cần giữ. (`buf.slice()` hoạt động giống `subarray()` và đã bị deprecate.)\n- **`Buffer.alloc(n)` được điền toàn số 0. `Buffer.allocUnsafe(n)` thì không**, và các lần cấp phát unsafe nhỏ được lấy từ một pool 8 KiB dùng chung. Đừng bao giờ gửi đi một buffer `allocUnsafe` trước khi đã ghi đè hết mọi byte, nếu không bạn có thể làm lộ dữ liệu của request khác.\n- **Giới hạn**: một chuỗi chứa được tối đa khoảng 512 MiB ký tự (`buffer.constants.MAX_STRING_LENGTH` là 536.870.888 trên V8 64-bit). `buf.toString()` trên một file 1 GB sẽ ném lỗi, kể cả khi bộ nhớ còn trống."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Mỗi khối là một bug có thật trên production. `Content-Length` sai làm cắt cụt response có chữ không phải ASCII. Decode từng chunk làm hỏng ký tự ở ranh giới chunk, và chỉ với một số input, nên rất khó tái hiện. View dùng chung gây ra cả việc dữ liệu bị sửa bất ngờ lẫn giữ bộ nhớ. `allocUnsafe` mà không điền dữ liệu là một lỗ hổng rò rỉ dữ liệu (đây là lý do `new Buffer(n)` bị deprecate).",
+      "label": "Ví dụ"
+    },
+    {
+      "type": "explanation",
+      "title": "Vì sao cần stream, và bốn loại stream",
+      "content": "Không có stream, bộ nhớ là **O(kích thước dữ liệu)** và byte đầu tiên chỉ được gửi đi sau khi byte cuối cùng đã tới. Có stream, bộ nhớ là **O(chunk × số stage)**, việc xử lý bắt đầu ngay, và các stage ghép với nhau giống pipe của Unix.\n\n| Loại | Vai trò | Ví dụ trong core |\n|---|---|---|\n| **Readable** | sinh dữ liệu | `fs.createReadStream`, `http.IncomingMessage` (request phía server), `process.stdin` |\n| **Writable** | tiêu thụ dữ liệu | `fs.createWriteStream`, `http.ServerResponse`, `process.stdout` |\n| **Duplex** | vừa readable *vừa* writable, hai phía độc lập | `net.Socket`, TLS socket, WebSocket stream |\n| **Transform** | một Duplex có output được tính từ input | `zlib.createGzip()`, `crypto.createHash()` / cipher |\n\nMọi stream đều là một `EventEmitter` có **buffer nội bộ**. Readable đệm dữ liệu đã được sinh ra nhưng chưa ai tiêu thụ. Writable đệm dữ liệu đã được ghi nhưng chưa đẩy xong tới đích. Duplex có cả hai, vì vậy một socket có `readableHighWaterMark` và `writableHighWaterMark` riêng.\n\nStream mang hoặc **byte** (Buffer hay chuỗi), hoặc ở **object mode** thì mang bất kỳ giá trị JS nào trừ `null` (`null` nghĩa là hết stream). Ở object mode, `highWaterMark` đếm **số object**, không phải số byte."
+    },
+    {
+      "type": "diagram",
+      "caption": "Bốn loại stream trong một pipeline server điển hình. Request là Readable, gunzip và parser là Transform, bộ ghi database là Writable, còn socket TCP bên dưới cả request lẫn response là một Duplex."
+    },
+    {
+      "type": "explanation",
+      "title": "Bên trong Readable và ý nghĩa của highWaterMark",
+      "content": "Một Readable gọi `_read()` của nó để xin dữ liệu từ nguồn, và đệm mọi thứ được `push()` vào. **`highWaterMark` là một ngưỡng, không phải giới hạn cứng**: khi buffer chạm ngưỡng, `push()` trả về `false` và stream ngừng gọi `_read()` cho tới khi có consumer lấy bớt dữ liệu. Một lần `push()` 10 MB vẫn thành công, và buffer có thể vượt ngưỡng.\n\nGiá trị mặc định: **64 KiB** cho byte stream từ Node 22 (trước đó là 16 KiB, và trên Windows vẫn là 16 KiB), **16 object** ở object mode, và 64 KiB cho `fs.createReadStream`. Tăng lên 1 MiB có thể làm việc copy file lớn nhanh hơn. Giảm xuống thì tiết kiệm bộ nhớ cho mỗi kết nối khi bạn giữ 50.000 socket.\n\nMột Readable ở một trong hai chế độ:\n- **Paused** (chế độ ban đầu): dữ liệu nằm chờ trong buffer cho tới khi bạn gọi `read()`, thường là bên trong handler `'readable'`.\n- **Flowing**: dữ liệu được đẩy tới bạn qua các event `'data'` nhanh nhất có thể. Gắn một listener `'data'`, gọi `resume()` hoặc gọi `pipe()` đều chuyển sang flowing.\n\nCái bẫy: listener `'data'` **không làm backpressure hộ bạn**. Nếu handler khởi động việc async (`stream.on('data', async (row) => await db.insert(row))`), stream vẫn tiếp tục emit, và bạn nhận về hàng nghìn lệnh insert chạy đồng thời cùng một connection pool cạn kiệt. Hãy dùng `pipeline()` hoặc `for await`, chúng kéo từng chunk một."
+    },
+    {
+      "type": "explanation",
+      "title": "Backpressure: hợp đồng write() / 'drain'",
+      "content": "`writable.write(chunk)` **luôn nhận chunk**, và đệm nó lại nếu đích đang bận. Giá trị trả về là một lời khuyên: **`false` nghĩa là \"buffer của tôi đã chạm hoặc vượt `highWaterMark`, hãy dừng cho tới khi tôi emit `'drain'`\"**. Nếu bạn lờ nó đi và cứ ghi tiếp, buffer phình ra không giới hạn. Lờ đi `write()` là kiểu memory leak kinh điển của Node: một producer nhanh (DB cursor, đọc file, một vòng lặp) đổ vào một consumer chậm (client di động trên 3G, S3, một ổ đĩa chậm).\n\nKhi bạn nối các stage bằng `pipe()` hoặc `pipeline()`, thư viện làm việc này cho bạn: khi `write()` trả về `false`, nguồn bị tạm dừng, và khi có `'drain'` thì chạy lại. Khi đó backpressure lan **từ đầu tới cuối**. Một client chậm ngừng đọc, nên send buffer TCP của kernel đầy. `write()` của response trả về `false`, nên pipeline ngừng kéo từ DB cursor. Nếu phía trước có một luồng upload, request stream bị tạm dừng, Node ngừng đọc socket upload, TCP receive window co về 0, và network stack của bên upload chậm lại. Đó là flow control xuyên qua nhiều máy mà bạn không phải viết dòng code nào.\n\nChỉ ghi thủ công khi tuân theo hợp đồng: `if (!w.write(chunk)) await once(w, 'drain')`. Gọi `w.end()` khi xong, và chờ `'finish'` (mọi dữ liệu đã được đẩy đi) trước khi báo thành công."
+    },
+    {
+      "type": "diagram",
+      "caption": "Backpressure từ một client chậm ngược về một DB cursor nhanh. Không có gì bị dồn ứ: producer bị tạm dừng trong lúc buffer của consumer đầy."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Cùng những chunk 1 KiB, cùng một sink chậm. Lờ đi giá trị trả về để lại 10.000 KiB nằm chờ trong bộ nhớ, và con số đó tăng theo kích thước input. Tôn trọng nó thì không bao giờ đệm quá `highWaterMark` 4 KiB (75 lần drain cho 300 chunk nghĩa là cứ 4 lần ghi lại dừng một lần). Với một lần export 5 GB, bản đầu là một cú OOM crash, bản thứ hai chạy với bộ nhớ không đổi.",
+      "label": "Ví dụ"
+    },
+    {
+      "type": "explanation",
+      "title": "pipe() và pipeline(): lỗi và dọn dẹp",
+      "content": "`src.pipe(dest)` xử lý backpressure nhưng **không xử lý lỗi**:\n- Lỗi trên `src` **không được chuyển** sang `dest`, và `dest` **không bị đóng**. Nếu bạn quên gắn listener `'error'` cho bất kỳ stream nào, lỗi sẽ không được xử lý và làm crash process.\n- Nếu `dest` lỗi hoặc đóng sớm (client ngắt kết nối), `src` vẫn giữ file descriptor hoặc DB cursor. Kết quả là rò rỉ file handle, và request bị treo.\n- Với `a.pipe(b).pipe(c)` bạn phải tự gắn `'error'` cho từng stream.\n\n**`stream.pipeline(...streams)`** (dùng dạng promise từ `node:stream/promises`) sửa được hết những điều trên:\n- nó nối backpressure giữa mọi stage,\n- khi có lỗi hoặc đóng sớm ở bất kỳ đâu, nó **destroy mọi stream** trong chuỗi (đóng fd và cursor),\n- nó settle **đúng một lần**, với lỗi đầu tiên. Client ngắt kết nối sẽ hiện ra thành `ERR_STREAM_PREMATURE_CLOSE`,\n- nó nhận **hàm async generator** làm stage và nhận cả **Web Streams** (từ 18.16), và có option `{ signal }` để hủy bằng `AbortController`.\n\nDùng `stream.finished(stream)` (dạng promise) để chờ một stream kết thúc hẳn hoặc thất bại. Quy tắc cho interview và code review: **đừng bao giờ dùng `.pipe()` trong code server. Dùng `await pipeline(...)` bên trong try/catch.**"
+    },
+    {
+      "type": "diagram",
+      "caption": "Cùng một sự cố với pipe() và pipeline(). Với pipe(), nguồn vẫn mở và bị rò rỉ. pipeline() destroy mọi stage và báo đúng một lỗi."
+    },
+    {
+      "type": "explanation",
+      "title": "Transform stream, object mode và async generator",
+      "content": "Có ba cách viết một stage biến đổi, từ nhiều nghi thức nhất tới ít nhất:\n\n1. **Một subclass `Transform` hoặc object option**: `new Transform({ objectMode: true, transform(chunk, enc, cb) { cb(null, out) }, flush(cb) { ... } })`. `transform` có thể gọi `this.push()` không lần nào hoặc nhiều lần, và phải gọi `cb` đúng một lần, *sau khi* mọi việc async đã xong. Gọi `cb` sớm là tự bỏ mất backpressure. `flush` chạy ở cuối, để emit batch còn dở cuối cùng hay dòng còn sót.\n2. **Một hàm async generator làm stage của `pipeline`**: `async function* (source) { for await (const x of source) yield f(x) }`. Đây là dạng dễ đọc nhất: `for await` kéo dữ liệu (backpressure), `yield` đẩy ra, `throw` làm pipeline thất bại, và `await` trong vòng lặp tự nhiên giới hạn concurrency ở mức một.\n3. **`Readable.from(iterable)`** biến bất kỳ iterable hay async iterable nào (một mảng, một generator, một DB cursor) thành Readable, mặc định ở object mode.\n\n**Object mode** là thứ bạn dùng khi byte đã trở thành record: CSV parser emit object cho từng dòng, bộ gom batch emit mảng 1.000 dòng. Nhớ rằng lúc đó `highWaterMark` là một số đếm (mặc định 16). Stage nào cần concurrency (ví dụ gọi API cho mỗi dòng, 10 cái một lúc) có thể dùng `readable.map(fn, { concurrency: 10 })` (vẫn đang experimental), hoặc một helper nhỏ có giới hạn concurrency. Đừng bao giờ dùng `Promise.all` không giới hạn.\n\n`stream.compose(...)` (stable từ 26.2) gộp nhiều stage thành một Duplex mà bạn có thể tái sử dụng như một stage duy nhất."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Một job import có hình dạng giống production: byte, rồi dòng, rồi các row đã validate, rồi batch, rồi database. Stage nào cũng là async generator, nên code đọc từ trên xuống dưới. `await` trong sink là thứ duy nhất giới hạn tốc độ: trong lúc một batch insert đang chạy, không có stage nào phía trên đọc thêm file. Một row sai định dạng ném lỗi, `pipeline` reject đúng một lần, và file stream bị destroy. Bộ nhớ giữ phẳng dù file nặng 5 MB hay 50 GB. Với Postgres, biến thể nhanh nhất là stream vào `COPY ... FROM STDIN` (package `pg-copy-streams`) thay vì INSERT theo batch.",
+      "label": "Ví dụ"
+    },
+    {
+      "type": "explanation",
+      "title": "Async iteration trên stream",
+      "content": "Mọi Readable đều là **async iterable**: `for await (const chunk of readable)`. Đây thường là cách rõ ràng nhất để tiêu thụ một stream:\n- **Backpressure có sẵn.** Vòng lặp chỉ xin chunk kế tiếp sau khi thân vòng lặp (kể cả các `await`) chạy xong.\n- **Lỗi được ném ra** tại vòng lặp, nên `try/catch` bình thường dùng được.\n- **Thoát sớm (`break`, `return`, hoặc một exception) sẽ destroy stream**, giải phóng fd hoặc socket.\n- Với input theo dòng, `readline.createInterface({ input, crlfDelay: Infinity })` cũng là async iterable và xử lý được `\\r\\n`.\n\nHai lưu ý. Thứ nhất, đừng tiêu thụ cùng một stream bằng cả `for await` lẫn event `'data'`. Thứ hai, `for await` xử lý các chunk **tuần tự**. Đó là điều bạn muốn khi ghi có thứ tự, nhưng nếu chunk nào cũng kích hoạt một lời gọi chậm độc lập, hãy thêm một stage có giới hạn concurrency thay vì bỏ luôn backpressure."
+    },
+    {
+      "type": "explanation",
+      "title": "Interop với Web Streams",
+      "content": "Node cũng hiện thực API **Web Streams** của WHATWG (`ReadableStream`, `WritableStream`, `TransformStream`, `CompressionStream`, `TextDecoderStream`) dưới dạng global. Đây là thứ `fetch()` dùng: `response.body` là một `ReadableStream` kiểu web, và request body dạng stream cần `duplex: 'half'`. Web streams là lựa chọn portable cho code dùng chung với trình duyệt, Deno, Bun, Cloudflare Workers và edge function.\n\nChuyển đổi giữa hai thế giới:\n- `Readable.fromWeb(webStream)`, `Readable.toWeb(nodeReadable)` và `Writable.toWeb(nodeWritable)`, được đánh dấu stable từ 24.0 và 22.17 (cũng có `Writable.fromWeb` và `Duplex.from`).\n- `pipeline()` nhận thẳng web streams (18.16+), nên bạn có thể pipe body của `fetch` vào writable của Node.\n- `fetch` nhận một Node Readable (bất kỳ async iterable nào) làm `body`.\n\nWeb streams hoạt động kiểu kéo (pull), và backpressure của chúng là `desiredSize` của một queuing strategy thay vì `write()` trả về `false`. Ý tưởng thì giống nhau: đừng sinh dữ liệu nhanh hơn tốc độ consumer kéo. Node streams vẫn nhanh hơn cho lưu lượng byte lớn bên trong Node, và là thứ hệ sinh thái (driver database, `busboy`, AWS SDK) đang dùng. Hãy chuyển đổi ở ranh giới thay vì trộn hai kiểu khắp codebase."
+    },
+    {
+      "type": "explanation",
+      "title": "Thiết kế thực tế: import CSV, proxy upload, stream response",
+      "content": "**1. Import CSV/JSON lớn.** Stream file upload hoặc file qua một parser (`csv-parse`, hoặc `stream-json` cho mảng JSON lớn), validate từng dòng, gom 500–5.000 dòng cho mỗi lệnh insert hoặc dùng `COPY`, và theo dõi tiến độ bằng số dòng. Quyết định chính sách lỗi từ đầu: hủy cả lần import (bọc trong transaction hoặc một bảng staging), hay ghi các dòng lỗi ra một file lỗi rồi chạy tiếp. Với các lần import rất lớn, hãy chạy nó thành **background job** đọc từ object storage, chứ đừng chạy trong một HTTP request với gateway timeout 60 s.\n\n**2. Proxy upload file lên S3.** Thiết kế tốt nhất thường là **không proxy gì cả**: API trả về một **presigned URL** (hoặc các presigned URL cho multipart), và client upload thẳng lên S3. Server của bạn không phải chở byte nào. Khi bắt buộc phải proxy (quét virus, mã hóa, hay client cũ), hãy stream: parse `multipart/form-data` bằng `busboy`, rồi đưa file stream cho `Upload` của `@aws-sdk/lib-storage`. Nó chia stream thành các part multipart (mỗi part tối thiểu 5 MiB, trừ part cuối) và upload vài part đồng thời, nên bộ nhớ cho mỗi lần upload vào khoảng `partSize × queueSize`, không phải kích thước file. Áp giới hạn kích thước **ngay trong lúc stream** (đếm byte và destroy stream kèm lỗi khi vượt giới hạn), vì `Content-Length` có thể nói dối. Khi thất bại thì abort multipart upload trên S3, hoặc đặt một lifecycle rule để dọn các lần upload dở dang.\n\n**3. Stream HTTP response.** Với một lần export CSV/NDJSON 2 triệu dòng, hãy đọc từ một **DB cursor** (`pg-query-stream`, cursor của Mongo, `.stream()` của Knex), biến mỗi dòng thành một line, gzip nếu cần, và `pipeline()` vào `res`. Byte đầu tiên đi ra sau vài mili giây, bộ nhớ phẳng, và một client chậm sẽ ghìm cursor lại nhờ backpressure. Lưu ý một stream dài giữ một kết nối DB suốt thời gian chạy. Hãy dùng một pool riêng hoặc read replica cho việc export. Cùng cơ chế này đứng sau Server-Sent Events và việc stream token của LLM."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Một bản thu nhỏ chạy được của thiết kế 2 và 3. Endpoint upload đưa thẳng `req` vào `fetch` làm body dạng stream, nên 64 MiB chảy qua mà không lúc nào nằm trọn trong bộ nhớ. Với S3, bạn đưa chính stream này cho `Upload` của `lib-storage`. Endpoint export stream 50.000 dòng NDJSON từ một generator (đóng vai DB cursor) bằng `pipeline`, và nhờ đó một lần client ngắt kết nối trở thành một lỗi duy nhất được bắt, thay vì một chỗ rò rỉ.",
+      "label": "Ví dụ"
+    },
+    {
+      "type": "diagram",
+      "caption": "Hai cách nhận file upload lớn. Presigned URL giữ byte hoàn toàn ngoài server của bạn. Proxy dạng stream giữ bộ nhớ ở mức partSize × queueSize cho mỗi lần upload thay vì bằng kích thước file."
+    },
+    {
+      "type": "explanation",
+      "title": "Những bug làm phình bộ nhớ cần nhận ra",
+      "content": "Đây là những mẫu code biến thành pod bị OOMKilled. Interviewer hay đưa ra một đoạn và hỏi sai ở đâu:\n- **Gom cả body vào bộ nhớ**: `fs.readFile` trên file không giới hạn kích thước, `Buffer.concat(chunks)` của cả một lần upload, `await res.text()` trên response 1 GB, hoặc body parser không có `limit`.\n- **Lờ đi `write()`**: một vòng `for` hoặc một handler `'data'` ghi vào một đích chậm.\n- **`'data'` cộng với việc async**: insert hoặc gọi API đồng thời không giới hạn, làm cạn DB pool và bộ nhớ.\n- **Transform gọi `cb` trước khi việc async xong**, tự bỏ mất backpressure.\n- **Dựng chuỗi khổng lồ**: `JSON.stringify` 2 triệu dòng, hoặc `str += chunk` trong vòng lặp. Vượt giới hạn chuỗi khoảng 512 MiB là thất bại luôn (`RangeError: Invalid string length`, hoặc `ERR_STRING_TOO_LONG` từ `buf.toString()`).\n- **Slice bị giữ lại**: giữ những view `subarray` nhỏ (header, ID) của các Buffer lớn trong cache sẽ giữ sống luôn các Buffer lớn.\n- **Stream không bao giờ kết thúc**: dùng `.pipe()` mà không xử lý `'error'`, nên fd và socket rò rỉ cho tới khi process hết file descriptor (`EMFILE`).\n- **`highWaterMark` không giới hạn**: đặt `highWaterMark` thật lớn \"cho nhanh\" trên hàng nghìn kết nối đồng thời sẽ nhân bộ nhớ cho mỗi kết nối.\n\nDấu hiệu chẩn đoán: RSS tăng nhanh hơn `heapUsed` nhiều (Buffer nằm ngoài heap), và bộ nhớ tăng theo **kích thước request** hoặc **độ chậm của client** chứ không theo số lượng request."
+    },
+    {
+      "type": "callout",
+      "content": "**Nguyên tắc nhanh khi review code stream:** dùng `await pipeline(...)` từ `node:stream/promises`, đừng bao giờ dùng `.pipe()` trần. Mọi lời gọi `write()` thủ công đều kiểm tra giá trị trả về và chờ `'drain'`. Mọi stage async đều chờ việc của nó xong rồi mới nhận chunk kế tiếp. Decode text bằng `setEncoding('utf8')` hoặc `StringDecoder`, đừng gọi `chunk.toString()` cho từng chunk. Áp giới hạn kích thước ngay trong lúc stream. Với upload, cân nhắc presigned URL trước khi dựng proxy."
+    },
+    {
+      "type": "explanation",
+      "title": "Chủ đề này xuất hiện trong interview thế nào",
+      "content": "**\"Backpressure là gì, và Node xử lý nó thế nào?\"** Câu trả lời mức mid: \"Khi consumer chậm hơn producer, dữ liệu bị dồn lại.\" Câu trả lời mức senior nói thêm về cơ chế: `write()` trả về `false` khi chạm `highWaterMark`, `pipe`/`pipeline` tạm dừng nguồn cho tới `'drain'`, TCP window mang tín hiệu đó qua mạng, và lờ nó đi thì bộ nhớ tăng không giới hạn. Sau đó đưa ra một ví dụ thật (một client chậm trên endpoint export).\n\n**\"pipe khác pipeline thế nào?\"** `pipe` không chuyển lỗi và không destroy các stream còn lại, gây rò rỉ fd và treo request. `pipeline` destroy mọi thứ, báo đúng một lỗi, hỗ trợ async generator, web streams và AbortSignal.\n\n**\"Thiết kế một endpoint import file CSV 5 GB.\"** Nhận file upload vào object storage (presigned URL), đưa một job vào queue, stream, parse, validate và insert theo batch hoặc `COPY`, theo dõi tiến độ, đặt chính sách cho dòng lỗi, làm cho nó idempotent bằng một import ID, và báo trạng thái. Nói rõ bộ nhớ không đổi và vì sao.\n\n**\"Bạn upload file của user lên S3 qua API thế nào?\"** Ưu tiên presigned URL. Nếu bắt buộc proxy, stream bằng busboy vào `Upload` của lib-storage, áp giới hạn ngay trong lúc stream, abort multipart upload khi thất bại, và đặt lifecycle rule cho các lần upload dở dang.\n\n**\"Vì sao RSS của service tăng trong khi heapUsed đứng yên?\"** Buffer nằm ngoài heap: tìm các body bị gom vào bộ nhớ, backpressure bị lờ đi, hoặc slice bị giữ lại.\n\n**Biến thể live-coding:** \"Viết một Transform tách một byte stream thành từng dòng\" (giữ lại dòng cuối còn dở, xử lý ký tự nhiều byte bằng `setEncoding`, flush phần còn lại ở cuối), hoặc \"Sửa đoạn code đang dùng `on('data', async …)` này\"."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Buffer = byte nằm ngoài V8 heap.** `.length` của chuỗi không phải số byte (dùng `Buffer.byteLength`). Decode text theo chunk bằng `setEncoding`/`StringDecoder`. `subarray` dùng chung bộ nhớ. `allocUnsafe` phải được điền dữ liệu trước khi dùng.",
+        "Bốn loại stream: **Readable, Writable, Duplex** (hai phía độc lập, như socket) và **Transform** (output suy ra từ input, như gzip). Object mode mang giá trị JS, và khi đó `highWaterMark` đếm số object.",
+        "**`highWaterMark` là ngưỡng, không phải giới hạn cứng**: mặc định 64 KiB cho byte stream từ Node 22, 16 object ở object mode.",
+        "**`write()` trả về `false` nghĩa là dừng cho tới `'drain'`.** Lờ nó đi là bug bộ nhớ không giới hạn kinh điển. `pipe`/`pipeline`/`for await` xử lý việc này giúp bạn.",
+        "Backpressure lan từ đầu tới cuối: client chậm → buffer của response đầy → DB cursor tạm dừng, còn với upload thì → socket tạm dừng → TCP window của bên gửi co lại.",
+        "**Dùng `await pipeline()` từ `node:stream/promises`, không dùng `.pipe()`.** Nó destroy mọi stage khi lỗi hoặc đóng sớm, settle một lần, và nhận async generator, web streams và AbortSignal.",
+        "Một handler `'data'` có việc async thì **không có backpressure**. Dùng `for await` hoặc một stage của pipeline.",
+        "Web Streams (body của `fetch`) dùng qua lại với Node streams bằng `Readable.fromWeb`/`toWeb` (stable từ 24.0/22.17). Chuyển đổi ở ranh giới.",
+        "Thiết kế thực tế: import CSV = stream, parse, validate, batch hoặc COPY trong một background job. Upload = ưu tiên presigned URL, hoặc proxy dạng stream với multipart của lib-storage. Export = DB cursor → NDJSON/CSV → gzip → `res`.",
+        "Dấu hiệu leak bộ nhớ: RSS tăng nhanh hơn `heapUsed`, và tăng theo kích thước payload hoặc độ chậm của client."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "`writable.write(chunk)` trả về `false`. Điều đó có nghĩa là gì?",
+      "options": [
+        "Chunk bị từ chối và phải ghi lại",
+        "Chunk đã được nhận, nhưng buffer nội bộ đã chạm hoặc vượt highWaterMark, nên producer nên chờ 'drain'",
+        "Stream đã kết thúc",
+        "Đích trả về lỗi"
+      ],
+      "explanation": "write() luôn đệm chunk. false là một tín hiệu backpressure. Ghi thêm trước 'drain' vẫn chạy, nhưng buffer tiếp tục phình ra, và đó là cách bug bộ nhớ không giới hạn xảy ra."
+    },
+    {
+      "id": "q2",
+      "question": "Vì sao `src.pipe(res)` rủi ro trong một HTTP handler stream file?",
+      "options": [
+        "pipe() không xử lý backpressure",
+        "pipe() copy toàn bộ file vào bộ nhớ trước",
+        "Nếu client ngắt kết nối hoặc có lỗi, pipe() không destroy các stream còn lại và không chuyển lỗi, nên file descriptor có thể bị rò rỉ",
+        "pipe() chỉ chạy với stream ở object mode"
+      ],
+      "explanation": "pipe() xử lý backpressure nhưng không lan truyền lỗi và không dọn dẹp. pipeline() của stream/promises destroy mọi stage khi có lỗi hoặc đóng sớm, và reject đúng một lần."
+    },
+    {
+      "id": "q3",
+      "question": "Một handler viết `upload.on('data', async (row) => { await db.insert(row) })`. Khi tải cao thì chuyện gì xảy ra?",
+      "options": [
+        "Không sao cả, vì await tạm dừng stream",
+        "Stream tiếp tục emit các row mà không chờ insert, gây ra insert đồng thời không giới hạn và bộ nhớ tăng",
+        "Các row được insert theo thứ tự ngược",
+        "Event 'data' không bao giờ được emit cho handler async"
+      ],
+      "explanation": "EventEmitter không await listener. Ở chế độ flowing, stream emit nhanh như dữ liệu tới. Dùng for await hoặc một stage của pipeline để mỗi await tạo ra backpressure."
+    },
+    {
+      "id": "q4",
+      "question": "highWaterMark mặc định cho byte stream trên Linux ở Node 22+ là bao nhiêu, và cho stream ở object mode là bao nhiêu?",
+      "options": [
+        "16 KiB và 16 KiB",
+        "1 MiB và 1.000 object",
+        "64 KiB và 64 object",
+        "64 KiB và 16 object"
+      ],
+      "explanation": "Node 22 tăng mặc định của byte stream từ 16 KiB lên 64 KiB (Windows vẫn dùng 16 KiB). Ở object mode, ngưỡng đếm số object, và mặc định là 16."
+    },
+    {
+      "id": "q5",
+      "question": "Decode từng chunk mạng bằng `chunk.toString('utf8')` thỉnh thoảng làm chữ tiếng Việt hiện ký tự thay thế. Cách sửa đúng là gì?",
+      "options": [
+        "Dùng encoding base64 thay thế",
+        "Tăng highWaterMark để chunk lớn hơn",
+        "Dùng readable.setEncoding('utf8') hoặc một StringDecoder, nó giữ lại các chuỗi byte nhiều-byte chưa đủ cho tới chunk sau",
+        "Chuyển đổi bằng Buffer.allocUnsafe trước"
+      ],
+      "explanation": "Ranh giới chunk có thể cắt đôi một ký tự UTF-8 nhiều byte. StringDecoder (được setEncoding dùng) giữ lại các byte chưa đủ. Chunk lớn hơn chỉ làm bug hiếm gặp hơn."
+    },
+    {
+      "id": "q6",
+      "question": "RSS của service tăng tới giới hạn container trong khi `heapUsed` đứng quanh 150 MB. Thủ phạm khả dĩ nhất là gì?",
+      "options": [
+        "Buffer bị giữ ngoài V8 heap, ví dụ request body bị gom vào bộ nhớ hoặc backpressure bị lờ đi",
+        "Quá nhiều closure trong old generation",
+        "Young generation của V8 quá nhỏ",
+        "process.nextTick đệ quy"
+      ],
+      "explanation": "Bộ nhớ của Buffer và ArrayBuffer được tính vào RSS và arrayBuffers, không phải heapUsed. Bộ nhớ ngoài heap tăng cho thấy payload bị gom lại, consumer chậm mà không có backpressure, hoặc slice bị giữ lại."
+    },
+    {
+      "id": "q7",
+      "question": "Trong `transform(chunk, enc, cb)` của một Transform ghi từng chunk lên một API, khi nào nên gọi `cb`?",
+      "options": [
+        "Sau khi lời gọi API async đã xong",
+        "Ngay lập tức, để stream chạy nhanh",
+        "Chỉ trong flush()",
+        "Không bao giờ, vì push() là đủ"
+      ],
+      "explanation": "Gọi cb báo rằng chunk này đã xong và chunk kế tiếp có thể được đưa vào. Gọi nó trước khi việc async xong sẽ bỏ mất backpressure và cho phép gọi API đồng thời không giới hạn."
+    },
+    {
+      "id": "q8",
+      "question": "User upload file tới 5 GB, còn API server có 512 MB RAM. Thiết kế nào tốt nhất khi server không cần đọc nội dung byte?",
+      "options": [
+        "Gom body bằng Buffer.concat, rồi gọi PutObject của S3",
+        "Ghi file upload ra đĩa local, rồi upload nó bằng một cron job",
+        "Tăng --max-old-space-size lên 6 GB",
+        "Trả về presigned URL (multipart) để client upload thẳng lên S3"
+      ],
+      "explanation": "Presigned URL giữ byte hoàn toàn ngoài server của bạn. Nếu bắt buộc proxy, stream bằng busboy vào Upload của lib-storage, đừng bao giờ gom vào buffer. Gom 5 GB thì không vừa, và flag heap không làm thay đổi RAM."
+    },
+    {
+      "id": "q9",
+      "question": "Chuyện gì xảy ra khi bạn `break` sớm khỏi `for await (const chunk of readStream)`?",
+      "options": [
+        "Stream tiếp tục đọc ngầm tới hết file",
+        "Một lỗi ERR_STREAM_PREMATURE_CLOSE được ném ra tại vòng lặp",
+        "Stream bị destroy và tài nguyên bên dưới được giải phóng",
+        "Các chunk còn lại được đệm cho vòng lặp sau"
+      ],
+      "explanation": "Hàm return() của async iterator destroy stream, nên thoát vòng lặp sớm (break, return hay throw) sẽ dọn dẹp file descriptor hoặc socket."
+    },
+    {
+      "id": "q10",
+      "question": "Làm sao pipe body của response `fetch()` vào một file stream của Node với việc dọn dẹp đúng cách?",
+      "options": [
+        "fetchRes.body.pipe(fs.createWriteStream(p))",
+        "await pipeline(Readable.fromWeb(fetchRes.body), fs.createWriteStream(p)), hoặc đưa thẳng web stream vào pipeline()",
+        "fs.writeFileSync(p, await fetchRes.text())",
+        "new Transform(fetchRes.body).pipe(file)"
+      ],
+      "explanation": "fetch trả về một ReadableStream kiểu web, không có .pipe(). Readable.fromWeb chuyển đổi nó, và pipeline() cũng nhận thẳng web stream, kèm xử lý lỗi đầy đủ. Đọc toàn bộ text thì gom hết mọi thứ vào bộ nhớ."
+    }
+  ]
+}

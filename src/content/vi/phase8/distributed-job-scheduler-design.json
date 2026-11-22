@@ -1,0 +1,247 @@
+{
+  "sourceHash": "532b8ebf7baa",
+  "title": "Thiết kế: Distributed job scheduler",
+  "tagline": "Thiết kế cron ở quy mô lớn và delayed job: index theo thời điểm đến hạn, polling so với timing wheel, lease với SKIP LOCKED và fencing token, chạy at-least-once với job idempotent, retry và DLQ, công bằng giữa tenant, giám sát lượt chạy bị lỡ và lệch đồng hồ.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Backend nào cũng có việc chạy theo lịch: gửi email nhắc 24 giờ sau khi đăng ký, hủy đơn chưa thanh toán sau 15 phút, retry một webhook lỗi sau 5 phút, xuất hóa đơn vào ngày 1 hằng tháng lúc 00:00 theo múi giờ của từng khách hàng. Trên một server, `cron` và `setTimeout` làm được việc này. Câu interview \"thiết kế một distributed job scheduler\" hỏi chuyện gì xảy ra khi có **hàng trăm triệu job mỗi ngày**, nhiều máy, những máy crash giữa chừng khi đang chạy job, và những chiếc đồng hồ không đồng ý với nhau.\n\nCâu trả lời dựa trên ba ý mà bạn nên giải thích được trong một hơi:\n1. Một **job store bền vững có index theo thời điểm đến hạn**, để câu hỏi \"cái gì đến hạn bây giờ?\" là một range scan rẻ, không phải quét cả bảng.\n2. **Lease thay vì lock**: một worker nhận job trong một khoảng thời gian giới hạn; nếu nó chết, lease hết hạn và người khác chạy job đó. Điều này cho ra thực thi **at-least-once** — không bao giờ là \"exactly once\" — nên job phải **idempotent**.\n3. **Tách việc lập lịch khỏi việc thực thi**: một scheduler nhỏ quyết định *khi nào* job đến hạn và đưa chúng vào một queue; một đội worker lớn quyết định *chạy thế nào*, với retry, backoff, dead-letter queue và công bằng theo từng tenant.\n\nChương này đi theo khung interview (requirements → estimation → API → data model → high-level design → deep dive → bottleneck). Các deep dive: polling với `SELECT … FOR UPDATE SKIP LOCKED` so với timing wheel, leader election, lease, visibility timeout và fencing token, \"ảo giác exactly-once\", retry với backoff có jitter và DLQ, ngữ nghĩa cron (múi giờ, DST, misfire), công bằng giữa nhiều tenant, giám sát lượt chạy bị lỡ, và lệch đồng hồ. Kiến thức nền về message queue nằm ở chương Message Queues and Streaming; ở đây trọng tâm là **thời gian**."
+    },
+    {
+      "type": "analogy",
+      "title": "Vòng phát thuốc ở bệnh viện",
+      "content": "Một khoa trong bệnh viện có hàng trăm bệnh nhân, mỗi người có thuốc đến giờ uống vào những thời điểm cụ thể — có loại uống một lần, có loại mỗi 6 tiếng. Khoa không dựa vào trí nhớ của một y tá. Có một **bảng theo dõi sắp theo giờ đến hạn** (index theo thời điểm đến hạn). Mỗi vòng, một y tá lấy vài mục đến hạn tiếp theo và **ký nháy \"đang xử lý, quay lại trước 10:15\"** (một lease), để y tá thứ hai không cho uống cùng một liều.\n\nNếu y tá đầu tiên bị gọi đi cấp cứu và không quay lại trước 10:15, một y tá khác thấy chữ ký đã hết hạn và tiếp quản (lease hết hạn). Đó là lý do mỗi loại thuốc có quy tắc kiểu \"kiểm tra hồ sơ bệnh nhân trước khi cho uống\" (idempotency): trong trường hợp hiếm hoi cả hai y tá cùng tới chỗ bệnh nhân, người thứ hai sẽ thấy liều đã được cho uống rồi. Những liều liên tục thất bại — bệnh nhân từ chối, nhà thuốc hết hàng — được chuyển lên bác sĩ thay vì cứ thử lại mãi (dead-letter queue). Và một bệnh nhân với 200 đơn thuốc không được làm những người khác bị lỡ thuốc của họ (công bằng)."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 1 — Requirements",
+      "content": "**Chức năng:**\n- Lên lịch **delayed job chạy một lần** (\"chạy lúc 2026-11-23T09:00Z\", \"chạy sau 15 phút\") và **job định kỳ** (biểu thức cron kèm múi giờ).\n- Hủy, tạm dừng, tiếp tục và cập nhật job; xem trạng thái của một job và lịch sử các lượt chạy.\n- Chạy mỗi job với timeout; **retry** khi lỗi với backoff tới một giới hạn; chuyển job lỗi vĩnh viễn vào **dead-letter queue** để kiểm tra và chạy lại.\n- Multi-tenant: nhiều team hoặc khách hàng dùng chung hệ thống, có quota và cô lập.\n\n**Phi chức năng:**\n- **Durability**: một job đã được chấp nhận không bao giờ được mất, kể cả khi mọi node scheduler restart.\n- **Thực thi at-least-once** (nói rõ ra) với một cửa sổ trùng lặp được ghi lại; job được kỳ vọng là idempotent.\n- **Đúng giờ**: phần lớn job bắt đầu trong vòng ~1–5 s sau thời điểm đến hạn (p99); độ chính xác dưới một giây là một hệ thống khác, đắt hơn — hãy hỏi xem có cần không.\n- **Scalability**: 100M+ lượt chạy/ngày, bùng nổ vào đầu mỗi giờ; scale ngang cả phần lập lịch lẫn phần thực thi.\n- **Observability**: độ trễ, lỗi và lượt chạy bị lỡ đều nhìn thấy được và cảnh báo được.\n\n**Ngoài phạm vi:** workflow nhiều bước có rẽ nhánh và bù trừ (đó là workflow engine như Temporal hay AWS Step Functions — hãy nhắc tới), và logic nghiệp vụ bên trong job."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 2 — Estimation",
+      "content": "Giả sử **100M lượt chạy job mỗi ngày**.\n- **Tốc độ trung bình**: 10^8 ÷ 86,400 ≈ **1,160 job/s**.\n- **Con số thật là lúc bùng nổ.** Con người hay viết `0 0 * * *` (nửa đêm) và `0 * * * *` (đầu mỗi giờ). Nếu 10M job hằng ngày đều được lên lịch lúc 00:00 UTC và phải bắt đầu trong vòng một phút, thì đó là 10^7 ÷ 60 ≈ **167k job/s — khoảng 140× mức trung bình**. Hoặc chuẩn bị tài nguyên cho nó, hoặc (tốt hơn) dàn trải nó ra: cho user chọn giờ bắt đầu có jitter, giống cách cú pháp cron `H` của Jenkins hash mỗi job vào một phút cố định.\n- **Job store**: 50M định nghĩa job đang chờ/định kỳ × ~1 KB ≈ **50 GB** — một relational database có index tốt chứa được; shard là vì throughput, không phải vì kích thước.\n- **Lịch sử lượt chạy**: 100M lượt/ngày × ~300 B ≈ 30 GB/ngày → ~0.9 TB cho 30 ngày lưu giữ. Partition theo ngày và drop partition cũ thay vì xóa từng dòng.\n- **Throughput database**: một PostgreSQL primary duy trì được cỡ hàng nghìn lượt nhận job cộng hoàn tất mỗi giây (nhiều hơn nếu gom lô). Mức đó đủ cho trung bình, không đủ cho đợt bùng nổ 167k/s — đó là lý do scheduler đưa job đến hạn vào queue theo **lô** thay vì để mọi worker poll database.\n- **Worker**: nếu mỗi job trung bình mất 2 s, định luật Little cho 1,160 × 2 ≈ 2,300 job đang chạy cùng lúc trung bình; tính kích thước worker pool cho từng queue từ con số này."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 3–4 — API và data model",
+      "content": "**API cho client:**\n- `POST /v1/jobs` `{ queue, payload, run_at | cron + timezone, idempotency_key, max_attempts, timeout_s, priority }` → `201 { job_id }`. `idempotency_key` làm cho việc \"tạo job\" retry được an toàn: một yêu cầu trùng trả về job đã có.\n- `DELETE /v1/jobs/{id}`, `POST /v1/jobs/{id}/pause|resume`, `PATCH /v1/jobs/{id}`.\n- `GET /v1/jobs/{id}` và `GET /v1/jobs/{id}/runs?limit=50` cho lịch sử.\n- `POST /v1/dlq/{queue}/replay` để đưa lại các job chết vào hàng đợi sau khi đã sửa lỗi.\n\n**API cho worker** (nếu worker kéo từ scheduler thay vì từ một broker): `POST /v1/lease { queue, max: 10, lease_s: 30 }` → các job kèm lease token; `POST /v1/jobs/{id}/heartbeat { token }` để gia hạn; `POST /v1/jobs/{id}/complete|fail { token, error }`. Mọi lời gọi đều mang token, nên một worker đã hết lease không thể hoàn tất một job mà người khác đang sở hữu.\n\n**Data model:**\n- `jobs(id, tenant_id, queue, payload, cron, timezone, run_at, status, attempts, max_attempts, lease_owner, lease_expires_at, idempotency_key UNIQUE, created_at)` — `run_at` là thời điểm đến hạn **kế tiếp**.\n- Một **partial index** trên `(queue, run_at) WHERE status = 'scheduled'`: chỉ những dòng còn có thể đến hạn mới được index, nên lần quét \"cái gì đến hạn bây giờ?\" luôn nhỏ dù lịch sử tích tụ bao nhiêu.\n- `job_runs(job_id, scheduled_for, attempt, started_at, finished_at, status, worker, error)` với **`UNIQUE (job_id, scheduled_for)`** cho job định kỳ — để dù hai scheduler cùng tạo ra một tick cron, chỉ một dòng run có thể tồn tại.\n- Để shard, chia `jobs` theo `hash(job_id)` (hoặc theo tenant) thành N partition của scheduler; mỗi partition chỉ được đúng một scheduler quét tại một thời điểm."
+    },
+    {
+      "type": "diagram",
+      "caption": "High-level design. Tầng scheduler chỉ tìm job đến hạn và đưa vào queue theo lô; tầng worker thực thi, retry và báo kết quả. Mỗi scheduler sở hữu một tập partition thông qua lease."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 5 — Đi qua high-level design",
+      "content": "1. **Tạo.** API kiểm tra request (cú pháp cron, kích thước payload, quota của tenant), tính `run_at` đầu tiên (chuyển biểu thức cron theo múi giờ của job thành một thời điểm UTC), rồi insert dòng. Response chỉ trả về sau khi insert đã commit — đó là lời hứa về durability.\n2. **Tìm job đến hạn.** Mỗi node scheduler giữ lease trên một số partition. Với mỗi partition, nó lặp lại việc nhận các dòng đến hạn (`run_at <= now()`) theo lô bằng `FOR UPDATE SKIP LOCKED`, đánh dấu chúng là `running` kèm thời hạn lease, và publish chúng vào ready queue. Job đến hạn trong khoảng một phút tới có thể được nạp vào một **timing wheel** trong bộ nhớ để bắn đúng giờ.\n3. **Thực thi.** Worker tiêu thụ từ ready queue, chạy job dưới một timeout, và heartbeat để gia hạn lease cho job chạy lâu.\n4. **Kết thúc.** Khi thành công: đánh dấu run là `done`; với job định kỳ, tính `run_at` kế tiếp từ biểu thức cron và đặt job về lại `scheduled` — trong cùng một transaction. Khi lỗi: tăng `attempts`, đặt `run_at` thành now + backoff, hoặc chuyển sang `dead` và DLQ sau `max_attempts`.\n5. **Phục hồi.** Một reaper đưa các job có lease hết hạn (worker crash, network partition, GC pause dài) về lại `scheduled`. Đó là nguồn gốc của trùng lặp, và là lý do cần idempotency."
+    },
+    {
+      "type": "diagram",
+      "caption": "Vòng đời của một job. Mọi lối ra khỏi \"running\" đều được lease canh giữ: complete và fail chỉ thành công với người đang giữ lease hiện tại, còn lease hết hạn thì đưa job quay lại để được nhận lần nữa."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 1 — Tìm job đến hạn: polling và SKIP LOCKED",
+      "content": "Thiết kế đúng đơn giản nhất là **poll một index theo thời điểm đến hạn**. Mỗi chu kỳ poll (ví dụ 1 s), mỗi scheduler chạy \"đưa tôi tối đa N job có `run_at <= now()`, cũ nhất trước\". Với một B-tree trên `run_at` (hoặc partial index ở trên), đó là một range scan ngắn ở đầu index bất kể bảng lớn cỡ nào.\n\n**Vấn đề concurrency**: nếu năm scheduler chạy cùng một query, chúng đều thấy cùng các dòng. Các lựa chọn:\n- Chỉ `SELECT … FOR UPDATE`: scheduler thứ hai **bị chặn** trên các dòng mà scheduler đầu đã lock — an toàn nhưng bị tuần tự hóa.\n- `SELECT … FOR UPDATE SKIP LOCKED` (PostgreSQL 9.5+, MySQL 8.0+): scheduler thứ hai **bỏ qua** các dòng đã bị lock và lấy các dòng kế tiếp. Nhiều bên nhận job cùng làm việc trên một queue mà không chặn nhau hay nhận trùng. Đây là cách các queue dựa trên Postgres hoạt động, như **Solid Queue** — backend Active Job mặc định của Rails 8 — GoodJob và Que.\n- **Chia partition**: cho mỗi scheduler các partition riêng, để chúng không bao giờ tranh nhau — nhưng khi đó bạn cần cơ chế sở hữu partition (xem Deep dive 3).\n\n**Phương án dựa trên Redis**: giữ thời điểm đến hạn trong một **sorted set** (score = Unix timestamp). Sidekiq làm đúng như vậy cho scheduled job và retry: nó poll sorted set mỗi vài giây và chuyển các mục đến hạn sang danh sách sẵn sàng. Để nhận job một cách atomic, dùng một Lua script (`ZRANGE … BYSCORE` + `ZREM` + `LPUSH` trong một bước) để hai bên poll không thể cùng chuyển một mục. Nhanh, nhưng durability phụ thuộc cấu hình persistence của Redis — chấp nhận được với nhiều job ở cấp ứng dụng, không chấp nhận được với yêu cầu \"job đã nhận không bao giờ được mất\".\n\n**Độ chính xác so với tải**: poll mỗi 1 s cho độ trễ tối đa ~1 s và một query rẻ mỗi giây cho mỗi partition. Poll mỗi 10 ms cho độ chính xác tốt hơn và gấp 100 lần số query. Nếu cần canh giờ chặt hơn, hãy vẫn poll DB ở nhịp thô và bắn đúng giờ từ bộ nhớ bằng một timing wheel."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Đã test trên PostgreSQL 14: khi một session giữ một lượt nhận job đang mở, session thứ hai chạy cùng câu nhận job đó nhận ngay các dòng đến hạn **kế tiếp** thay vì phải chờ. Lượt nhận job là một câu lệnh duy nhất (lock, rồi update), nên crash giữa \"tìm\" và \"đánh dấu\" không thể làm kẹt một job. Mọi thời điểm đều lấy từ `now()` của database, nên đồng hồ của scheduler và worker không bao giờ quyết định cái gì đến hạn. Hoàn tất và báo lỗi đều có điều kiện trên `lease_owner`: nếu lease của worker này đã hết và reaper đã giao job cho người khác, lệnh `UPDATE` đến muộn chỉ thay đổi 0 dòng thay vì làm hỏng lượt chạy mới. (Để bảo vệ mạnh hơn, dùng một lease token hoặc counter thay vì tên worker — xem fencing token bên dưới.) Trong production, `run_at` ở nhánh lỗi cũng nên cộng thêm jitter ngẫu nhiên.",
+      "label": "Index theo thời điểm đến hạn, nhận job bằng SKIP LOCKED, hoàn tất có lease canh giữ (PostgreSQL)"
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 2 — Timing wheel và thiết kế hai tầng",
+      "content": "Poll database thì thô; một priority queue (min-heap) trong bộ nhớ thì chính xác nhưng tốn O(log n) mỗi lần chèn và chỉ sống trong một process. Cấu trúc kinh điển cho số lượng timer rất lớn là **hashed timing wheel** (Varghese và Lauck, 1987): một mảng các slot, mỗi slot rộng một tick (ví dụ 1 s). Một timer đến hạn sau d tick đi vào slot `(current + d) mod size` kèm một bộ đếm \"số vòng còn lại\" cho độ trễ dài hơn một vòng quay. Mỗi tick, con trỏ tiến một slot và bắn các timer có số vòng đã về 0. Lên lịch là **O(1)**, và mỗi tick chỉ chạm tới một slot. **Hierarchical** timing wheel (bánh xe giây → phút → giờ, như một chiếc đồng hồ) xử lý độ trễ dài mà không cần bộ đếm vòng lớn; Kafka dùng chúng cho các delayed operation, và `HashedWheelTimer` của Netty là một cài đặt được dùng rộng rãi.\n\n**Thiết kế hai tầng** kết hợp cả hai thế giới:\n- **Tương lai xa** (job đến hạn sau khoảng một phút tới) chỉ nằm trong store bền vững với index theo thời điểm đến hạn — rẻ, gọn, an toàn khi crash.\n- **Tương lai gần**: mỗi scheduler định kỳ nạp các job đến hạn trong cửa sổ kế tiếp (ví dụ 60 s) từ các partition *của nó* vào một timing wheel trong bộ nhớ, và bắn chúng vào ready queue đúng tick.\n- Job được tạo với độ trễ rất ngắn đi thẳng vào wheel cũng như vào store.\n- Nếu scheduler crash, không mất gì cả: store là nguồn sự thật và chủ mới của partition nạp lại cửa sổ đó. Job đã bắn được đánh dấu là đã nhận trong store, nên lần nạp lại không bắn chúng hai lần — hoặc nếu có, idempotency sẽ che chắn.\n\nCó các dịch vụ managed tương đương: delay queue và message timer của SQS trì hoãn việc giao message tới tối đa 15 phút; Amazon EventBridge Scheduler lưu và bắn số lượng lớn lịch chạy một lần và định kỳ; Cloud Tasks lên lịch các task HTTP. Trong interview, hãy nói khi nào bạn cứ dùng luôn những dịch vụ này."
+    },
+    {
+      "type": "diagram",
+      "caption": "Scheduler hai tầng. Store bền vững giữ mọi thứ; chỉ cửa sổ job kế tiếp được nạp vào bộ nhớ, nơi một timing wheel bắn chúng đúng giờ vào ready queue."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Chạy bằng Node 23+ (`node wheel.ts`). Job 11 giây rơi vào slot 3 với một vòng phải chờ: con trỏ đi qua slot 3 lúc t = 3 s (số vòng từ 1 về 0) và bắn nó ở lần ghé tiếp theo lúc t = 11 s. Trong một scheduler, `tick()` chạy theo một interval 1 s, các id được bắn ra được publish vào ready queue, và wheel chỉ bao giờ giữ cửa sổ job kế tiếp, nên bộ nhớ của nó có giới hạn trong khi store bền vững giữ mọi thứ còn lại.",
+      "label": "Hashed timing wheel"
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 3 — Leader election, lease, visibility timeout và fencing",
+      "content": "**Ai quét những job nào?** Ba câu trả lời phổ biến:\n- **Không có leader**: mọi scheduler nhận job từ cùng một bảng bằng `SKIP LOCKED`. Đơn giản và vững chắc; database chính là bên điều phối. Chạy tốt cho tới khi database trở thành nút thắt.\n- **Sở hữu partition**: chia job thành N partition (ví dụ 256) và cho các scheduler nhận một **lease** trên mỗi partition từ một coordination service (etcd, ZooKeeper, Consul) hoặc một bảng `partition_leases`. Scheduler gia hạn lease mỗi vài giây; khi nó chết, lease hết hạn và các scheduler khác tiếp quản partition của nó. Scale ngang gọn gàng.\n- **Một leader duy nhất** (một scheduler hoạt động, các bản còn lại dự phòng): đơn giản nhất để suy luận, nhưng có trần throughput và một khoảng trống khi failover.\n\n**Lease, không phải lock.** Lock do một process đã crash giữ thì bị giữ mãi mãi; lease thì hết hạn. Cùng ý tưởng đó xuất hiện ở phía worker dưới tên **visibility timeout** trong SQS: một message đã nhận trở nên vô hình trong khoảng timeout (mặc định 30 s, tối đa 12 giờ); nếu worker không xóa nó kịp, message lại hiện ra và một worker khác nhận nó. Job chạy lâu phải **heartbeat** (gia hạn lease hoặc gọi `ChangeMessageVisibility`) — và độ dài lease là một trade-off: quá ngắn thì job chậm bị chạy hai lần, quá dài thì job của worker đã crash phải chờ.\n\n**Trường hợp nguy hiểm: một process bị đứng.** Worker A nhận lease, rồi bị khựng (một GC pause dài, VM bị di chuyển, một network partition) lâu hơn thời hạn lease. Lease hết hạn, worker B tiếp quản, rồi A tỉnh dậy và **vẫn nghĩ mình đang giữ lease**. Cả hai cùng ghi. Kiểm tra \"tôi còn giữ lease không?\" trước khi ghi cũng không giúp được, vì A có thể bị khựng ngay sau lần kiểm tra. Cách sửa là một **fencing token**: mỗi lần cấp lease đi kèm một con số tăng đơn điệu, và *chính tài nguyên được ghi* từ chối các lần ghi mang token cũ hơn token nó đã thấy. Trong SQL đó là `UPDATE … WHERE lease_token = $mine`; với etcd, revision của lease đóng vai trò token; với ZooKeeper, là `zxid` hoặc số thứ tự của một sequential node."
+    },
+    {
+      "type": "diagram",
+      "caption": "Vì sao lease cần fencing token. Worker A bị khựng quá thời hạn lease, B nhận job với token cao hơn, và store từ chối lần ghi muộn của A thay vì để cả hai cùng \"thắng\"."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 4 — At-least-once, idempotency, retry và DLQ",
+      "content": "**Vì sao exactly-once execution là không thể ở đây.** Một worker chạy job trừ tiền thẻ, rồi crash trước khi đánh dấu job hoàn tất. Scheduler không phân biệt được \"crash trước khi trừ tiền\" với \"crash sau khi trừ tiền\", nên nó buộc phải hoặc retry (rủi ro trùng) hoặc không (rủi ro bỏ sót job). Chọn retry cho ra **at-least-once**; chọn không retry cho ra at-most-once. Không giao thức nào giữa scheduler và worker xóa được cửa sổ này, vì side effect nằm ở một hệ thống thứ ba.\n\n**Ảo giác exactly-once = giao at-least-once + side effect idempotent.** Các cách làm một job trở nên idempotent:\n- **Idempotency key ở phía sau**: truyền `job_id + scheduled_for` làm idempotency key cho nhà cung cấp thanh toán hoặc dịch vụ email; một lần retry với cùng key trả về kết quả ban đầu thay vì thực hiện hai lần.\n- **Bảng dedup với unique constraint**: `INSERT INTO processed(job_run_key) …` trong cùng database transaction với side effect của job; một lượt chạy trùng vi phạm constraint và dừng lại.\n- **Làm cho side effect tự nhiên idempotent**: `UPDATE orders SET status = 'expired' WHERE id = $1 AND status = 'pending'` chạy mười lần vẫn an toàn; `balance = balance - 10` thì không; ưu tiên upsert và chuyển trạng thái được canh giữ bởi trạng thái hiện tại.\n- **Job trong cùng database**: nếu side effect của job và dấu \"job đã xong\" nằm trong cùng một database, commit cả hai trong **một transaction** — khi đó job thực chất là exactly-once xét với database đó.\n\n**Retry với backoff và jitter.** Chỉ retry lỗi **có thể retry** (timeout, 5xx, 429, kết nối bị reset); thất bại ngay với lỗi vĩnh viễn (lỗi validation, 4xx như 404). Dùng exponential backoff với **full jitter**: `delay = random(0, min(cap, base × 2^attempt))`. Không có jitter, một nghìn job cùng thất bại trong một sự cố sẽ cùng retry một lúc và đánh sập lại dependency đang hồi phục. Để so sánh, mặc định của Sidekiq là 25 lần retry với exponential backoff trải dài khoảng ba tuần.\n\n**Dead-letter queue.** Sau `max_attempts`, chuyển job vào DLQ (hoặc trạng thái `dead`) kèm lỗi cuối cùng và toàn bộ lịch sử; cảnh báo khi DLQ tăng; cung cấp **replay** sau khi bug đã được sửa. Một **poison message** — payload làm worker crash mỗi lần — không được retry mãi mãi hay chặn cả queue phía sau nó."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "Toàn bộ câu chuyện về độ tin cậy trong một vòng lặp: nhận job kèm lease, heartbeat sau mỗi một phần ba thời hạn lease, truyền một idempotency key ổn định vào handler, và cho mọi thay đổi trạng thái phụ thuộc vào lease token để một worker đã mất lease không thể ghi đè kết quả của chủ mới. Lỗi không retry được và job hết lượt thử đi thẳng vào nhánh dead-letter; mọi thứ khác được lên lịch lại với exponential backoff kiểu full jitter. `store`, `handlers`, `withTimeout`, `isRetryable` và `sleep` là các helper nhỏ bọc quanh câu SQL ở trên.",
+      "label": "Vòng lặp worker: lease, heartbeat, idempotency, backoff có jitter (concept)"
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 5 — Ngữ nghĩa cron: múi giờ, DST, misfire và chạy chồng",
+      "content": "Job định kỳ giấu phần lớn các bug tinh vi:\n- **Lưu múi giờ cùng với job** và tính mỗi lượt chạy kế tiếp theo múi giờ đó, rồi chuyển sang UTC cho `run_at`. \"Mỗi ngày lúc 09:00 theo Asia/Ho_Chi_Minh\" và \"mỗi ngày lúc 02:00 UTC\" hôm nay là một, nhưng sẽ lệch nhau với các múi giờ có daylight saving time.\n- **Chuyển DST**: vào ngày tiến giờ, 02:30 không tồn tại ở nhiều múi giờ Mỹ và châu Âu; vào ngày lùi giờ, 01:30 xảy ra hai lần. Hãy quyết định và ghi lại chính sách (phổ biến: chạy một lần vào thời điểm hợp lệ kế tiếp trong ngày tiến giờ, chỉ chạy lần xuất hiện đầu tiên trong ngày lùi giờ). Dùng một thư viện múi giờ đã được test kỹ, đừng bao giờ tự cộng trừ offset.\n- **Tạo lượt chạy kế tiếp sau mỗi lượt chạy**, trong cùng transaction ghi nhận việc hoàn tất lượt hiện tại, và giữ `UNIQUE (job_id, scheduled_for)` trên bảng run để một scheduler trùng không thể tạo cùng một tick hai lần.\n- **Chính sách misfire** — scheduler sập từ 01:00 đến 04:00; một job chạy mỗi giờ lỡ ba lượt. Các lựa chọn: **chạy một lần ngay bây giờ** (gộp lại — đúng cho \"đồng bộ dữ liệu mới nhất\"), **chạy bù mọi lượt đã lỡ** (catch up — đúng cho \"xuất báo cáo cho từng giờ\"), hoặc **bỏ qua** tới lượt kế tiếp theo lịch (đúng cho \"gửi bản tin 8 giờ sáng\" — gửi nó lúc trưa là sai). Quartz gọi những thứ này là misfire instruction; Kubernetes CronJob dùng `startingDeadlineSeconds` (và từ chối khởi chạy job khi có hơn 100 lượt bị lỡ).\n- **Chính sách chạy chồng**: nếu một lượt chạy lâu hơn khoảng cách giữa hai lượt, bạn có bắt đầu lượt kế tiếp không? Kubernetes đặt tên các lựa chọn rất rõ: `concurrencyPolicy: Allow | Forbid | Replace`. Với phần lớn job, **Forbid** (bỏ qua nếu lượt trước vẫn đang chạy) cộng một cảnh báo là mặc định an toàn.\n- **Dàn trải đám đông**: cung cấp phút có jitter hoặc phút được hash cho các job không quan tâm phút chính xác, để hàng triệu job `0 0 * * *` không cùng bắn một lúc."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 6 — Công bằng và multi-tenancy",
+      "content": "Trong một scheduler dùng chung, một tenant đưa vào 10M job (một đợt email hàng loạt, một lần backfill) không được làm trễ email đặt lại mật khẩu của mọi người khác. Các kỹ thuật, thường được kết hợp:\n- **Tách queue theo priority và loại**: `critical`, `default`, `bulk`; job chạy lâu nằm trong pool riêng để chúng không chiếm hết worker.\n- **Queue riêng cho mỗi tenant với lập lịch công bằng có trọng số**: dispatcher lấy từ các tenant theo round-robin (hoặc deficit round-robin với trọng số theo gói), nên một tenant có một triệu job sẵn sàng chỉ nhận phần của mình, không phải cả đội worker.\n- **Giới hạn concurrency và rate theo tenant**: tối đa N job đang chạy mỗi tenant, tối đa M lượt tạo job mỗi giây (xem chương Rate Limiting); phần vượt chờ trong queue của tenant đó.\n- **Quota trên khối lượng đã lên lịch** (số job định kỳ, khoảng thời gian tối đa trong tương lai) và trên kích thước payload.\n- **Priority có aging**: job priority thấp được tăng priority dần khi chờ, nên chúng bị trễ nhưng không bao giờ bị bỏ đói.\n- **Cô lập hàng xóm ồn ào**: tenant rất lớn nhận partition hoặc worker pool riêng.\n\nĐo lường sự công bằng: độ trễ theo tenant (thời gian từ lúc đến hạn tới lúc bắt đầu) là metric mà khách hàng cảm nhận được; một mức trung bình toàn cục sẽ che mất việc một tenant phải chờ cả tiếng."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 7 — Giám sát lượt chạy bị lỡ và lệch đồng hồ",
+      "content": "**Đo những gì:**\n- **Schedule lag** = thời điểm bắt đầu thực tế − thời điểm theo lịch, dưới dạng p50/p99 theo queue và theo tenant. Đây là SLO chính (\"99% job bắt đầu trong vòng 5 s sau thời điểm đến hạn\").\n- **Tuổi của job đến hạn lâu nhất mà chưa bắt đầu** — bắt được một partition bị kẹt mà các con số trung bình che mất.\n- Độ sâu queue, throughput, tỉ lệ lỗi và retry theo loại job, kích thước và tốc độ tăng của DLQ, số lần lease hết hạn (một đợt tăng vọt nghĩa là worker đang chết hoặc job chạy quá thời hạn lease).\n- **Lượt chạy bị lỡ** của job định kỳ: so sánh các tick dự kiến (từ biểu thức cron) với các lượt chạy đã ghi nhận. Một **dead man's switch** là phiên bản vững chắc đơn giản nhất: mỗi job quan trọng ping một endpoint check-in khi thành công, và một cảnh báo được bắn ra nếu không có ping nào tới trong khoảng dự kiến cộng thời gian ân hạn — cách này bắt được trường hợp chính scheduler bị sập và vì thế không phát ra lỗi nào cả.\n\n**Lệch đồng hồ.** Đồng hồ của các máy trôi dần và việc chỉnh NTP có thể làm chúng nhảy bậc; hai server có thể lệch nhau hàng chục tới hàng trăm millisecond, đôi khi nhiều hơn hẳn trên một host cấu hình sai. Các quy tắc giữ cho thiết kế an toàn:\n- Quyết định \"đến hạn chưa?\" bằng **một đồng hồ duy nhất** — `now()` của database trong câu nhận job — không phải giờ cục bộ của từng scheduler.\n- Dùng **đồng hồ đơn điệu (monotonic clock)** cho timeout cục bộ và chu kỳ gia hạn lease (`performance.now()` hoặc `process.hrtime` trong Node.js), không bao giờ dùng hiệu số của wall clock.\n- Đặt thời hạn lease lớn hơn thoải mái so với độ lệch tối đa dự kiến cộng thời gian khựng, gia hạn sớm trước khi hết hạn (ví dụ ở mốc một phần ba lease), và dựa vào **fencing token**, không dựa vào so sánh đồng hồ, để đảm bảo tính đúng đắn.\n- Không bao giờ sắp thứ tự sự kiện giữa các máy bằng timestamp của wall clock; hãy dùng sequence number từ store."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 7 — Bottleneck, failure mode và lỗi thường gặp",
+      "content": "- **Database đóng vai trò queue**: ổn cho hàng nghìn job mỗi giây; vượt mức đó, giữ DB cho trạng thái lập lịch và giao phần thực thi cho một broker (Kafka, SQS, RabbitMQ) theo lô, hoặc shard job store theo partition.\n- **Index và bảng bị xáo trộn liên tục**: job được insert và update không ngừng, nên PostgreSQL tích tụ dead tuple. Giữ bảng `jobs` nóng thật nhỏ (chuyển các run đã xong sang bảng lịch sử đã partition), dùng partial index, và tinh chỉnh autovacuum cho bảng đó.\n- **Đỉnh đầu giờ**: jitter, phút được hash, nạp trước cửa sổ kế tiếp vào timing wheel, và autoscale worker trước các đỉnh đã biết.\n- **Job chạy lâu**: heartbeat, timeout, checkpoint cho việc có thể tiếp tục, và pool riêng; cân nhắc workflow engine cho các quy trình nhiều giờ, nhiều bước.\n- **Một node scheduler chết**: lease của partition hết hạn và được tiếp quản; store bền vững làm việc này an toàn, với cái giá là thêm tối đa một khoảng thời hạn lease độ trễ cho các partition đó.\n- **Bão retry sau sự cố của dependency**: full jitter, giới hạn số lần retry mỗi phút cho mỗi dependency, và circuit breaker trong handler.\n\n**Lỗi thường gặp cần tránh:**\n- Hứa hẹn exactly-once execution. Hãy nói at-least-once cộng idempotency, và chỉ ra cách làm.\n- Chạy `cron` trên mọi app server (server nào cũng chạy job) — hoặc trên một server (single point of failure với những lần lỡ âm thầm).\n- Dùng lock không có hạn, hoặc lease không có fencing token.\n- Worker tự quyết định job đến hạn chưa bằng đồng hồ của chính nó.\n- Retry mọi lỗi ngay lập tức và mãi mãi, không jitter và không DLQ.\n- Bỏ qua múi giờ và DST cho job định kỳ, và không có chính sách misfire hay chạy chồng.\n- Không giám sát lượt chạy bị lỡ: một scheduler bị sập không phát ra lỗi nào, nên bạn chỉ biết qua khách hàng."
+    },
+    {
+      "type": "explanation",
+      "title": "Câu hỏi này xuất hiện thế nào trong interview",
+      "content": "**Đề bài thường gặp:** \"Thiết kế một distributed cron.\" \"Thiết kế job scheduler chạy một tỉ delayed task mỗi ngày.\" \"Thiết kế hệ thống nhắc việc cho một app lịch.\" \"Sidekiq/Solid Queue/Celery hoạt động thế nào bên dưới?\" Câu hỏi nối tiếp: \"Chuyện gì xảy ra nếu worker chết giữa lúc chạy job?\", \"Làm sao đảm bảo job chạy đúng một lần?\", \"Làm sao tránh hai scheduler cùng bắn một job?\", \"Nếu một khách hàng lên lịch 10M job thì sao?\", \"Làm sao biết một job đã không chạy?\"\n\n**Câu trả lời mid-level nói:** lưu job trong database với thời điểm chạy, cho worker poll job đến hạn, dùng lock để hai worker không lấy cùng một job, retry lỗi vài lần, dùng một queue giữa scheduler và worker.\n\n**Câu trả lời senior bổ sung:**\n- Cơ chế nhận job cụ thể: partial index theo thời điểm đến hạn, `FOR UPDATE SKIP LOCKED`, gom lô, `now()` của DB làm đồng hồ.\n- **Lease có thời hạn, heartbeat, visibility timeout và fencing token** cho trường hợp process bị khựng.\n- **At-least-once là bảo đảm thật**; idempotency key, unique constraint và side effect trong cùng transaction tạo ra ảo giác exactly-once.\n- **Phép tính đợt bùng nổ** (cron nửa đêm ≈ 140× trung bình) và cách jitter, timing wheel hai tầng và broker hấp thụ nó.\n- Ngữ nghĩa cron: múi giờ, DST, chính sách misfire và chạy chồng.\n- Công bằng giữa các tenant, và **observability** bắt được lượt chạy *bị lỡ*, không chỉ lượt chạy bị lỗi.\n\n**Câu chốt mẫu:** \"Tôi sẽ lưu mọi job một cách bền vững với index trên thời điểm chạy kế tiếp, và cho scheduler nhận job đến hạn bằng SKIP LOCKED dưới một lease. Vì một worker luôn có thể chết sau side effect và trước khi ack, bảo đảm là at-least-once, nên mọi job đều mang một idempotency key — đó là cách ta có effectively-once mà không phải giả vờ mạng là tin cậy.\""
+    },
+    {
+      "type": "callout",
+      "content": "**\"Exactly once\" là thuộc tính của side effect, không phải của scheduler.** Nếu interviewer đòi exactly-once execution, hãy thống nhất cái gì không được xảy ra hai lần (một lần trừ tiền, một email), rồi chỉ ra cơ chế làm cho lần thử thứ hai trở nên vô hại: một idempotency key mà dịch vụ phía sau tôn trọng, một unique constraint commit cùng với side effect, hoặc một update được canh giữ bởi trạng thái. Khẳng định rằng chính scheduler đảm bảo exactly-once là dấu hiệu đáng lo phổ biến nhất ở level senior với câu hỏi này."
+    },
+    {
+      "type": "callout",
+      "content": "**Những con số và cái tên nên thuộc:** 100M job/ngày ≈ 1,160/s, nhưng một đợt cron nửa đêm có thể gấp ~140× con số đó; `FOR UPDATE SKIP LOCKED` (PostgreSQL 9.5+, MySQL 8.0+) là nền tảng của Solid Queue, GoodJob và Que; Sidekiq lên lịch trong một Redis sorted set; visibility timeout của SQS mặc định 30 s (tối đa 12 h) và độ trễ tối đa 15 phút; backoff full jitter = `random(0, min(cap, base × 2^n))`; Kubernetes CronJob `concurrencyPolicy: Allow | Forbid | Replace`."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Store bền vững + index theo thời điểm đến hạn**: `run_at` là thời điểm đến hạn kế tiếp, cùng một partial index trên các dòng đã lên lịch, biến \"cái gì đến hạn bây giờ?\" thành một range scan rẻ ở mọi kích thước bảng.",
+        "**Nhận job bằng `FOR UPDATE SKIP LOCKED`** (hoặc một lần chuyển atomic bằng Lua từ Redis sorted set) để nhiều scheduler và worker dùng chung một queue mà không chặn nhau hay nhận trùng.",
+        "**Lease, không phải lock**: lượt nhận job có hạn; heartbeat gia hạn cho job chạy lâu; một reaper đưa việc hết hạn trở lại. Visibility timeout trong SQS là cùng một ý tưởng.",
+        "**Fencing token** ngăn một worker bị khựng đã hết lease ghi đè kết quả của chủ mới; chỉ kiểm tra \"tôi còn giữ lease không?\" là không đủ.",
+        "**At-least-once là bảo đảm thật**; effectively-once đến từ idempotency key, unique constraint, update được canh giữ bởi trạng thái, hoặc commit side effect cùng dấu \"đã xong\" trong một transaction.",
+        "**Chỉ retry lỗi có thể retry**, với exponential backoff và full jitter, tới một giới hạn; sau đó dead-letter kèm lịch sử, cảnh báo và replay.",
+        "**Lập lịch hai tầng**: job ở tương lai xa nằm trong database, phút kế tiếp nằm trong một hashed timing wheel trong bộ nhớ (lên lịch O(1)) để bắn đúng giờ; store vẫn là nguồn sự thật.",
+        "**Cron cần chính sách**: múi giờ theo từng job, quy tắc DST, misfire (gộp, chạy bù hoặc bỏ qua), chạy chồng (`Allow | Forbid | Replace`), và jitter để làm phẳng đỉnh đầu giờ.",
+        "**Công bằng**: queue theo tenant, weighted round-robin, giới hạn concurrency và rate, priority có aging, pool riêng cho job chạy lâu.",
+        "**Giám sát độ trễ và lượt chạy bị lỡ** (p99 schedule lag, job đến hạn lâu nhất, dead man's switch); quyết định đến hạn bằng một đồng hồ duy nhất (`now()` của DB) và dùng monotonic clock cho timeout."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Năm process scheduler cùng chạy một câu \"nhận job đến hạn\" trên PostgreSQL vào cùng một thời điểm. Thêm `SKIP LOCKED` vào `SELECT … FOR UPDATE` đạt được điều gì?",
+      "options": [
+        "Nó cho mỗi process nhận cùng các dòng, và process nhanh nhất thắng",
+        "Mỗi process bỏ qua các dòng đã bị process khác lock và lấy các dòng đến hạn kế tiếp, nên chúng làm việc song song mà không chặn nhau hay nhận trùng",
+        "Nó tắt row locking để đọc nhanh hơn",
+        "Nó khiến query chờ cho tới khi mọi transaction khác commit"
+      ],
+      "explanation": "`FOR UPDATE` thường khiến các bên nhận job khác bị chặn trên các dòng đã lock. `SKIP LOCKED` (PostgreSQL 9.5+, MySQL 8.0+) khiến chúng bỏ qua các dòng đó và lock các dòng khác, đây là nền tảng của các queue dựa trên database như Solid Queue, GoodJob và Que."
+    },
+    {
+      "id": "q2",
+      "question": "Một worker trừ tiền thẻ của khách hàng rồi crash trước khi đánh dấu job đã xong. Lease hết hạn và một worker khác chạy lại job. Thiết kế nào ngăn việc trừ tiền hai lần?",
+      "options": [
+        "Thời hạn lease ngắn hơn",
+        "Chu kỳ poll dài hơn",
+        "Chỉ chạy một worker cho mỗi queue",
+        "Truyền một idempotency key ổn định (như job id + thời điểm theo lịch) cho nhà cung cấp thanh toán, để lần retry trả về kết quả ban đầu"
+      ],
+      "explanation": "Scheduler không thể biết side effect đã xảy ra trước khi crash hay chưa, nên nó retry (at-least-once). Lần trùng được làm cho vô hại ở chính side effect: nhà cung cấp thanh toán dedup theo idempotency key. Độ dài lease và số worker chỉ thay đổi tần suất chạm phải cửa sổ đó, không xóa được nó."
+    },
+    {
+      "id": "q3",
+      "question": "Worker A giữ một lease 30 giây, bị khựng 45 giây vì garbage collection, rồi cố hoàn tất job mà worker B đã tiếp quản từ lúc đó. Điều gì ngăn được lần ghi cũ của A một cách đáng tin cậy?",
+      "options": [
+        "Một fencing token: mỗi lần cấp lease có một con số tăng dần, và store từ chối các lần ghi mang token cũ hơn token nó đã thấy",
+        "Cho A kiểm tra \"tôi còn giữ lease không?\" trước khi ghi",
+        "Đồng bộ đồng hồ của cả hai worker bằng NTP",
+        "Đặt lease 31 giây thay vì 30"
+      ],
+      "explanation": "A có thể bị khựng ngay sau bất kỳ lần kiểm tra nào, nên \"kiểm tra rồi ghi\" vẫn bị race. Một token tăng đơn điệu được chính tài nguyên bị ghi kiểm tra (ví dụ `UPDATE … WHERE lease_token = $mine`) sẽ từ chối lần ghi muộn của A bất kể thời điểm. Đồng bộ đồng hồ và lease dài hơn một chút không giải quyết được vấn đề bị khựng."
+    },
+    {
+      "id": "q4",
+      "question": "10M job định kỳ được viết là `0 0 * * *` (nửa đêm UTC) và phải bắt đầu trong vòng một phút. Điều đó kéo theo tốc độ đỉnh bao nhiêu, và cách giảm thiểu tốt nhất là gì?",
+      "options": [
+        "~1,160 job/s; không cần giảm thiểu gì",
+        "~16,700 job/s; thêm index cho database",
+        "~167,000 job/s; dàn trải thời điểm bắt đầu bằng jitter hoặc phút được hash, và đưa job đến hạn vào queue theo lô",
+        "~10M job/s; dùng một database server duy nhất, to hơn"
+      ],
+      "explanation": "10^7 job ÷ 60 s ≈ 167k job/s, khoảng 140× mức trung bình 1,160/s của cả ngày. Phần lớn những job như vậy không cần đúng phút đó, nên jitter hoặc phút được hash (như cú pháp `H` của Jenkins) làm phẳng đợt bùng nổ, và gom lô vào broker giữ database ra khỏi đường xử lý từng job."
+    },
+    {
+      "id": "q5",
+      "question": "Ưu điểm chính của hashed timing wheel so với min-heap khi có rất nhiều timer là gì?",
+      "options": [
+        "Nó đảm bảo bắn exactly-once",
+        "Lên lịch một timer là O(1) và mỗi tick chỉ chạm một slot, thay vì O(log n) cho mỗi lần chèn",
+        "Nó tự động lưu timer xuống đĩa",
+        "Nó không cần đồng hồ"
+      ],
+      "explanation": "Timing wheel hash mỗi timer vào slot của tick đến hạn (kèm bộ đếm vòng cho độ trễ dài), nên chèn là thời gian hằng số và bắn chỉ quét slot hiện tại. Nó là cấu trúc trong bộ nhớ, đó là lý do scheduler production giữ store bền vững làm nguồn sự thật và chỉ nạp cửa sổ kế tiếp vào wheel."
+    },
+    {
+      "id": "q6",
+      "question": "Một job chạy mỗi giờ để \"xuất báo cáo cho từng giờ\" đã lỡ ba lượt trong lúc scheduler bị sập. Chính sách misfire nào hợp nhất?",
+      "options": [
+        "Chạy bù: chạy một lần cho mỗi giờ đã lỡ",
+        "Gộp: chạy một lần ngay bây giờ",
+        "Bỏ qua: chờ tới giờ kế tiếp theo lịch",
+        "Chạy cả ba cùng lúc song song và giữ lượt nào xong trước"
+      ],
+      "explanation": "Báo cáo của mỗi giờ là một phần việc riêng, nên mọi tick đã lỡ vẫn phải chạy (lý tưởng là truyền giờ mà nó đại diện làm tham số). Gộp hợp với job \"đồng bộ trạng thái mới nhất\", còn bỏ qua hợp với job nhạy thời gian như \"gửi bản tin 8 giờ sáng\", nơi chạy muộn là sai."
+    },
+    {
+      "id": "q7",
+      "question": "Chính sách retry nào phù hợp nhất cho một job gọi API của bên thứ ba?",
+      "options": [
+        "Retry mọi lỗi ngay lập tức, mãi mãi",
+        "Retry mọi lỗi với độ trễ cố định 1 giây, 3 lần",
+        "Không bao giờ retry; gửi mọi lỗi vào dead-letter queue",
+        "Chỉ retry lỗi có thể retry (timeout, 5xx, 429) với exponential backoff và full jitter tới một giới hạn, rồi dead-letter"
+      ],
+      "explanation": "Lỗi vĩnh viễn (như lỗi validation) sẽ không bao giờ thành công, nên retry chỉ phí tài nguyên. Retry ngay hoặc với độ trễ cố định làm các job lỗi đồng bộ với nhau và dội vào một dịch vụ đang hồi phục; full jitter rải chúng ra. Một giới hạn cộng DLQ ngăn poison job lặp mãi mà vẫn giữ chúng lại để replay."
+    },
+    {
+      "id": "q8",
+      "question": "Tại sao một distributed scheduler nên quyết định job đã đến hạn chưa bằng `now()` của database thay vì đồng hồ cục bộ của từng node scheduler?",
+      "options": [
+        "Đồng hồ database không bao giờ trôi",
+        "Đồng hồ cục bộ không biểu diễn được múi giờ",
+        "Dùng một đồng hồ duy nhất cho quyết định đó xóa bỏ sự bất đồng giữa các node có đồng hồ lệch nhau, nên việc đến hạn được xác định nhất quán",
+        "Nó làm job chạy exactly-once"
+      ],
+      "explanation": "Đồng hồ của các node trôi dần và có thể bị NTP chỉnh nhảy bậc, nên các node khác nhau có thể bất đồng về việc một job đã đến hạn hay một lease đã hết hạn chưa. Dùng một đồng hồ có thẩm quyền duy nhất (của database) cho các quyết định này giữ chúng nhất quán. Điều đó không làm đồng hồ database hoàn hảo, và cũng không mang lại exactly-once execution."
+    },
+    {
+      "id": "q9",
+      "question": "Một tenant đưa vào 10M job hàng loạt, và các job khẩn của tenant khác phải chờ cả tiếng. Thay đổi nào giải quyết vấn đề này trực tiếp nhất?",
+      "options": [
+        "Tăng chu kỳ poll",
+        "Queue riêng cho mỗi tenant với dispatch công bằng có trọng số và giới hạn concurrency theo tenant",
+        "Chuyển từ PostgreSQL sang Redis",
+        "Giảm `max_attempts` cho mọi job"
+      ],
+      "explanation": "Vấn đề là một FIFO dùng chung bị một tenant chiếm lĩnh. Queue theo tenant được rút theo round-robin (hoặc có trọng số), cộng giới hạn số job một tenant được chạy cùng lúc, cho mọi tenant phần của mình. Storage engine, chu kỳ poll và giới hạn retry không thay đổi việc ai được phục vụ trước."
+    },
+    {
+      "id": "q10",
+      "question": "Cụm scheduler bị sập hoàn toàn trong hai giờ và không ghi log lỗi nào. Cách giám sát nào sẽ bắt được chuyện đó?",
+      "options": [
+        "Cảnh báo theo tỉ lệ job lỗi",
+        "Cảnh báo khi dead-letter queue tăng",
+        "Cảnh báo theo CPU của worker",
+        "Một dead man's switch: các job quan trọng check-in khi thành công, và một cảnh báo được bắn ra khi một lượt check-in dự kiến không tới"
+      ],
+      "explanation": "Khi scheduler sập, không có gì chạy, nên không có gì lỗi: tỉ lệ lỗi, kích thước DLQ và CPU của worker đều trông yên ả. Phát hiện sự vắng mặt của các lượt chạy dự kiến — qua check-in hoặc so sánh tick cron dự kiến với lượt chạy đã ghi nhận — mới là thứ bắt được lượt chạy bị lỡ."
+    }
+  ]
+}

@@ -1,0 +1,287 @@
+{
+  "id": "phase8_distributed-job-scheduler-design",
+  "title": "Design: Distributed Job Scheduler",
+  "phase": 8,
+  "week": 63,
+  "icon": "architecture",
+  "tagline": "Design cron at scale and delayed jobs: a due-time index, polling vs timing wheels, leases with SKIP LOCKED and fencing tokens, at-least-once execution with idempotent jobs, retries and DLQs, fairness, missed-run monitoring and clock skew.",
+  "readTime": "~27 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Every backend has scheduled work: send the reminder email 24 hours after sign-up, expire unpaid orders after 15 minutes, retry a failed webhook in 5 minutes, generate invoices on the 1st of every month at 00:00 in each customer's time zone. On one server, `cron` and `setTimeout` do this. The interview question \"design a distributed job scheduler\" asks what happens when there are **hundreds of millions of jobs a day**, many machines, machines that crash halfway through a job, and clocks that disagree.\n\nThe answer rests on three ideas you should be able to explain in one breath:\n1. A **durable job store with an index on due time**, so \"what is due now?\" is a cheap range scan, not a table scan.\n2. **Leases instead of locks**: a worker claims a job for a limited time; if it dies, the lease expires and someone else runs the job. That gives **at-least-once** execution — never \"exactly once\" — so jobs must be **idempotent**.\n3. **Separation of scheduling from execution**: a small scheduler decides *when* jobs are due and hands them to a queue; a large worker fleet decides *how* to run them, with retries, backoff, dead-letter queues and per-tenant fairness.\n\nThis chapter follows the interview scaffold (requirements → estimation → API → data model → high-level design → deep dives → bottlenecks). Deep dives: polling with `SELECT … FOR UPDATE SKIP LOCKED` vs timing wheels, leader election, leases, visibility timeouts and fencing tokens, the \"exactly-once illusion\", retries with jittered backoff and DLQs, cron semantics (time zones, DST, misfires), multi-tenant fairness, monitoring missed runs, and clock skew. The message-queue basics are covered in the Message Queues and Streaming chapter; here the focus is on **time**."
+    },
+    {
+      "type": "analogy",
+      "title": "The Hospital Medication Round",
+      "content": "A hospital ward has hundreds of patients, each with medication due at specific times — some once, some every 6 hours. The ward does not rely on one nurse's memory. There is a **chart sorted by due time** (the due-time index). At each round, a nurse takes the next few due entries and **initials them as \"in progress, back by 10:15\"** (a lease), so a second nurse does not give the same dose.\n\nIf the first nurse is called away to an emergency and does not return by 10:15, another nurse sees the expired initials and takes over (lease expiry). That is why each medication has a rule like \"check the patient's record before giving it\" (idempotency): in the rare case both nurses reach the patient, the second one sees the dose was already given. Doses that repeatedly fail — the patient refuses, the pharmacy is out — are escalated to the doctor rather than retried forever (dead-letter queue). And one patient with 200 prescriptions must not stop everyone else getting theirs (fairness)."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 1 — Requirements",
+      "content": "**Functional:**\n- Schedule **one-off delayed jobs** (\"run at 2026-11-23T09:00Z\", \"run in 15 minutes\") and **recurring jobs** (cron expressions with a time zone).\n- Cancel, pause, resume and update jobs; query a job's status and its run history.\n- Run each job with a timeout; **retry** failures with backoff up to a limit; move permanently failing jobs to a **dead-letter queue** for inspection and replay.\n- Multi-tenant: many teams or customers share the system with quotas and isolation.\n\n**Non-functional:**\n- **Durability**: an accepted job must never be lost, even if every scheduler node restarts.\n- **At-least-once execution** (state it explicitly) with a documented duplicate window; jobs are expected to be idempotent.\n- **Timeliness**: most jobs start within ~1–5 s of their due time (p99); sub-second precision is a different, more expensive system — ask whether it is needed.\n- **Scalability**: 100M+ executions/day, bursts at the top of the hour; horizontal scaling of both scheduling and execution.\n- **Observability**: lag, failures and missed runs are visible and alertable.\n\n**Out of scope:** multi-step workflows with branching and compensation (that is a workflow engine such as Temporal or AWS Step Functions — mention it), and the business logic inside jobs."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 2 — Estimation",
+      "content": "Assume **100M job executions per day**.\n- **Average rate**: 10^8 ÷ 86,400 ≈ **1,160 jobs/s**.\n- **The real number is the burst.** Humans write `0 0 * * *` (midnight) and `0 * * * *` (top of the hour). If 10M daily jobs are all scheduled for 00:00 UTC and must start within a minute, that is 10^7 ÷ 60 ≈ **167k jobs/s — about 140× the average**. Either provision for it or (better) spread it: let users opt into a jittered start, the way Jenkins' `H` cron syntax hashes each job to a stable minute.\n- **Job store**: 50M pending/recurring job definitions × ~1 KB ≈ **50 GB** — one well-indexed relational database can hold it; sharding is for throughput, not size.\n- **Run history**: 100M runs/day × ~300 B ≈ 30 GB/day → ~0.9 TB for 30 days of retention. Partition by day and drop old partitions instead of deleting rows.\n- **Database throughput**: a single PostgreSQL primary can sustain on the order of thousands of job claims plus completions per second (more with batching). That covers the average, not a 167k/s burst — which is why the scheduler hands due jobs to a queue in **batches** rather than having every worker poll the database.\n- **Workers**: if the average job takes 2 s, Little's law gives 1,160 × 2 ≈ 2,300 jobs in flight on average; size worker pools per queue from this."
+    },
+    {
+      "type": "explanation",
+      "title": "Steps 3–4 — API and Data Model",
+      "content": "**Client API:**\n- `POST /v1/jobs` `{ queue, payload, run_at | cron + timezone, idempotency_key, max_attempts, timeout_s, priority }` → `201 { job_id }`. The `idempotency_key` makes \"create job\" safe to retry: a duplicate returns the existing job.\n- `DELETE /v1/jobs/{id}`, `POST /v1/jobs/{id}/pause|resume`, `PATCH /v1/jobs/{id}`.\n- `GET /v1/jobs/{id}` and `GET /v1/jobs/{id}/runs?limit=50` for history.\n- `POST /v1/dlq/{queue}/replay` to re-enqueue dead jobs after a fix.\n\n**Worker API** (if workers pull from the scheduler instead of a broker): `POST /v1/lease { queue, max: 10, lease_s: 30 }` → jobs with a lease token; `POST /v1/jobs/{id}/heartbeat { token }` to extend; `POST /v1/jobs/{id}/complete|fail { token, error }`. Every call carries the token, so a worker whose lease expired cannot complete a job someone else now owns.\n\n**Data model:**\n- `jobs(id, tenant_id, queue, payload, cron, timezone, run_at, status, attempts, max_attempts, lease_owner, lease_expires_at, idempotency_key UNIQUE, created_at)` — `run_at` is the **next** due time.\n- A **partial index** on `(queue, run_at) WHERE status = 'scheduled'`: only rows that can still become due are indexed, so the \"what is due now?\" scan stays small however much history accumulates.\n- `job_runs(job_id, scheduled_for, attempt, started_at, finished_at, status, worker, error)` with **`UNIQUE (job_id, scheduled_for)`** for recurring jobs — so even if two schedulers materialise the same cron tick, only one run row can exist.\n- For sharding, partition `jobs` by `hash(job_id)` (or by tenant) into N scheduler partitions; each partition is scanned by exactly one scheduler at a time."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  C[\"Clients / services\"] --> API[\"Job API\"]\n  API --> DB[(\"Job store<br/>partitioned, due-time index\")]\n  CO[(\"Coordination<br/>etcd / ZooKeeper / DB leases\")] --> SCH[\"Scheduler nodes<br/>own partitions by lease\"]\n  SCH -->|\"claim due jobs in batches\"| DB\n  SCH -->|\"enqueue\"| Q[(\"Ready queues<br/>per queue / tenant\")]\n  Q --> W[\"Worker pools\"]\n  W -->|\"complete / fail / heartbeat\"| DB\n  W --> DLQ[(\"Dead-letter queue\")]\n  DB --> MON[\"Metrics: lag, failures,<br/>missed runs\"]",
+      "caption": "High-level design. The scheduler tier only finds due jobs and enqueues them in batches; the worker tier executes, retries and reports. Each scheduler owns a set of partitions through a lease."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 5 — High-Level Design Walkthrough",
+      "content": "1. **Create.** The API validates the request (cron syntax, payload size, tenant quota), computes the first `run_at` (converting the cron expression in the job's time zone to a UTC instant), and inserts the row. The response returns only after the insert commits — that is the durability promise.\n2. **Find due jobs.** Each scheduler node holds leases on some partitions. For each partition it repeatedly claims due rows (`run_at <= now()`) in batches with `FOR UPDATE SKIP LOCKED`, marks them `running` with a lease expiry, and publishes them to the ready queue. Jobs due within the next minute or so can be loaded into an in-memory **timing wheel** for precise firing.\n3. **Execute.** Workers consume from ready queues, run the job under a timeout, and heartbeat to extend the lease for long jobs.\n4. **Finish.** On success: mark the run `done`; for a recurring job, compute the next `run_at` from the cron expression and set the job back to `scheduled` — in the same transaction. On failure: increment `attempts`, set `run_at` to now + backoff, or move to `dead` and the DLQ after `max_attempts`.\n5. **Recover.** A reaper returns jobs whose lease expired (worker crashed, network partition, long GC pause) to `scheduled`. That is the source of duplicates, and the reason for idempotency."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "stateDiagram-v2\n  [*] --> Scheduled: created, run_at computed\n  Scheduled --> Running: claimed with lease\n  Running --> Done: success, one-off job\n  Running --> Scheduled: success, recurring job gets next run_at\n  Running --> Scheduled: failure, retry after backoff\n  Running --> Scheduled: lease expired, reaper resets\n  Running --> Dead: attempts exhausted\n  Dead --> Scheduled: replay from DLQ after fix\n  Scheduled --> Cancelled: user cancels\n  Done --> [*]\n  Cancelled --> [*]",
+      "caption": "Lifecycle of a job. Every path out of \"running\" is guarded by the lease: complete and fail only succeed for the current lease holder, and an expired lease sends the job back to be claimed again."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 1 — Finding Due Jobs: Polling and SKIP LOCKED",
+      "content": "The simplest correct design is **polling a due-time index**. Every poll interval (say 1 s), each scheduler runs \"give me up to N jobs with `run_at <= now()`, oldest first\". With a B-tree on `run_at` (or the partial index above), that is a short range scan at the head of the index regardless of table size.\n\n**The concurrency problem**: if five schedulers run the same query, they all see the same rows. Options:\n- `SELECT … FOR UPDATE` alone: the second scheduler **blocks** on rows the first has locked — safe but serialised.\n- `SELECT … FOR UPDATE SKIP LOCKED` (PostgreSQL 9.5+, MySQL 8.0+): the second scheduler **skips** rows already locked and takes the next ones. Many claimers can work the same queue without blocking or double-claiming. This is how Postgres-backed queues such as Rails 8's default Active Job backend **Solid Queue**, GoodJob and Que work.\n- **Partitioning**: give each scheduler its own partitions, so they never compete — but then you need partition ownership (see Deep Dive 3).\n\n**Redis-based alternative**: keep due times in a **sorted set** (score = Unix timestamp). Sidekiq does exactly this for scheduled jobs and retries: it polls the sorted set every few seconds and moves due entries onto the ready list. To claim atomically, use a Lua script (`ZRANGE … BYSCORE` + `ZREM` + `LPUSH` in one step) so two pollers cannot move the same entry. Fast, but durability depends on Redis persistence settings — acceptable for many app-level jobs, not for \"an accepted job must never be lost\".\n\n**Precision vs load**: a 1 s poll gives up to ~1 s of lateness and one cheap query per second per partition. Polling every 10 ms gives better precision and 100× the queries. If you need tighter timing, keep polling the DB coarsely and fire precisely from memory with a timing wheel."
+    },
+    {
+      "type": "code_example",
+      "language": "sql",
+      "label": "Due-time index, SKIP LOCKED claim, lease-guarded completion (PostgreSQL)",
+      "code": "CREATE TABLE jobs (\n  id               bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n  tenant_id        bigint      NOT NULL,\n  queue            text        NOT NULL DEFAULT 'default',\n  payload          jsonb       NOT NULL,\n  cron             text,                          -- NULL for one-off jobs\n  run_at           timestamptz NOT NULL,          -- next due time\n  status           text        NOT NULL DEFAULT 'scheduled', -- scheduled | running | done | dead\n  attempts         int         NOT NULL DEFAULT 0,\n  max_attempts     int         NOT NULL DEFAULT 10,\n  lease_owner      text,\n  lease_expires_at timestamptz,\n  idempotency_key  text UNIQUE                    -- dedupes client retries of \"create job\"\n);\n-- Partial index: only rows that can still become due are indexed, so it stays small\nCREATE INDEX jobs_due_idx ON jobs (queue, run_at) WHERE status = 'scheduled';\n\n-- CLAIM: each scheduler/worker grabs up to N due jobs; rows locked by others are skipped\nWITH due AS (\n  SELECT id FROM jobs\n   WHERE queue = 'default' AND status = 'scheduled' AND run_at <= now()\n   ORDER BY run_at\n   LIMIT 100\n   FOR UPDATE SKIP LOCKED\n)\nUPDATE jobs j\n   SET status = 'running',\n       attempts = attempts + 1,\n       lease_owner = 'worker-7',\n       lease_expires_at = now() + interval '30 seconds'\n  FROM due\n WHERE j.id = due.id\nRETURNING j.id, j.payload, j.attempts;\n\n-- COMPLETE only if we still hold the lease (a reaped job may belong to someone else now)\nUPDATE jobs SET status = 'done', lease_owner = NULL, lease_expires_at = NULL\n WHERE id = 5 AND status = 'running' AND lease_owner = 'worker-7';\n\n-- FAIL: exponential backoff (2^attempts seconds, capped at 1 hour) or dead-letter\nUPDATE jobs\n   SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'scheduled' END,\n       run_at = now() + least(interval '1 hour', interval '1 second' * power(2, attempts)),\n       lease_owner = NULL, lease_expires_at = NULL\n WHERE id = 4 AND status = 'running' AND lease_owner = 'worker-7';\n\n-- REAPER: expired leases (crashed or paused worker) go back to the queue\nUPDATE jobs SET status = 'scheduled', lease_owner = NULL, lease_expires_at = NULL\n WHERE status = 'running' AND lease_expires_at < now();",
+      "explanation": "Tested on PostgreSQL 14: with one session holding a claim open, a second session running the same claim immediately received the **next** due rows instead of waiting. The claim is a single statement (lock, then update), so a crash between \"find\" and \"mark\" cannot strand a job. All times come from the database's `now()`, so scheduler and worker clocks never decide what is due. Completion and failure are conditional on `lease_owner`: if this worker's lease expired and the reaper handed the job to someone else, the late `UPDATE` changes zero rows instead of corrupting the new run. (For stronger protection use a lease token or counter rather than a worker name — see fencing tokens below.) In production, `run_at` for the failure path would also add random jitter."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 2 — Timing Wheels and the Two-Tier Design",
+      "content": "Polling a database is coarse; a priority queue (min-heap) in memory is precise but costs O(log n) per insert and lives in one process. The classic structure for very many timers is the **hashed timing wheel** (Varghese and Lauck, 1987): an array of slots, each one tick wide (say 1 s). A timer due in d ticks goes into slot `(current + d) mod size` with a \"rounds remaining\" counter for delays longer than one revolution. Every tick the pointer advances one slot and fires the timers whose rounds have reached zero. Scheduling is **O(1)**, and each tick only touches one slot. **Hierarchical** timing wheels (seconds → minutes → hours wheels, like a clock) handle long delays without large round counts; Kafka uses them for its delayed operations, and Netty's `HashedWheelTimer` is a widely used implementation.\n\n**The two-tier design** combines both worlds:\n- **Far future** (jobs due beyond the next minute or so) lives only in the durable store with its due-time index — cheap, compact, crash-safe.\n- **Near future**: each scheduler periodically loads jobs due within the next window (say 60 s) from *its* partitions into an in-memory timing wheel, and fires them into the ready queue on the exact tick.\n- Jobs created with a very short delay go straight into the wheel as well as the store.\n- If the scheduler crashes, nothing is lost: the store is the source of truth and the next owner of the partition reloads the window. Fired jobs are marked as claimed in the store, so a reload does not fire them twice — or if it does, idempotency covers it.\n\nManaged equivalents exist: SQS delay queues and message timers delay delivery by up to 15 minutes; Amazon EventBridge Scheduler stores and fires large numbers of one-time and recurring schedules; Cloud Tasks schedules HTTP tasks. In an interview, say when you would just use these."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  N[\"New job\"] --> S[(\"Durable job store<br/>due-time index\")]\n  N -->|\"due within window\"| TW\n  S -->|\"every 10 s: load jobs due in next 60 s<br/>for my partitions\"| TW[\"In-memory timing wheel<br/>1 s slots\"]\n  TW -->|\"tick fires due jobs\"| Q[(\"Ready queue\")]\n  TW -->|\"mark claimed\"| S\n  Q --> W[\"Workers\"]\n  X[\"Scheduler crash\"] -.->|\"new owner reloads window\"| S",
+      "caption": "The two-tier scheduler. The durable store holds everything; only the next window of jobs is loaded into memory, where a timing wheel fires them precisely into the ready queue."
+    },
+    {
+      "type": "code_example",
+      "language": "typescript",
+      "label": "Hashed timing wheel",
+      "code": "// Hashed timing wheel (Varghese & Lauck, 1987): O(1) schedule, O(1) amortized per tick.\n// A job due in d ticks goes to slot (current + d) % size and waits `rounds` full turns.\ntype Timer = { id: string; rounds: number };\n\nclass TimingWheel {\n  private slots: Timer[][];\n  private current = 0;\n  private size: number;\n  constructor(size: number) {\n    this.size = size;\n    this.slots = Array.from({ length: size }, () => []);\n  }\n\n  schedule(id: string, delayTicks: number): void {\n    const d = Math.max(1, delayTicks);\n    const slot = (this.current + d) % this.size;\n    this.slots[slot].push({ id, rounds: Math.floor((d - 1) / this.size) });\n  }\n\n  // Advance one tick; return the timers that fire now\n  tick(): string[] {\n    this.current = (this.current + 1) % this.size;\n    const fired: string[] = [], keep: Timer[] = [];\n    for (const t of this.slots[this.current]) (t.rounds === 0 ? fired.push(t.id) : keep.push({ ...t, rounds: t.rounds - 1 }));\n    this.slots[this.current] = keep;\n    return fired;\n  }\n}\n\n// 8 slots of 1 s each; jobs at 3 s, 8 s and 11 s (11 s wraps around once)\nconst wheel = new TimingWheel(8);\nwheel.schedule('send-reminder', 3);\nwheel.schedule('expire-cart', 8);\nwheel.schedule('retry-webhook', 11);\nfor (let t = 1; t <= 12; t++) {\n  const fired = wheel.tick();\n  if (fired.length) console.log(`t=${t}s fire: ${fired.join(', ')}`);\n}\n// t=3s fire: send-reminder\n// t=8s fire: expire-cart\n// t=11s fire: retry-webhook",
+      "explanation": "Runs with Node 23+ (`node wheel.ts`). The 11-second job lands in slot 3 with one round to wait: the pointer passes slot 3 at t = 3 s (rounds goes from 1 to 0) and fires it on the next visit at t = 11 s. In a scheduler, `tick()` runs from a 1 s interval, fired ids are published to the ready queue, and the wheel only ever holds the next window of jobs, so its memory stays bounded while the durable store holds everything else."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 3 — Leader Election, Leases, Visibility Timeouts and Fencing",
+      "content": "**Who scans which jobs?** Three common answers:\n- **No leader**: every scheduler claims from the same table with `SKIP LOCKED`. Simple and robust; the database is the coordinator. Works until the database becomes the bottleneck.\n- **Partition ownership**: split jobs into N partitions (e.g. 256) and let schedulers acquire a **lease** on each partition from a coordination service (etcd, ZooKeeper, Consul) or a `partition_leases` table. A scheduler renews its leases every few seconds; when it dies, its leases expire and others take over its partitions. Scales out cleanly.\n- **Single leader** (one active scheduler, others on standby): simplest to reason about, but a throughput ceiling and a failover gap.\n\n**Leases, not locks.** A lock held by a crashed process is held forever; a lease expires. The same idea appears on the worker side as the **visibility timeout** in SQS: a received message becomes invisible for the timeout (default 30 s, maximum 12 hours); if the worker does not delete it in time, the message becomes visible again and another worker gets it. Long-running jobs must **heartbeat** (extend the lease or call `ChangeMessageVisibility`) — and the lease length is a trade-off: too short and slow jobs run twice, too long and a crashed worker's jobs wait.\n\n**The dangerous case: a paused process.** Worker A takes a lease, then stalls (a long GC pause, a VM migration, a network partition) for longer than the lease. The lease expires, worker B takes over, and then A wakes up and **still thinks it holds the lease**. Both write. Checking \"do I still hold the lease?\" before writing does not help, because A can pause right after the check. The fix is a **fencing token**: every lease grant comes with a monotonically increasing number, and the *resource being written* rejects writes carrying an older token than one it has already seen. In SQL this is `UPDATE … WHERE lease_token = $mine`; with etcd, the lease revision serves as the token; with ZooKeeper, the `zxid` or a sequential node number."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant A as Worker A\n  participant C as Lease service\n  participant B as Worker B\n  participant S as Job store\n  A->>C: acquire lease on job 42\n  C-->>A: granted, token 33\n  Note over A: long GC pause, lease expires\n  B->>C: acquire lease on job 42\n  C-->>B: granted, token 34\n  B->>S: complete job 42 with token 34\n  S-->>B: ok, highest token is now 34\n  A->>S: complete job 42 with token 33\n  S-->>A: rejected, stale token",
+      "caption": "Why leases need fencing tokens. Worker A pauses past its lease, B gets the job with a higher token, and the store rejects A's late write instead of letting both \"win\"."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 4 — At-Least-Once, Idempotency, Retries and DLQs",
+      "content": "**Why exactly-once execution is impossible here.** A worker runs a job that charges a card, then crashes before marking the job complete. The scheduler cannot tell \"crashed before charging\" from \"crashed after charging\", so it must either retry (risking a duplicate) or not (risking a missed job). Choosing retry gives **at-least-once**; choosing not to gives at-most-once. No protocol between the scheduler and the worker removes this window, because the side effect lives in a third system.\n\n**The exactly-once illusion = at-least-once delivery + idempotent effects.** Ways to make a job idempotent:\n- **Idempotency keys downstream**: pass `job_id + scheduled_for` as the idempotency key to the payment provider or email service; a retry with the same key returns the original result instead of acting twice.\n- **Dedup table with a unique constraint**: `INSERT INTO processed(job_run_key) …` in the same database transaction as the job's effect; a duplicate run violates the constraint and stops.\n- **Make the effect naturally idempotent**: `UPDATE orders SET status = 'expired' WHERE id = $1 AND status = 'pending'` is safe to run ten times; `balance = balance - 10` is not; prefer upserts and state transitions guarded by the current state.\n- **Same-database jobs**: if the job's effect and the \"job done\" marker live in the same database, commit both in **one transaction** — then the job is effectively exactly-once with respect to that database.\n\n**Retries with backoff and jitter.** Retry only **retryable** errors (timeouts, 5xx, 429, connection resets); fail fast on permanent ones (validation errors, 4xx such as 404). Use exponential backoff with **full jitter**: `delay = random(0, min(cap, base × 2^attempt))`. Without jitter, a thousand jobs that failed together during an outage retry together and knock the recovering dependency over again. Sidekiq's default, for comparison, is 25 retries with exponential backoff spread over roughly three weeks.\n\n**Dead-letter queue.** After `max_attempts`, move the job to a DLQ (or a `dead` status) with its last error and full history; alert on DLQ growth; provide a **replay** after the bug is fixed. A **poison message** — a payload that crashes the worker every time — must not be retried forever or block the queue behind it."
+    },
+    {
+      "type": "code_concept",
+      "language": "typescript",
+      "label": "Worker loop: lease, heartbeat, idempotency, jittered backoff (concept)",
+      "code": "const BASE_MS = 1_000, CAP_MS = 60 * 60_000;\nconst backoff = (attempt: number) => Math.random() * Math.min(CAP_MS, BASE_MS * 2 ** attempt); // full jitter\n\nasync function workLoop(queue: string, workerId: string): Promise<never> {\n  for (;;) {\n    const jobs = await store.claim(queue, workerId, { max: 10, leaseMs: 30_000 }); // SKIP LOCKED\n    if (jobs.length === 0) { await sleep(1_000); continue; }\n\n    await Promise.all(jobs.map(async (job) => {\n      const hb = setInterval(() => store.extendLease(job.id, job.leaseToken, 30_000), 10_000);\n      try {\n        // Idempotency key = one logical run; duplicates (after a lease expiry) become no-ops\n        await withTimeout(handlers[job.type](job.payload, { key: `${job.id}:${job.scheduledFor}` }), job.timeoutMs);\n        await store.complete(job.id, job.leaseToken);           // rejected if the token is stale\n      } catch (err) {\n        if (!isRetryable(err) || job.attempts >= job.maxAttempts) {\n          await store.deadLetter(job.id, job.leaseToken, err);  // alert + manual replay later\n        } else {\n          await store.retryAt(job.id, job.leaseToken, Date.now() + backoff(job.attempts), err);\n        }\n      } finally {\n        clearInterval(hb);\n      }\n    }));\n  }\n}",
+      "explanation": "The whole reliability story in one loop: claim with a lease, heartbeat every third of the lease, pass a stable idempotency key into the handler, and make every state change conditional on the lease token so a worker that lost its lease cannot overwrite the new owner's result. Non-retryable errors and exhausted attempts go straight to the dead-letter path; everything else is rescheduled with full-jitter exponential backoff. `store`, `handlers`, `withTimeout`, `isRetryable` and `sleep` are small helpers over the SQL shown earlier."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 5 — Cron Semantics: Time Zones, DST, Misfires and Overlap",
+      "content": "Recurring jobs hide most of the subtle bugs:\n- **Store the time zone with the job** and compute each next run in that zone, then convert to UTC for `run_at`. \"Every day at 09:00 in Asia/Ho_Chi_Minh\" and \"every day at 02:00 UTC\" are the same today but diverge for zones with daylight saving time.\n- **DST transitions**: on the spring-forward day, 02:30 does not exist in many US and EU zones; on the fall-back day, 01:30 happens twice. Decide and document the policy (common: run once at the next valid time on spring-forward, run only the first occurrence on fall-back). Use a well-tested time zone library, never manual offset arithmetic.\n- **Materialise the next run after each run**, in the same transaction that records the current run's completion, and keep `UNIQUE (job_id, scheduled_for)` on runs so a duplicate scheduler cannot create the same tick twice.\n- **Misfire policy** — the scheduler was down from 01:00 to 04:00; an hourly job missed three runs. Options: **run once now** (coalesce — right for \"sync the latest data\"), **run all missed** (catch up — right for \"generate the hourly report for each hour\"), or **skip** to the next scheduled time (right for \"send the 8 a.m. digest\" — sending it at noon is wrong). Quartz calls these misfire instructions; Kubernetes CronJobs use `startingDeadlineSeconds` (and refuse to start a job when more than 100 schedules were missed).\n- **Overlap policy**: if a run takes longer than the interval, do you start the next one anyway? Kubernetes names the options well: `concurrencyPolicy: Allow | Forbid | Replace`. For most jobs, **Forbid** (skip if the previous run is still going) plus an alert is the safe default.\n- **Spread the herd**: offer a jittered or hashed minute for jobs that do not care about the exact minute, so millions of `0 0 * * *` jobs do not all fire at once."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 6 — Fairness and Multi-Tenancy",
+      "content": "In a shared scheduler, one tenant enqueuing 10M jobs (a bulk email, a backfill) must not delay everyone else's password-reset emails. Techniques, usually combined:\n- **Separate queues by priority and type**: `critical`, `default`, `bulk`; long-running jobs in their own pool so they cannot occupy all workers.\n- **Per-tenant queues with weighted fair scheduling**: the dispatcher takes from tenants round-robin (or deficit round-robin with weights per plan), so a tenant with a million ready jobs gets its share, not the whole fleet.\n- **Per-tenant concurrency and rate limits**: at most N jobs running per tenant, at most M job creations per second (see the Rate Limiting chapter); excess waits in that tenant's queue.\n- **Quotas on scheduled volume** (number of recurring jobs, maximum future horizon) and on payload size.\n- **Priority with aging**: low-priority jobs gain priority as they wait, so they are delayed but never starved.\n- **Isolation for noisy neighbours**: very large tenants get dedicated partitions or worker pools.\n\nMeasure fairness: per-tenant lag (time from due to start) is the metric customers feel; a global average hides one tenant waiting an hour."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 7 — Monitoring Missed Runs and Clock Skew",
+      "content": "**What to measure:**\n- **Schedule lag** = actual start − scheduled time, as p50/p99 per queue and tenant. This is the headline SLO (\"99% of jobs start within 5 s of due time\").\n- **Oldest due-but-not-started job age** — catches a stuck partition that averages hide.\n- Queue depth, throughput, failure and retry rates by job type, DLQ size and growth, lease expirations (a spike means workers are dying or jobs exceed their leases).\n- **Missed runs** for recurring jobs: compare expected ticks (from the cron expression) with recorded runs. A **dead man's switch** is the simplest robust version: each important job pings a check-in endpoint on success, and an alert fires if no ping arrives within the expected interval plus grace — this catches the case where the scheduler itself is down and therefore emits no errors at all.\n\n**Clock skew.** Machines' clocks drift and NTP corrections can step them; two servers can disagree by tens or hundreds of milliseconds, sometimes far more on a misconfigured host. Rules that keep the design safe:\n- Decide \"is it due?\" with **one clock** — the database's `now()` in the claim query — not each scheduler's local time.\n- Use **monotonic clocks** for local timeouts and lease renewal intervals (`performance.now()` or `process.hrtime` in Node.js), never wall-clock differences.\n- Make lease durations comfortably larger than the maximum expected skew plus pause times, renew well before expiry (e.g. at one third of the lease), and rely on **fencing tokens**, not clock comparisons, for correctness.\n- Never order events across machines by wall-clock timestamps; use sequence numbers from the store."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 7 — Bottlenecks, Failure Modes and Common Mistakes",
+      "content": "- **The database as the queue**: fine for thousands of jobs per second; beyond that, keep the DB for scheduling state and hand execution to a broker (Kafka, SQS, RabbitMQ) in batches, or shard the job store by partition.\n- **Index and table churn**: jobs are inserted and updated constantly, so PostgreSQL accumulates dead tuples. Keep the hot `jobs` table small (move finished runs to a partitioned history table), use partial indexes, and tune autovacuum for the table.\n- **Top-of-the-hour spikes**: jitter, hashed minutes, pre-loading the next window into timing wheels, and autoscaling workers ahead of known peaks.\n- **Long-running jobs**: heartbeats, timeouts, checkpoints for resumable work, and separate pools; consider a workflow engine for multi-hour, multi-step processes.\n- **Failure of a scheduler node**: partition leases expire and are taken over; the durable store makes this safe, at the cost of up to one lease duration of extra lag for those partitions.\n- **Retry storms after a dependency outage**: full jitter, a cap on retries per minute per dependency, and circuit breakers in handlers.\n\n**Common mistakes to avoid:**\n- Promising exactly-once execution. Say at-least-once plus idempotency, and show how.\n- Running `cron` on every app server (every server runs the job) — or on one server (a single point of failure with silent misses).\n- Using locks without expiry, or leases without fencing tokens.\n- Workers deciding due-ness from their own clocks.\n- Retrying every error immediately and forever, with no jitter and no DLQ.\n- Ignoring time zones and DST for recurring jobs, and having no misfire or overlap policy.\n- No missed-run monitoring: a scheduler that is down produces no errors, so you only find out from customers."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "**Typical prompts:** \"Design a distributed cron.\" \"Design a job scheduler that runs a billion delayed tasks a day.\" \"Design the reminder system for a calendar app.\" \"How does Sidekiq/Solid Queue/Celery work under the hood?\" Follow-ups: \"What happens if a worker dies mid-job?\", \"How do you guarantee a job runs exactly once?\", \"How do you avoid two schedulers firing the same job?\", \"What if one customer schedules 10M jobs?\", \"How do you know a job didn't run?\"\n\n**What a mid-level answer says:** store jobs in a database with a run time, have workers poll for due jobs, use a lock so two workers don't take the same job, retry failures a few times, use a queue between scheduler and workers.\n\n**What a senior answer adds:**\n- Concrete claim mechanics: due-time partial index, `FOR UPDATE SKIP LOCKED`, batching, DB `now()` as the clock.\n- **Leases with expiry, heartbeats, visibility timeouts, and fencing tokens** for the paused-process case.\n- **At-least-once is the guarantee**; idempotency keys, unique constraints and same-transaction effects create the exactly-once illusion.\n- The **burst math** (midnight cron ≈ 140× average) and how jitter, two-tier timing wheels and a broker absorb it.\n- Cron semantics: time zones, DST, misfire and overlap policies.\n- Fairness across tenants, and **observability** that catches *missed* runs, not only failed ones.\n\n**Sample sound bite:** \"I'd store every job durably with an index on its next run time and have schedulers claim due jobs with SKIP LOCKED under a lease. Because a worker can always die after the side effect and before the ack, the guarantee is at-least-once, so every job carries an idempotency key — that's how we get effectively-once without pretending the network is reliable.\""
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "content": "**\"Exactly once\" is a property of the effect, not of the scheduler.** If an interviewer asks for exactly-once execution, agree on what must not happen twice (a charge, an email), then show the mechanism that makes the second attempt harmless: an idempotency key the downstream service honours, a unique constraint committed with the effect, or a state-guarded update. Claiming the scheduler itself guarantees exactly-once is the most common senior-level red flag in this question."
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "content": "**Numbers and names to have ready:** 100M jobs/day ≈ 1,160/s, but a midnight cron burst can be ~140× that; `FOR UPDATE SKIP LOCKED` (PostgreSQL 9.5+, MySQL 8.0+) powers Solid Queue, GoodJob and Que; Sidekiq schedules in a Redis sorted set; SQS visibility timeout defaults to 30 s (max 12 h) and delays go up to 15 min; full-jitter backoff = `random(0, min(cap, base × 2^n))`; Kubernetes CronJob `concurrencyPolicy: Allow | Forbid | Replace`."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Durable store + due-time index**: `run_at` as the next due time with a partial index on scheduled rows makes \"what is due now?\" a cheap range scan at any table size.",
+        "**Claim with `FOR UPDATE SKIP LOCKED`** (or an atomic Lua move from a Redis sorted set) so many schedulers and workers share a queue without blocking or double-claiming.",
+        "**Leases, not locks**: claims expire; heartbeats extend long jobs; a reaper returns expired work. Visibility timeouts in SQS are the same idea.",
+        "**Fencing tokens** stop a paused worker whose lease expired from overwriting the new owner's result; checking \"do I still hold the lease?\" is not enough.",
+        "**At-least-once is the real guarantee**; effectively-once comes from idempotency keys, unique constraints, state-guarded updates, or committing the effect and the \"done\" marker in one transaction.",
+        "**Retry only retryable errors**, with exponential backoff and full jitter, up to a limit; then dead-letter with history, alerts and replay.",
+        "**Two-tier timing**: far-future jobs in the database, the next minute in an in-memory hashed timing wheel (O(1) scheduling) for precise firing; the store stays the source of truth.",
+        "**Cron needs policies**: time zone per job, DST rules, misfire (coalesce, catch up or skip), overlap (`Allow | Forbid | Replace`), and jitter to flatten top-of-the-hour bursts.",
+        "**Fairness**: per-tenant queues, weighted round-robin, concurrency and rate limits, priority with aging, separate pools for long jobs.",
+        "**Monitor lag and missed runs** (p99 schedule lag, oldest due job, dead man's switch); decide due-ness with one clock (the DB's `now()`) and use monotonic clocks for timeouts."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Five scheduler processes run the same \"claim due jobs\" query against PostgreSQL at the same moment. What does adding `SKIP LOCKED` to `SELECT … FOR UPDATE` achieve?",
+      "type": "mcq",
+      "options": [
+        "It lets each process claim the same rows, and the fastest one wins",
+        "Each process skips rows already locked by another and takes the next due rows, so they work in parallel without blocking or double-claiming",
+        "It disables row locking for faster reads",
+        "It makes the query wait until all other transactions commit"
+      ],
+      "correct": 1,
+      "explanation": "Plain `FOR UPDATE` makes the other claimers block on the locked rows. `SKIP LOCKED` (PostgreSQL 9.5+, MySQL 8.0+) makes them skip those rows and lock different ones, which is the basis of database-backed queues such as Solid Queue, GoodJob and Que."
+    },
+    {
+      "id": "q2",
+      "question": "A worker charges a customer's card and then crashes before marking the job done. The lease expires and another worker runs the job again. What design prevents a double charge?",
+      "type": "mcq",
+      "options": [
+        "A shorter lease duration",
+        "A longer poll interval",
+        "Running only one worker per queue",
+        "Passing a stable idempotency key (such as job id + scheduled time) to the payment provider, so the retry returns the original result"
+      ],
+      "correct": 3,
+      "explanation": "The scheduler cannot know whether the side effect happened before the crash, so it retries (at-least-once). The duplicate is made harmless at the effect: the payment provider deduplicates by idempotency key. Lease length and worker count only change how often the window is hit, not whether it exists."
+    },
+    {
+      "id": "q3",
+      "question": "Worker A holds a 30-second lease, pauses for 45 seconds in garbage collection, and then tries to complete the job that worker B has since taken over. What reliably prevents A's stale write?",
+      "type": "mcq",
+      "options": [
+        "A fencing token: each lease grant has an increasing number, and the store rejects writes carrying an older token than one it has seen",
+        "Having A check \"do I still hold the lease?\" before writing",
+        "Synchronising both workers' clocks with NTP",
+        "Making the lease 31 seconds instead of 30"
+      ],
+      "correct": 0,
+      "explanation": "A can pause right after any check, so \"check then write\" still races. A monotonically increasing token checked by the resource being written (for example `UPDATE … WHERE lease_token = $mine`) rejects A's late write regardless of timing. Clock sync and slightly longer leases do not remove the pause problem."
+    },
+    {
+      "id": "q4",
+      "question": "10M recurring jobs are written as `0 0 * * *` (midnight UTC) and should start within one minute. What peak rate does that imply, and what is the best mitigation?",
+      "type": "mcq",
+      "options": [
+        "~1,160 jobs/s; no mitigation needed",
+        "~16,700 jobs/s; add more database indexes",
+        "~167,000 jobs/s; spread start times with jitter or hashed minutes and hand due jobs to a queue in batches",
+        "~10M jobs/s; use a single, larger database server"
+      ],
+      "correct": 2,
+      "explanation": "10^7 jobs ÷ 60 s ≈ 167k jobs/s, about 140× the 1,160/s daily average. Most such jobs do not need the exact minute, so jitter or hashed minutes (like Jenkins' `H` syntax) flatten the burst, and batching into a broker keeps the database out of the per-job path."
+    },
+    {
+      "id": "q5",
+      "question": "What is the main advantage of a hashed timing wheel over a min-heap for very many timers?",
+      "type": "mcq",
+      "options": [
+        "It guarantees exactly-once firing",
+        "Scheduling a timer is O(1) and each tick only touches one slot, instead of O(log n) per insert",
+        "It persists timers to disk automatically",
+        "It needs no clock"
+      ],
+      "correct": 1,
+      "explanation": "A timing wheel hashes each timer into the slot for its due tick (with a rounds counter for long delays), so insertion is constant time and firing only scans the current slot. It is an in-memory structure, which is why production schedulers keep the durable store as the source of truth and load only the next window into the wheel."
+    },
+    {
+      "id": "q6",
+      "question": "An hourly job that \"generates the report for each hour\" missed three runs while the scheduler was down. Which misfire policy fits it best?",
+      "type": "mcq",
+      "options": [
+        "Catch up: run once for each missed hour",
+        "Coalesce: run once now",
+        "Skip: wait for the next scheduled hour",
+        "Run all three at once in parallel and keep whichever finishes first"
+      ],
+      "correct": 0,
+      "explanation": "Each hour's report is a distinct piece of work, so every missed tick must still run (ideally with the hour it represents as a parameter). Coalescing fits \"sync the latest state\" jobs, and skipping fits time-sensitive jobs like \"send the 8 a.m. digest\", where a late run is wrong."
+    },
+    {
+      "id": "q7",
+      "question": "Which retry policy is most appropriate for a job that calls a third-party API?",
+      "type": "mcq",
+      "options": [
+        "Retry every error immediately, forever",
+        "Retry every error with a fixed 1-second delay, 3 times",
+        "Never retry; send all failures to the dead-letter queue",
+        "Retry only retryable errors (timeouts, 5xx, 429) with exponential backoff and full jitter up to a limit, then dead-letter"
+      ],
+      "correct": 3,
+      "explanation": "Permanent errors (like validation failures) will never succeed, so retrying wastes capacity. Immediate or fixed-delay retries synchronise failing jobs and hammer a recovering service; full jitter spreads them out. A limit plus a DLQ keeps poison jobs from looping forever while preserving them for replay."
+    },
+    {
+      "id": "q8",
+      "question": "Why should a distributed scheduler decide whether a job is due using the database's `now()` rather than each scheduler node's local clock?",
+      "type": "mcq",
+      "options": [
+        "Database clocks never drift",
+        "Local clocks cannot represent time zones",
+        "Using one clock for the decision removes disagreement between nodes whose clocks are skewed, so due-ness is consistent",
+        "It makes jobs run exactly once"
+      ],
+      "correct": 2,
+      "explanation": "Node clocks drift and can be stepped by NTP, so different nodes could disagree about whether a job is due or a lease has expired. Using a single authoritative clock (the database's) for these decisions keeps them consistent. It does not make the database clock perfect, and it does not provide exactly-once execution."
+    },
+    {
+      "id": "q9",
+      "question": "One tenant enqueues 10M bulk jobs, and other tenants' urgent jobs start waiting for an hour. Which change addresses this most directly?",
+      "type": "mcq",
+      "options": [
+        "Increasing the poll interval",
+        "Per-tenant queues with weighted fair dispatch and per-tenant concurrency limits",
+        "Switching from PostgreSQL to Redis",
+        "Lowering `max_attempts` for all jobs"
+      ],
+      "correct": 1,
+      "explanation": "The problem is a single shared FIFO dominated by one tenant. Per-tenant queues drained round-robin (or with weights), plus caps on how many jobs a tenant may run at once, give every tenant its share. Storage engine, polling interval and retry limits do not change who gets served first."
+    },
+    {
+      "id": "q10",
+      "question": "The scheduler cluster was completely down for two hours and logged no errors. Which monitoring would have caught it?",
+      "type": "mcq",
+      "options": [
+        "Alerting on the job failure rate",
+        "Alerting on dead-letter queue growth",
+        "Alerting on worker CPU usage",
+        "A dead man's switch: important jobs check in on success, and an alert fires when an expected check-in does not arrive"
+      ],
+      "correct": 3,
+      "explanation": "When the scheduler is down, nothing runs, so nothing fails: failure rates, DLQ size and worker CPU all look calm. Detecting the absence of expected runs — via check-ins or comparing expected cron ticks with recorded runs — is what catches missed runs."
+    }
+  ]
+}

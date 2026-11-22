@@ -1,0 +1,243 @@
+{
+  "sourceHash": "84a955f36bbb",
+  "title": "ActiveRecord: Transaction, Locking & Callback",
+  "tagline": "Giữ đúng tiền, tồn kho và tính unique khi chạy đồng thời, đưa side effect ra khỏi transaction, và đổi schema mà không downtime.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Những bug làm mất tiền thật trong app Rails hiếm khi là lỗi cú pháp. Đó là khách hàng bị trừ tiền hai lần vì hai request chạy đua nhau, email chào mừng gửi cho một lượt đăng ký đã bị rollback, một job chạy trước khi record nó cần được commit, một email \"unique\" tồn tại hai lần, hoặc một migration khóa bảng `orders` bốn phút đúng giờ cao điểm. Tất cả đều đến từ cùng vài cơ chế, và interviewer cho vị trí Rails senior hỏi đúng những thứ này.\n\nChương này là tầng Rails nằm trên lý thuyết database ở phase 7 (ACID, isolation level, MVCC, row lock). Nó bao gồm:\n- **transaction block**: cái gì commit, cái gì rollback, và sự bất ngờ của `ActiveRecord::Rollback`,\n- **transaction lồng nhau và savepoint** (`requires_new: true`),\n- chuỗi **callback**, `after_commit` vs `after_save`, và **enqueue job an toàn**,\n- **cạm bẫy của callback** và các phương án thay thế: service object và form object,\n- **race condition** (double spend, lost update) và cách sửa: atomic update, **pessimistic locking** (`lock`, `with_lock`, `FOR UPDATE`), **optimistic locking** (`lock_version`),\n- **tính unique khi chạy đồng thời**: `find_or_create_by` vs `create_or_find_by`, unique index, và vì sao validation không phải constraint,\n- **zero-downtime migration**: index concurrently, `ignored_columns`, NOT NULL an toàn, backfill, `strong_migrations`.\n\nVí dụ dùng PostgreSQL và Rails hiện tại (8.1). Chỗ nào hành vi thay đổi giữa các phiên bản thì phiên bản được ghi rõ."
+    },
+    {
+      "type": "diagram",
+      "caption": "Điều gì kết thúc một transaction. Chỉ exception mới rollback. Một `save` trả về false không phải exception, nên transaction đi tiếp và commit mọi thứ khác đã thành công, đó là lý do code trong transaction dùng các method có dấu chấm than."
+    },
+    {
+      "type": "analogy",
+      "title": "Giao dịch viên ngân hàng và máy phát số",
+      "content": "Transaction là một giao dịch viên ghi mọi bước chuyển tiền của bạn lên một tờ phiếu nháp và chỉ đóng dấu ở cuối. Nếu có gì trục trặc, tờ phiếu vào sọt rác và sổ cái chưa từng thay đổi. **Savepoint** là các vạch bút chì trên tờ phiếu: \"nếu phần này hỏng thì tẩy về tới đây, giữ phần còn lại\".\n\n**Locking** là chuyện hai giao dịch viên phục vụ hai khách dùng chung một tài khoản. Pessimistic locking là giao dịch viên dựng biển \"đang xử lý\" lên tập hồ sơ tài khoản: người kia phải chờ. Optimistic locking là cả hai cứ làm thoải mái, nhưng tập hồ sơ có số phiên bản. Khi nộp thay đổi, nếu con số không còn là con số lúc bạn bắt đầu, nghĩa là người khác đã làm trước và bạn phải làm lại.\n\n**Callback** là anh nhân viên mà mỗi lần có phiếu nào được đóng dấu cũng gửi thư cho khách. Tiện lợi cho tới khi ai đó đóng dấu 10.000 phiếu trong một lần import và 10.000 lá thư được gửi đi, hoặc thư được gửi trước khi đóng dấu rồi sau đó tờ phiếu lại bị vứt."
+    },
+    {
+      "type": "explanation",
+      "title": "Transaction block: cái gì commit, cái gì rollback",
+      "content": "`ActiveRecord::Base.transaction { ... }` (hoặc `Account.transaction`, hoặc `account.transaction`, tất cả là một trên cùng một connection) gửi `BEGIN`, chạy block, rồi gửi `COMMIT`. Quy tắc:\n\n- **Mọi exception thoát ra khỏi block đều gây rollback**, và exception được **raise lại** cho code của bạn.\n- **`raise ActiveRecord::Rollback`** gây rollback nhưng bị block **nuốt mất**: chương trình chạy tiếp sau `end` và block trả về `nil`. Phía gọi không biết rollback đã xảy ra trừ khi bạn trả về một giá trị để họ kiểm tra.\n- **`save` trả về `false` không rollback gì cả.** Validation thất bại không phải exception. Trong transaction hãy dùng `save!`, `create!`, `update!`, `destroy!`, chúng raise `ActiveRecord::RecordInvalid` / `RecordNotSaved` / `RecordNotDestroyed`.\n- **Thoát khỏi block bằng `return`, `break` hoặc `next` sẽ commit** trong Rails hiện tại. Hành vi này từng đổi qua đổi lại: Rails 6.1 deprecate nó, 7.0 rollback, 7.1 cho cấu hình (`commit_transaction_on_non_local_return`), và từ 7.2 luôn commit. Return sớm không phải rollback, nên hãy raise nếu bạn muốn hủy.\n- `save`, `update` và `destroy` tự bọc mình trong một transaction (nên từ `before_save` tới `after_save` và thao tác ghi là nguyên tử). Block `transaction` tường minh là để gom **nhiều** thao tác ghi.\n- Một transaction thuộc về **một database connection**. Với nhiều database (một primary và một database riêng cho queue hoặc cache, như app Rails 8 hay có cho Solid Queue/Solid Cache), `ApplicationRecord.transaction` không bao phủ thao tác ghi vào database kia, nên không có commit nguyên tử xuyên qua chúng.\n- Postgres có thể áp isolation level cho từng transaction: `transaction(isolation: :serializable)`. Serialization failure và deadlock hiện ra dưới dạng `ActiveRecord::SerializationFailure` và `ActiveRecord::Deadlocked`, và bạn retry bằng cách chạy lại **toàn bộ** block (xem chương isolation để biết khi nào đáng làm).\n\nGiữ transaction **ngắn**: chúng giữ row lock và một MVCC snapshot. Không gọi HTTP, không gửi email, không `sleep`, không chờ service khác bên trong transaction."
+    },
+    {
+      "type": "explanation",
+      "title": "Transaction lồng nhau và savepoint",
+      "content": "Rails không có transaction lồng nhau thật sự. Mặc định, một block `transaction` bên trong **nhập vào** block bên ngoài: vẫn chỉ có một `BEGIN ... COMMIT`, và block bên trong chỉ là code nằm trong nó. Điều đó dẫn tới bất ngờ kinh điển trong tài liệu Rails:\n\n```ruby\nUser.transaction do\n  User.create!(username: \"kotori\")\n  User.transaction do\n    User.create!(username: \"nemu\")\n    raise ActiveRecord::Rollback\n  end\nend\n# Both users are created.\n```\n\nBlock bên trong bắt `ActiveRecord::Rollback` của chính nó, nhưng nó không sở hữu transaction thật, nên không có gì bị rollback và block bên ngoài commit cả hai dòng. (Một **exception thật** thoát ra khỏi block bên trong sẽ rollback mọi thứ, vì nó tiếp tục bay qua cả block bên ngoài.)\n\nMuốn có một đơn vị bên trong có thể thất bại riêng, hãy xin một **savepoint**: `transaction(requires_new: true)`. Rails gửi `SAVEPOINT active_record_1`, rồi `RELEASE SAVEPOINT active_record_1` khi thành công hoặc `ROLLBACK TO SAVEPOINT active_record_1` khi thất bại, và transaction bên ngoài tiếp tục.\n\nĐiều này đặc biệt quan trọng với PostgreSQL: sau **bất kỳ** lỗi nào trong transaction (ví dụ vi phạm unique), Postgres đánh dấu cả transaction là đã hỏng (\"current transaction is aborted, commands ignored until end of transaction block\"). Rescue `ActiveRecord::RecordNotUnique` trong Ruby là chưa đủ: câu lệnh tiếp theo sẽ lỗi. Câu lệnh lỗi phải chạy bên trong một savepoint đã được rollback. `create_or_find_by` làm đúng như vậy bên trong.\n\nCông cụ liên quan: `transaction(joinable: false)` buộc mọi lời gọi `transaction` bên trong tạo savepoint. Transactional test bọc mỗi test trong một transaction, nên ở đó các transaction của code bạn thực chất là savepoint. Từ Rails 5, callback `after_commit` vẫn chạy trong transactional test khi transaction cấp test lẽ ra đã commit chúng."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Phép chuyển tiền khóa cả hai dòng bằng `SELECT ... FOR UPDATE` trước khi đọc số dư, nên một phép chuyển đồng thời trên bất kỳ tài khoản nào sẽ phải chờ thay vì đọc số dư cũ. Khóa theo thứ tự id nghĩa là hai phép chuyển ngược chiều (1→2 và 2→1) lấy lock theo cùng thứ tự và không thể deadlock. Trong phần import, nếu không có `requires_new: true`, lỗi unique đầu tiên sẽ khiến transaction PostgreSQL bị hỏng và mọi `create!` sau đó, kể cả `ImportError`, đều lỗi.",
+      "label": "Transaction"
+    },
+    {
+      "type": "diagram",
+      "caption": "Savepoint từ `transaction(requires_new: true)`. Lệnh insert lỗi được rollback về savepoint, việc này xóa trạng thái aborted-transaction của PostgreSQL, và transaction bên ngoài commit phần còn lại."
+    },
+    {
+      "type": "explanation",
+      "title": "Chuỗi callback",
+      "content": "Callback của Active Record là các hook quanh vòng đời persistence. Với `create`, thứ tự là:\n\n1. `before_validation`, validation, `after_validation`\n2. `before_save`, `around_save`\n3. `before_create`, `around_create`, **lệnh INSERT**, `after_create`\n4. `after_save`\n5. sau khi transaction kết thúc: `after_commit` (hoặc `after_rollback`)\n\n`update` cũng vậy với `*_update` thay cho `*_create`, và `destroy` có `before_destroy`, `around_destroy`, `after_destroy`, rồi `after_commit`. Mọi thứ cho tới `after_save` chạy **bên trong** database transaction mà `save` đã mở. `after_commit` chạy **sau** COMMIT, bên ngoài nó.\n\nChi tiết đáng biết:\n- `throw :abort` trong callback `before_*` dừng chuỗi: `save` trả về false và `save!` raise `RecordNotSaved`. (Trả về `false` từ callback chỉ dừng chuỗi ở Rails 4 trở về trước.)\n- Lối tắt: `after_create_commit`, `after_update_commit`, `after_destroy_commit`, `after_save_commit`. Cạm bẫy: đăng ký **cùng một method** cho cả `after_create_commit` và `after_update_commit` thì chỉ cái cuối được giữ. Hãy dùng `after_commit :sync, on: %i[create update]`.\n- Bên trong `after_commit`, dùng `saved_change_to_status?` / `saved_changes` để xem cái gì đã thay đổi (trạng thái \"dirty\" của record đã được reset).\n- Từ Rails 7.1 (default mới), callback `after_commit` chạy theo thứ tự được định nghĩa. Trước đó chúng chạy theo thứ tự ngược.\n- `normalizes :email, with: ->(e) { e.strip.downcase }` (7.1+) thay được nhiều callback `before_validation`.\n- **Các method bỏ qua callback (và thường cả validation)**: `update_column(s)`, `update_all`, `delete`, `delete_all`, `insert_all`, `upsert_all`, `increment_counter`/`update_counters`, và `touch` (chỉ chạy callback touch và commit). Chúng là lối thoát cho việc xử lý hàng loạt, và cũng là cách các bất biến chỉ được bảo vệ bằng callback bị phá vỡ một cách âm thầm."
+    },
+    {
+      "type": "diagram",
+      "caption": "Các callback tới after_save chạy bên trong transaction và vẫn có thể bị rollback. Chỉ after_commit chắc chắn thấy dữ liệu đã commit, nên side effect ra bên ngoài thuộc về đó hoặc nằm hẳn ngoài model."
+    },
+    {
+      "type": "explanation",
+      "title": "after_commit vs after_save, và enqueue job",
+      "content": "Bug transaction phổ biến nhất trong Rails:\n\n```ruby\nafter_create :enqueue_receipt   # runs INSIDE the transaction\ndef enqueue_receipt = SendReceiptJob.perform_later(self)\n```\n\nSidekiq (Redis) nhận job ngay lập tức, và một worker có thể lấy nó trong một mili giây, **trước khi lệnh INSERT được commit**. Job làm `Order.find(id)` và nhận `ActiveRecord::RecordNotFound`, hoặc đọc dòng đó mà thiếu các line item được lưu sau trong cùng transaction. Tệ hơn, nếu transaction sau đó rollback, job (hoặc email, hoặc lời gọi Stripe, hoặc webhook) đã xảy ra cho một order không tồn tại.\n\nQuy tắc:\n- **Side effect ra bên ngoài nằm trong `after_commit`** (`after_create_commit :enqueue_receipt`), hoặc tốt hơn, trong service đã chạy transaction, sau khi block `transaction` trả về.\n- Rails 7.2 thêm **hoãn enqueue job cho tới khi commit**: khi `perform_later` được gọi bên trong transaction và job class có `self.enqueue_after_transaction_commit = true`, Active Job giữ job lại và chỉ đẩy đi sau COMMIT (và bỏ nó khi rollback). Cấu hình toàn app của phiên bản đầu đã bị deprecate ở Rails 8.0, và default của thiết lập theo từng job đã thay đổi qua các phiên bản, nên hãy đặt nó tường minh trong `ApplicationJob` thay vì dựa vào default.\n- Với code bất kỳ, Rails 7.2+ có `ActiveRecord.after_all_transactions_commit { ... }`, chạy block sau khi transaction hiện tại (và mọi transaction bên ngoài) commit, hoặc chạy ngay nếu không có transaction nào.\n- **Queue cùng database thì có tính transaction, queue riêng thì không.** Nếu job nằm trong một bảng của *cùng* database với dữ liệu (GoodJob, hoặc Solid Queue cấu hình trên database primary), enqueue bên trong transaction là nguyên tử cùng với dữ liệu. Cấu hình Solid Queue mặc định của Rails 8 dùng một **database queue riêng**, còn Sidekiq dùng Redis, nên không cái nào nguyên tử cùng dữ liệu của bạn: bạn vẫn có thể mất job nếu process chết ngay sau COMMIT.\n- Khi \"job không được mất\" thực sự quan trọng (thanh toán, webhook tới đối tác), hãy dùng **transactional outbox**: insert một dòng `outbox_events` trong cùng transaction với dữ liệu, và một process relay publish nó rồi đánh dấu đã gửi. Job vẫn phải **idempotent**, vì giao nhận at-least-once nghĩa là sẽ có retry. Xem chương message queue.\n\nException raise bên trong callback `after_commit` được raise lại cho phía gọi, nhưng dữ liệu **đã được commit**, và các commit callback còn lại trong chuỗi đó không chạy. Giữ commit callback thật nhỏ (enqueue một job) và để job làm phần việc rủi ro, có retry."
+    },
+    {
+      "type": "explanation",
+      "title": "Cạm bẫy của callback và các phương án thay thế",
+      "content": "Callback ổn cho logic **thuộc về chính dòng dữ liệu**: chuẩn hóa email, gán giá trị mặc định, sinh slug hoặc token, duy trì một cột denormalize trên cùng record. Chúng trở thành gánh nặng với **side effect và workflow xuyên nhiều model**:\n- **Hành vi ẩn**: `User.create!` trong file seed hoặc test gửi email chào mừng, tạo Stripe customer và enqueue ba job. Không ai đọc code gọi mà thấy được.\n- **Không tắt được**: bản import của admin, data migration và luồng đăng ký đều kích hoạt cùng một loạt callback, nên người ta thêm cờ `attr_accessor :skip_welcome_email`, và callback bắt đầu phụ thuộc vào chúng.\n- **Thứ tự và coupling**: callback trên nhiều model gọi `save` của nhau tạo thành một chuỗi khó suy luận, và mỗi callback thêm vào lại chạy trong transaction, làm nó dài ra.\n- **Test chậm đi** vì mỗi factory kích hoạt cả chuỗi.\n\nPhương án thay thế:\n- **Service object** (`PlaceOrder.call(user:, cart:)`): một chỗ tường minh chạy transaction, rồi thực hiện side effect sau khi nó commit. Workflow đọc được từ trên xuống dưới và mỗi phía gọi tự chọn workflow mình chạy.\n- **Form object** (`ActiveModel::Model` + `ActiveModel::Attributes`): validate một form phía người dùng chạm tới nhiều model (đăng ký = user + company + membership), rồi lưu chúng cùng nhau trong một transaction. Quy tắc validation chỉ áp cho form đó nằm ngoài model.\n- **Domain event / pub-sub** (`ActiveSupport::Notifications.instrument(\"order.placed\", ...)`, hoặc một event bus nhỏ): tách \"điều gì đó đã xảy ra\" khỏi việc ai phản ứng, với cái giá là thêm một tầng gián tiếp.\n\nMột quy tắc senior tốt: **callback cho bất biến của chính record, code tường minh cho quy trình nghiệp vụ và mọi thứ đi ra khỏi database.**"
+    },
+    {
+      "type": "code_example",
+      "explanation": "`raise ActiveRecord::Rollback` được dùng có chủ đích ở đây: nó hoàn tác order và các line item, và exception bị nuốt khiến block trả về `nil`, rồi service biến điều đó thành một result. `requires_new: true` quan trọng: nếu một phía gọi (hoặc một test) đã mở transaction, một block lồng nhau thông thường sẽ nuốt Rollback và không hoàn tác gì. Việc kiểm tra tồn kho là một câu `UPDATE ... WHERE stock >= qty` duy nhất với giá trị trả về là số dòng bị thay đổi, nên hai người mua đồng thời món hàng cuối cùng không thể cùng thành công. Job được enqueue sau block, nên nó không bao giờ thấy dữ liệu chưa commit, và `enqueue_after_transaction_commit` lo cho mọi `perform_later` khác xảy ra bên trong transaction ở chỗ khác. `def self.call(...)` dùng argument forwarding (Ruby 2.7+).",
+      "label": "Service + after commit"
+    },
+    {
+      "type": "explanation",
+      "title": "Race condition: double spend và lost update",
+      "content": "Hai thread Puma (hoặc hai server) chạy cùng một đoạn code cùng lúc. Đọc-rồi-ghi trong Ruby không phải là nguyên tử:\n\n```ruby\nwallet = Wallet.find(id)\nif wallet.balance_cents >= 5_000       # both requests read 5_000\n  wallet.update!(balance_cents: wallet.balance_cents - 5_000)   # both write 0\n  Payout.create!(wallet: wallet, amount_cents: 5_000)           # two payouts\nend\n```\n\nCả hai request đều qua được bước kiểm tra, cả hai ghi `0`, và hai lần chi trả được thực hiện: một **double spend**. Cùng pattern đó sinh ra **lost update** (hai lần `+10`, chỉ một lần còn lại), bán quá tồn kho và đặt trùng ghế. Isolation level mặc định của PostgreSQL, Read Committed, không ngăn được bất kỳ cái nào (chương isolation giải thích vì sao).\n\nCách sửa, từ đơn giản nhất tới nặng nhất:\n1. **Để database làm cả bước kiểm tra lẫn bước ghi trong một câu lệnh**: `Wallet.where(id: id).where(\"balance_cents >= ?\", 5_000).update_all([\"balance_cents = balance_cents - ?\", 5_000])` trả về 1 hoặc 0. Còn có `increment_counter` / `update_counters` cho counter. Nhanh và không cần lock trong code của bạn (row lock chỉ kéo dài một câu lệnh).\n2. **Pessimistic locking**: `wallet.with_lock { ... }` lấy row lock bằng `SELECT ... FOR UPDATE`, nên request thứ hai chờ cho tới khi request đầu commit rồi mới đọc số dư mới.\n3. **Optimistic locking**: một cột `lock_version`. Không ai phải chờ, nhưng bên thua nhận `ActiveRecord::StaleObjectError` và phải retry hoặc báo xung đột.\n4. **Constraint**: `CHECK (balance_cents >= 0)` và unique index khiến trạng thái bất khả không thể biểu diễn, bất kể code làm gì. Dùng chúng làm lưới an toàn cho 1–3.\n5. **Isolation Serializable kèm retry** cho các bất biến trải trên nhiều dòng (trường hợp write-skew \"bác sĩ trực\").\n\nCòn phải chặn **cùng một request tới hai lần** (double-click, client retry sau timeout): một **idempotency key** có unique index (`payments.idempotency_key`) biến lần retry thành việc tra kết quả của lần đầu."
+    },
+    {
+      "type": "diagram",
+      "caption": "Phía trên: race kiểm-tra-rồi-hành-động dưới Read Committed. Phía dưới: với row lock, B bị chặn cho tới khi A commit rồi đọc lại số dư đã commit, nên bước kiểm tra chạy trên dữ liệu hiện tại."
+    },
+    {
+      "type": "explanation",
+      "title": "Pessimistic vs optimistic locking",
+      "content": "**Pessimistic locking** lấy một row lock mà các bên ghi khác (và các bên đọc `FOR UPDATE` khác) phải chờ cho tới khi transaction của bạn kết thúc:\n- `Account.lock.find(id)` → `SELECT ... WHERE id = $1 LIMIT 1 FOR UPDATE`. Phải nằm trong transaction, không thì lock được nhả ngay khi transaction ngầm của câu lệnh kết thúc.\n- `account.lock!` reload record với `FOR UPDATE` (nó raise nếu record có thay đổi chưa lưu, vì reload sẽ vứt chúng đi).\n- `account.with_lock { ... }` = `transaction { lock!; yield }`. Đây là dạng chuẩn mực.\n- Biến thể: `lock(\"FOR UPDATE NOWAIT\")` lỗi ngay thay vì chờ, `lock(\"FOR UPDATE SKIP LOCKED\")` bỏ qua các dòng người khác đang giữ (cách các job queue dựa trên database cho worker nhận các job khác nhau), `lock(\"FOR NO KEY UPDATE\")` là lock yếu hơn, không chặn việc insert các dòng tham chiếu tới dòng này qua foreign key.\n- **Chi phí**: thread đang chờ giữ thread Puma và connection của pool. Hai transaction khóa cùng các dòng theo thứ tự khác nhau sẽ **deadlock**, và PostgreSQL hủy một bên với `ActiveRecord::Deadlocked`. Hãy khóa theo thứ tự nhất quán, giữ đoạn bị khóa ngắn, và đặt `lock_timeout` để lock bị kẹt lỗi nhanh thay vì dồn ứ request.\n\n**Optimistic locking** thêm một cột integer `lock_version` (mặc định 0). Rails đưa nó vào mọi câu update: `UPDATE products SET stock = 4, lock_version = 6 WHERE id = 9 AND lock_version = 5`. Nếu process khác đã update dòng đó trước, không dòng nào khớp và Rails raise **`ActiveRecord::StaleObjectError`**. Không có lock nào bị giữ trong lúc người dùng hay code đang suy nghĩ.\n- Tốt nhất cho **chỉnh sửa ít tranh chấp với \"thời gian suy nghĩ\" dài**: một admin sửa trang sản phẩm trong năm phút. Đưa `lock_version` vào form dưới dạng hidden field để form cũ gửi lên bị từ chối và người dùng thấy \"người khác đã thay đổi mục này\".\n- Tệ cho **hot row** (tồn kho của một sản phẩm hot, một counter dùng chung): khi tranh chấp cao, phần lớn lần thử thất bại và retry, phí công. Ở đó hãy dùng atomic update hoặc pessimistic lock.\n\n| | `update_all` nguyên tử | Pessimistic (`with_lock`) | Optimistic (`lock_version`) |\n|---|---|---|---|\n| Có chờ? | Một câu lệnh | Có, tới khi commit | Không |\n| Khi xung đột | 0 dòng được update | Bên thứ hai chờ, rồi thấy dữ liệu mới | `StaleObjectError`, retry |\n| Hợp nhất cho | Counter, số dư, tồn kho | Logic nhiều bước trên ít dòng | Xung đột hiếm, người dùng chỉnh sửa |\n| Rủi ro | Logic phải viết gọn trong SQL | Deadlock, cạn pool | Bão retry trên hot row |"
+    },
+    {
+      "type": "explanation",
+      "title": "Tính unique: validation không phải constraint",
+      "content": "`validates :email, uniqueness: true` chạy `SELECT 1 FROM users WHERE email = $1 LIMIT 1` rồi mới INSERT. Hai lượt đăng ký cùng email vào cùng một lúc đều thấy \"không có dòng nào\" và đều insert. **Chỉ unique index mới ngăn được bản trùng**: `add_index :users, :email, unique: true`. Giữ validation để có thông báo lỗi thân thiện, và xử lý `ActiveRecord::RecordNotUnique` cho trường hợp race mà nó không bắt được.\n\nRace tương tự xảy ra với `find_or_create_by`:\n- **`find_or_create_by(email: e)`**: SELECT, rồi INSERT nếu chưa có. Hai lời gọi đồng thời có thể cùng insert. Có unique index thì bên thua raise `RecordNotUnique`.\n- **`create_or_find_by(email: e)`** (6.0+): thử INSERT trước bên trong một savepoint, và khi gặp `RecordNotUnique` thì rollback về savepoint rồi `find_by!`. Đúng khi chạy đồng thời, nhưng nó **bắt buộc** có unique constraint trên các cột đó, đốt một giá trị sequence của primary key ở mỗi lần xung đột, raise `RecordNotFound` nếu dòng bị xóa giữa lúc INSERT và lúc find, và cư xử sai nếu thứ bị vi phạm là *một* unique constraint khác. Hợp nhất khi tạo mới là trường hợp phổ biến.\n- **Pattern retry** khi tìm thấy là trường hợp phổ biến: `find_or_create_by!(...)` và khi gặp `RecordNotUnique` thì `retry` một lần (lần thứ hai sẽ tìm thấy dòng của bên thắng).\n- **`upsert` / `insert_all(..., unique_by: :email)`**: một câu `INSERT ... ON CONFLICT` duy nhất, nguyên tử, nhưng bỏ qua validation và callback.\n\nQuy tắc chung: **mọi bất biến bạn quan tâm nên được database thực thi, còn validation của model là lớp thân thiện với người dùng nằm bên trên.**\n\n| Quy tắc ở model | Constraint ở database |\n|---|---|\n| `validates :email, presence: true` | `null: false` (NOT NULL) |\n| `validates :email, uniqueness: true` | unique index |\n| `belongs_to :author` (bắt buộc theo mặc định từ Rails 5) | `foreign_key: true` |\n| `validates :quantity, numericality: { greater_than: 0 }` | `add_check_constraint :line_items, \"quantity > 0\"` (6.1+) |\n| `validates :status, inclusion: { in: STATUSES }` | check constraint hoặc enum của PostgreSQL (`create_enum`, 7.0+) |\n\nValidation bị bỏ qua bởi `update_column`, `insert_all`, raw SQL, các service khác ghi vào cùng database, và race condition. Constraint thì không."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Một `retry` trơn có thể lặp mãi nếu có thứ khác gây ra lỗi liên tục. Trong code production, hãy đếm số lần thử và bỏ cuộc sau một hai lần. Query `SKIP LOCKED` chính là kỹ thuật mà Solid Queue và GoodJob dùng để nhiều worker lấy việc từ một bảng mà không chặn nhau. Idempotency key trên payout nên có unique index để lần retry của client cho cùng một payout bị database từ chối thay vì trả tiền hai lần.",
+      "label": "Locking + tính unique"
+    },
+    {
+      "type": "explanation",
+      "title": "Zero-downtime migration",
+      "content": "Trong lúc deploy, **code cũ và code mới chạy cùng lúc** trên cùng một database: migration chạy trước (hoặc trong khi) các process mới khởi động, còn process cũ tiếp tục phục vụ cho tới khi bị thay thế. Docker entrypoint do Rails 8 sinh ra chạy `db:prepare` khi container server mới boot, nên với Kamal, schema thay đổi trong lúc phiên bản trước vẫn đang chạy. Vì thế mọi migration phải an toàn với phiên bản code **trước đó**, và không được lấy lock làm dừng traffic.\n\nVấn đề lock: phần lớn dạng `ALTER TABLE` cần lock `ACCESS EXCLUSIVE`. Ngay cả câu nhanh cũng phải chờ mọi query đang chạy trên bảng trước, và **trong lúc nó chờ, mọi query mới xếp hàng sau nó**. Một query báo cáo dài cộng một `ALTER TABLE` = cả bảng đóng băng. Luôn đặt **`lock_timeout`** (vài giây) cho migration để chúng lỗi rồi retry thay vì làm đóng băng production.\n\nCác pattern an toàn (PostgreSQL):\n- **Thêm index**: `add_index :orders, :user_id, algorithm: :concurrently` cùng `disable_ddl_transaction!` (CONCURRENTLY không chạy được trong transaction). Nó không chặn thao tác ghi. Nếu thất bại, nó để lại một index `INVALID` mà bạn phải drop trước khi thử lại.\n- **Thêm cột**: nullable, hoặc có default là hằng số, chỉ đổi metadata từ PostgreSQL 11. Default volatile (`gen_random_uuid()`, `now()`) sẽ ghi lại toàn bộ bảng.\n- **Thêm NOT NULL cho cột đã có**: `add_check_constraint :users, \"email IS NOT NULL\", name: \"users_email_null\", validate: false`, rồi ở migration sau `validate_check_constraint` (quét mà không chặn thao tác ghi), rồi `change_column_null :users, :email, false` (PostgreSQL 12+ dùng constraint hợp lệ để bỏ qua bước quét), rồi drop check constraint.\n- **Thêm foreign key**: `add_foreign_key :orders, :users, validate: false`, rồi `validate_foreign_key` riêng.\n- **Xóa cột**: Rails cache danh sách cột theo từng process, nên process cũ vẫn nhắc tên cột trong INSERT và lỗi khi cột không còn. Bước 1: `self.ignored_columns += [\"legacy_status\"]` trong model rồi deploy. Bước 2: migration `remove_column`.\n- **Đổi tên cột hoặc đổi kiểu**: không bao giờ làm tại chỗ. **Expand and contract**: thêm cột mới, ghi vào cả hai, backfill, chuyển phần đọc, ngừng ghi cột cũ, ignore nó, drop nó. Qua nhiều lần deploy.\n- **Backfill** là thay đổi dữ liệu, không phải thay đổi schema: chạy chúng ngoài migration (một job hoặc task), theo batch với `in_batches(of: 10_000)`, mỗi batch một transaction ngắn riêng, có điều tiết để replica theo kịp, và idempotent để chạy lại được.\n\nGem **`strong_migrations`** tự động hóa checklist: nó làm `db:migrate` thất bại với các thao tác nguy hiểm (index không concurrent, xóa cột khi chưa có `ignored_columns`, `change_column`, NOT NULL trên cột đã có, và nhiều thứ khác), giải thích cách an toàn thay thế, và có thể đặt `lock_timeout` / `statement_timeout` cho migration."
+    },
+    {
+      "type": "diagram",
+      "caption": "Expand and contract khi đổi tên hoặc đổi kiểu một cột. Mỗi bước tương thích với phiên bản code trước nó, nên process cũ và mới có thể chạy song song trong mỗi lần deploy."
+    },
+    {
+      "type": "code_example",
+      "explanation": "`Migration[8.1]` gắn migration với hành vi của Rails 8.1. Thay đổi NOT NULL được tách thành hai migration: cái đầu thêm constraint ở dạng NOT VALID (tức thì, chỉ kiểm tra thao tác ghi mới), cái thứ hai validate các dòng đã có dưới một lock vẫn cho phép đọc và ghi, và chỉ sau đó mới đặt NOT NULL, lúc này không còn cần quét toàn bảng. Backfill chỉ chạm vào các dòng có `region` vẫn là NULL, nên chạy lại sau khi crash sẽ tiếp tục từ chỗ đã dừng. Khi đã cài `strong_migrations`, viết `add_index` mà không có `algorithm: :concurrently` hoặc `remove_column` mà chưa có `ignored_columns` sẽ thất bại ngay ở development kèm lời giải thích.",
+      "label": "Migration an toàn"
+    },
+    {
+      "type": "explanation",
+      "title": "Những lỗi thường gặp",
+      "content": "- **Dùng `save` (không phải `save!`) trong transaction**: thất bại im lặng và phần còn lại vẫn commit.\n- **`raise ActiveRecord::Rollback` trong block lồng nhau mà không có `requires_new: true`**: không có gì bị rollback.\n- **Rescue `RecordNotUnique` trong transaction PostgreSQL mà không có savepoint**: mọi câu lệnh sau đó lỗi với \"current transaction is aborted\".\n- **Enqueue job, gửi email hoặc gọi API trong `after_save`/`after_create`** hoặc bất kỳ đâu bên trong transaction: job thấy dữ liệu chưa commit, và side effect vẫn còn dù đã rollback.\n- **Gọi HTTP bên trong transaction hoặc `with_lock`**: một payment gateway chậm giữ row lock và một DB connection trong vài giây, và pool cạn dần.\n- **Đọc-rồi-ghi trong Ruby** cho số dư, tồn kho và counter, thay vì `update_all` nguyên tử hoặc lock.\n- **Khóa các dòng theo thứ tự không nhất quán** giữa các luồng code, gây deadlock.\n- **Optimistic locking trên hot row**, gây bão retry.\n- **Validation unique mà không có unique index**, và `find_or_create_by` mà không xử lý `RecordNotUnique`.\n- **Callback với tay ra ngoài record** (model khác, email, API bên ngoài), và các cờ `skip_*` để tắt chúng.\n- **Migration gây lock**: index không concurrent, `change_column`, NOT NULL trong một bước, xóa cột mà không `ignored_columns`, backfill bên trong transaction của migration."
+    },
+    {
+      "type": "callout",
+      "title": "Không làm gì chậm bên trong transaction",
+      "content": "Transaction giữ row lock và database connection của nó cho tới COMMIT. Đặt một lời gọi Stripe 3 giây bên trong `with_lock`, và mọi request khác cho tài khoản đó phải chờ 3 giây, giữ một thread Puma và một connection của pool trong lúc chờ. Khi tải cao, pool cạn và những trang không liên quan cũng timeout. Hãy gọi bên ngoài **trước** (giữ chỗ, rồi gọi) hoặc **sau** (commit, rồi gọi từ một job), ghi lại kết quả trong một transaction thứ hai thật ngắn, và làm nó idempotent bằng idempotency key để retry an toàn."
+    },
+    {
+      "type": "explanation",
+      "title": "Chủ đề này xuất hiện thế nào trong interview",
+      "content": "**\"Hai request cùng rút tiền từ một ví cùng lúc. Chuyện gì xảy ra và bạn sửa thế nào?\"**\n- Mid-level: \"dùng transaction\". (Chưa đủ: transaction ở Read Committed không ngăn được race.)\n- Senior: giải thích kiểm-tra-rồi-hành-động, đưa ra các phương án và chọn một kèm lý do: một `UPDATE ... WHERE balance >= amount` nguyên tử có kiểm tra số dòng bị ảnh hưởng, hoặc `with_lock` cho logic nhiều bước, cộng thêm constraint `CHECK (balance >= 0)` làm lưới an toàn và idempotency key cho các lần retry của client. Nhắc tới thứ tự lấy lock và giữ transaction ngắn.\n\n**\"after_save vs after_commit?\"** after_save chạy bên trong transaction và có thể bị rollback. after_commit chạy sau COMMIT. Job và email enqueue trong after_save có thể chạy trước khi dữ liệu hiện ra, hoặc cho dữ liệu không bao giờ được commit. Nhắc tới `enqueue_after_transaction_commit` (7.2+), và rằng Redis hoặc một database queue riêng không nguyên tử cùng dữ liệu, nên các sự kiện quan trọng cần outbox.\n\n**\"`raise ActiveRecord::Rollback` làm gì trong transaction lồng nhau?\"** Không ảnh hưởng gì tới transaction bên ngoài trừ khi block bên trong có `requires_new: true`. Giải thích savepoint và trạng thái aborted-transaction của PostgreSQL.\n\n**\"Optimistic hay pessimistic locking?\"** Optimistic cho xung đột hiếm và form chỉnh sửa của con người (`lock_version`, `StaleObjectError` → 409). Pessimistic cho các đoạn critical ngắn, nhiều bước, có tranh chấp. SQL nguyên tử khi logic gói được trong một câu lệnh. Gọi tên deadlock và cạn pool là rủi ro của pessimistic, bão retry là rủi ro của optimistic.\n\n**\"Bạn đảm bảo email unique thế nào?\"** Unique index (chỉ validation thì bị race), cộng `create_or_find_by` hoặc rescue-rồi-retry, và index không phân biệt hoa thường hoặc `citext` cho email.\n\n**\"Callback tốt hay xấu?\"** Ổn cho logic nội tại của record. Side effect và workflow thuộc về service object hoặc form object, giúp luồng xử lý tường minh và ranh giới transaction hiện rõ.\n\n**\"Bạn xóa một cột / thêm index trên bảng 200 triệu dòng mà không downtime thế nào?\"** `ignored_columns` rồi mới xóa. `algorithm: :concurrently` + `disable_ddl_transaction!`. `lock_timeout`, expand and contract, backfill theo batch từ một job, `strong_migrations` trong CI."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Quy tắc transaction:** exception thoát ra → ROLLBACK và raise lại. `ActiveRecord::Rollback` → ROLLBACK, bị nuốt, block trả về nil. `save` trả false không rollback, nên dùng method có dấu chấm than. `return`/`break` thì commit (7.2+). Một transaction = một database connection.",
+        "**Block lồng nhau mặc định nhập vào transaction bên ngoài**, nên `ActiveRecord::Rollback` bên trong không làm gì. `requires_new: true` tạo SAVEPOINT. Trong PostgreSQL, bất kỳ lỗi nào cũng làm hỏng cả transaction trừ khi nó xảy ra bên trong savepoint.",
+        "**Các callback tới after_save chạy bên trong transaction.** Side effect ra ngoài (job, email, API, webhook) nằm trong `after_commit`, hoặc tốt hơn là sau transaction trong một service object. Đặt `enqueue_after_transaction_commit = true` (7.2+) tường minh trong ApplicationJob.",
+        "**Queue nằm ngoài database chứa dữ liệu (Redis, database Solid Queue riêng của Rails 8) không nguyên tử cùng dữ liệu của bạn.** Dùng transactional outbox cho sự kiện không được mất, và làm mọi job idempotent.",
+        "**Callback cho bất biến của record** (chuẩn hóa, giá trị mặc định, token). **Service object / form object** cho workflow và mọi thứ có side effect. Biết các method bỏ qua callback: `update_column(s)`, `update_all`, `delete_all`, `insert_all`, `upsert_all`.",
+        "**Cách sửa race:** `update_all` nguyên tử có WHERE canh gác (kiểm tra số dòng), pessimistic `with_lock` / `lock` (`FOR UPDATE`, `NOWAIT`, `SKIP LOCKED`), optimistic `lock_version` (`StaleObjectError`), check constraint làm lưới an toàn, idempotency key cho request bị retry.",
+        "**Rủi ro của pessimistic:** deadlock (khóa theo thứ tự nhất quán), chờ lock giữ thread Puma và connection của pool (giữ ngắn, đặt `lock_timeout`). **Rủi ro của optimistic:** bão retry trên hot row.",
+        "**Tính unique:** validation bị race, nên unique index là bắt buộc. `find_or_create_by` bị race. `create_or_find_by` (INSERT trước trong savepoint) cần unique index và đốt id của sequence. `upsert` dùng ON CONFLICT và bỏ qua callback.",
+        "**Validation là UX, constraint là bảo đảm:** NOT NULL, unique index, foreign key và check constraint vẫn đứng vững trước `update_all`, raw SQL và race.",
+        "**Zero-downtime migration:** code cũ và mới chạy cùng lúc, nên đặt `lock_timeout`, thêm index `concurrently` với `disable_ddl_transaction!`, xóa cột qua `ignored_columns` trước, thêm NOT NULL qua check constraint chưa validate, đổi tên bằng expand and contract, chạy backfill dưới dạng job theo batch, có điều tiết, idempotent, và cưỡng chế tất cả bằng `strong_migrations`."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Bên trong `Order.transaction do ... end`, `order.save` trả về `false` vì lỗi validation, và dòng tiếp theo tạo một `Payment` bằng `create!` thành công. Cái gì được commit?",
+      "options": [
+        "Không có gì, save thất bại luôn rollback transaction",
+        "Payment, vì `save` trả false không phải exception và transaction commit bình thường",
+        "Cả order lẫn payment",
+        "Rails raise `RecordInvalid` ở cuối block"
+      ],
+      "explanation": "Chỉ exception mới rollback transaction. `save` báo thất bại bằng cách trả về false, nên block chạy tiếp và COMMIT bao gồm payment nhưng không có order không hợp lệ. Hãy dùng `save!` trong transaction để lỗi validation raise và rollback mọi thứ."
+    },
+    {
+      "id": "q2",
+      "question": "Đoạn này tạo ra gì? `User.transaction { User.create!(name: \"a\"); User.transaction { User.create!(name: \"b\"); raise ActiveRecord::Rollback } }`",
+      "options": [
+        "Không user nào, rollback hoàn tác cả transaction",
+        "Chỉ user \"a\"",
+        "Chỉ user \"b\"",
+        "Cả hai user, vì block bên trong đã nhập vào transaction bên ngoài và exception Rollback bị block bên trong nuốt mất"
+      ],
+      "explanation": "Không có `requires_new: true`, lời gọi `transaction` bên trong không tạo savepoint. Nó tự bắt `ActiveRecord::Rollback`, nhưng không sở hữu transaction thật, nên không gì bị rollback và block bên ngoài commit cả hai dòng. Với `requires_new: true`, chỉ \"b\" bị rollback."
+    },
+    {
+      "id": "q3",
+      "question": "Trong PostgreSQL, code bên trong một transaction rescue `ActiveRecord::RecordNotUnique` từ một lần insert trùng rồi chạy một query khác. Chuyện gì xảy ra?",
+      "options": [
+        "Query tiếp theo lỗi với \"current transaction is aborted\", trừ khi lần insert trùng chạy bên trong một savepoint đã được rollback",
+        "Query tiếp theo chạy bình thường vì exception đã được rescue trong Ruby",
+        "PostgreSQL lặng lẽ bỏ qua dòng trùng và chạy tiếp",
+        "Rails tự động retry lần insert"
+      ],
+      "explanation": "Sau bất kỳ lỗi nào, PostgreSQL đánh dấu cả transaction là đã hỏng và từ chối các câu lệnh tiếp theo cho tới khi ROLLBACK. Rescue trong Ruby không xóa trạng thái đó. Bọc lệnh insert trong `transaction(requires_new: true)` tạo savepoint, và rollback về nó khôi phục một transaction dùng được. `create_or_find_by` dùng đúng kỹ thuật này."
+    },
+    {
+      "id": "q4",
+      "question": "`after_create :enqueue_welcome_email` gọi `WelcomeJob.perform_later(self)`, với Sidekiq chạy trên Redis. Rủi ro chính là gì?",
+      "options": [
+        "Sidekiq không serialize được object Active Record",
+        "Job chạy hai lần vì callback chạy hai lần",
+        "Callback chạy bên trong transaction, nên worker có thể chạy trước COMMIT và không tìm thấy user, hoặc email được gửi cho một lượt đăng ký sau đó bị rollback",
+        "Không có gì, after_create chạy sau khi dữ liệu được commit"
+      ],
+      "explanation": "`after_create` chạy trước COMMIT. Redis nhận job ngay lập tức, nên một worker nhanh có thể query một dòng chưa hiển thị, và rollback sau đó không thu hồi được job. Hãy dùng `after_create_commit`, enqueue sau transaction trong một service, hoặc đặt `enqueue_after_transaction_commit = true` trên job class (7.2+)."
+    },
+    {
+      "id": "q5",
+      "question": "Cách nào ngăn hai request đồng thời cùng tiêu số dư 50 USD, mà không giữ lock trong code Ruby?",
+      "options": [
+        "Bọc bước đọc và bước update trong `ActiveRecord::Base.transaction` ở isolation level mặc định",
+        "`Wallet.where(id: id).where(\"balance_cents >= ?\", 5000).update_all([\"balance_cents = balance_cents - ?\", 5000])` và kiểm tra nó trả về 1",
+        "`validates :balance_cents, numericality: { greater_than_or_equal_to: 0 }`",
+        "Đọc ví bằng `Wallet.find` hai lần để xác nhận số dư"
+      ],
+      "explanation": "Câu `UPDATE` có canh gác vừa kiểm tra vừa đổi số dư trong một câu lệnh. Database khóa dòng đó trong câu lệnh, và một update đồng thời thứ hai đánh giá lại WHERE trên giá trị đã commit, nên chỉ một bên thành công (trả về 1). Một transaction thường ở Read Committed vẫn để cả hai đọc được 5000, còn validation chạy trên dữ liệu cũ trong Ruby."
+    },
+    {
+      "id": "q6",
+      "question": "Bảng `products` có cột `lock_version`. Hai admin mở cùng một form sản phẩm, và cả hai đều submit. Lần submit thứ hai bị gì?",
+      "options": [
+        "Nó chờ cho tới khi transaction của admin đầu commit, rồi ghi đè",
+        "Nó lặng lẽ ghi đè thay đổi của admin đầu",
+        "Rails gộp cả hai bộ thay đổi",
+        "Câu UPDATE của nó có `WHERE lock_version = <giá trị cũ>`, không khớp dòng nào, và Rails raise `ActiveRecord::StaleObjectError`"
+      ],
+      "explanation": "Optimistic locking thêm version vào mệnh đề WHERE và tăng nó ở mỗi lần update. Lần submit đầu tăng version, nên câu UPDATE của lần thứ hai không khớp gì và raise `StaleObjectError`. App nên hiển thị xung đột (409) và cho admin tải lại, miễn là `lock_version` được gửi lại cùng form."
+    },
+    {
+      "id": "q7",
+      "question": "Vì sao `validates :email, uniqueness: true` không đủ để bảo đảm email unique?",
+      "options": [
+        "Nó kiểm tra bằng một SELECT trước INSERT, nên hai lượt đăng ký đồng thời có thể cùng qua bước kiểm tra và cùng insert. Chỉ unique index mới khiến điều đó không thể xảy ra",
+        "Nó chỉ chạy ở development",
+        "Nó không kiểm tra hoa thường",
+        "Nó chỉ kiểm tra sau khi dòng đã được insert"
+      ],
+      "explanation": "Validation là một phép kiểm-tra-rồi-hành-động trong code ứng dụng. Không có unique index, các lần insert đồng thời đều thành công. Có nó, lần thứ hai raise `ActiveRecord::RecordNotUnique`, và bạn xử lý bằng retry, hiển thị lỗi, hoặc dùng `create_or_find_by`. Phân biệt hoa thường là chuyện riêng (dùng `lower(email)` hoặc `citext`)."
+    },
+    {
+      "id": "q8",
+      "question": "`create_or_find_by(email: e)` cần gì để chạy đúng khi đồng thời?",
+      "options": [
+        "Một pessimistic lock trên bảng",
+        "Isolation Serializable",
+        "Một unique index hoặc constraint trên `email`, vì nó thử INSERT trước và dựa vào việc database từ chối bản trùng trước khi làm `find_by!`",
+        "Không cần gì, nó SELECT trước giống `find_or_create_by`"
+      ],
+      "explanation": "`create_or_find_by` insert trước bên trong savepoint và coi `RecordNotUnique` là \"người khác đã tạo rồi\", rồi tìm dòng đó. Không có unique constraint, lệnh INSERT đơn giản là thành công và bạn có bản trùng. Cái giá của nó: phí một giá trị sequence ở mỗi lần xung đột, và gây nhầm lẫn nếu thứ thất bại là một unique constraint khác."
+    },
+    {
+      "id": "q9",
+      "question": "Cách an toàn để xóa cột `legacy_status` khỏi bảng `orders` lớn và bận rộn trong một app Rails deploy kiểu rolling là gì?",
+      "options": [
+        "Một migration duy nhất với `remove_column`, vì drop cột trong PostgreSQL rất nhanh",
+        "Đổi tên cột trước, rồi drop nó",
+        "Drop nó trong một migration có `disable_ddl_transaction!`",
+        "Deploy `self.ignored_columns += [\"legacy_status\"]` trước để không process nào tham chiếu nó, rồi xóa cột ở một lần deploy sau"
+      ],
+      "explanation": "Bản thân lệnh DROP thì nhanh, nhưng các process đang chạy đã cache danh sách cột và vẫn nhắc tên cột trong các câu INSERT và UPDATE, những câu này bắt đầu lỗi ngay khi cột biến mất. Ignore cột trước khiến mọi process ngừng dùng nó. Chỉ khi đó migration `remove_column` mới an toàn. `strong_migrations` cưỡng chế thứ tự này."
+    },
+    {
+      "id": "q10",
+      "question": "Vì sao `add_index ..., algorithm: :concurrently` phải đi cùng `disable_ddl_transaction!`?",
+      "options": [
+        "PostgreSQL không cho phép `CREATE INDEX CONCURRENTLY` bên trong transaction block, mà Rails mặc định bọc mỗi migration trong một transaction",
+        "Nó làm index thành unique",
+        "Nó làm migration nhanh hơn nhờ bỏ qua bước dump schema",
+        "Nếu không thì Rails chỉ hỗ trợ index concurrent trên MySQL"
+      ],
+      "explanation": "`CREATE INDEX CONCURRENTLY` dựng index qua nhiều pha mà không chặn thao tác ghi, và PostgreSQL từ chối chạy nó bên trong transaction. Rails chạy migration trong transaction trừ khi bạn gọi `disable_ddl_transaction!`. Nếu việc dựng concurrent thất bại, nó để lại một index INVALID mà bạn phải drop trước khi thử lại."
+    }
+  ]
+}

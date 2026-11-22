@@ -1,0 +1,278 @@
+{
+  "id": "phase23_rails-security-and-testing",
+  "title": "Rails Security & Testing",
+  "phase": 23,
+  "week": 66,
+  "icon": "code",
+  "tagline": "Rails ships strong defaults against CSRF, XSS, SQL injection and mass assignment. Learn exactly where developers switch them off, how to authenticate and authorize, and how to build a fast, trustworthy test suite.",
+  "readTime": "~28 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Rails has a reputation for being \"secure by default\". It's earned: forms carry CSRF tokens, ERB escapes output, Active Record parameterizes queries, strong parameters block mass assignment, and production forces HTTPS. Yet Rails apps still ship XSS, SQL injection and broken access control every year. Almost always someone **opted out of a default** without realizing it: an `html_safe`, an interpolated `where`, a `permit!`, a `Post.find(params[:id])` with no ownership check.\n\nThe second half of senior Rails work is proving the app does what you think. A good suite runs in minutes, fails for real reasons, never hits real third-party APIs, and survives running in parallel. A bad one is slow, flaky, and quietly ignored.\n\nThe OWASP Top Ten chapter (phase 16) covers attack theory, and the Testing & CI/CD chapter (phase 10) covers the test pyramid and mocks in general. This chapter is the Rails practice:\n- **Built-in protections** and the exact APIs that bypass them: CSRF, escaping, SQL, strong params, headers/CSP, HTTPS\n- **Secrets**: encrypted credentials and **Active Record Encryption**\n- **Authentication**: the Rails 8 generator vs Devise. **Authorization**: Pundit\n- **Tooling**: Brakeman, bundler-audit, and the Rails 8.1 `bin/ci`\n- **Testing**: RSpec vs Minitest, model/request/system tests, FactoryBot vs fixtures, WebMock/VCR, flaky tests, database cleaning and CI parallelization"
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  R[\"Incoming request\"] --> H[\"force_ssl, Host authorization,<br/>rate_limit\"]\n  H --> C[\"CSRF: verify authenticity token<br/>non-GET only\"]\n  C --> AU[\"Authentication<br/>require_authentication / Devise\"]\n  AU --> AZ[\"Authorization<br/>Pundit authorize + policy_scope\"]\n  AZ --> SP[\"Strong params<br/>params.expect / permit\"]\n  SP --> AR[\"Active Record<br/>bound parameters, encrypts\"]\n  AR --> V[\"ERB auto-escaping\"]\n  V --> RH[\"Secure headers + CSP\"]",
+      "caption": "Defense in depth across one Rails request. Each layer is on by default or one line away. Real vulnerabilities usually come from skipping a layer: skip_forgery_protection, a missing authorize, permit!, string-built SQL, html_safe."
+    },
+    {
+      "type": "analogy",
+      "title": "The Building with Default Locks",
+      "content": "A new office building comes with good locks on every door, badge readers at the entrance, and fire doors that close themselves. Break-ins rarely happen because the locks are weak. They happen because someone **propped a fire door open with a chair** to carry boxes and forgot it. Or they gave the cleaner a master badge, or left the alarm code on a sticky note.\n\nRails security is the same. `html_safe` is the propped door. `permit!` is the master badge handed to anyone. A committed `master.key` is the sticky note. A missing `authorize` is a door with a lock that nobody locks. The tests are the security guard's nightly walk: they only help if the guard actually checks every door, and if nobody learns to ignore the alarm because it rings for no reason (flaky tests)."
+    },
+    {
+      "type": "explanation",
+      "title": "CSRF Protection: Authenticity Tokens",
+      "content": "**The attack.** A user is logged in to your app. An evil page auto-submits `<form action=\"https://yourapp.com/transfers\" method=\"post\">`, and the browser attaches your session cookie. CSRF is covered in depth in the OWASP chapter.\n\n**Rails' defense.** `ActionController::Base` enables `protect_from_forgery with: :exception` by default. The session holds a secret. Every form built with `form_with` gets a hidden `authenticity_token`, and the layout's `<%= csrf_meta_tags %>` exposes it for JavaScript (Rails UJS / Turbo send it as `X-CSRF-Token`). Every **non-GET** request must present a valid token, or Rails raises `ActionController::InvalidAuthenticityToken` and responds **422**. The token is masked per request to resist BREACH-style compression attacks. Session cookies also default to **`SameSite=Lax`** (Rails 6.1+), which already stops most cross-site POSTs.\n\n**Where it goes wrong:**\n- **State-changing GETs.** `get \"/unsubscribe/:id\"` that deletes something is not protected. Use POST/PATCH/DELETE (`button_to`, not `link_to`).\n- **`skip_forgery_protection`** on a controller to \"fix\" an error. It's only legitimate for endpoints authenticated another way, like a webhook verified by **HMAC signature** (Stripe's `Stripe::Webhook.construct_event`).\n- **APIs:** `ActionController::API` doesn't include CSRF protection, because it expects token auth (`Authorization: Bearer`), not cookies. If an API authenticates with **cookies**, it needs CSRF protection back.\n- Rails 8.2 (in development as of late 2026) adds a `Sec-Fetch-Site` header-based CSRF strategy as the default for new apps. Token checks remain available as a fallback for older browsers."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant E as evil.example page\n  participant B as Victim browser\n  participant A as Rails app\n  E->>B: hidden form auto-submits POST /transfers\n  B->>A: POST with session cookie, no valid token\n  Note over A: verify_authenticity_token fails\n  A-->>B: 422, InvalidAuthenticityToken\n  B->>A: Real form POST with authenticity_token\n  A-->>B: 302, transfer created",
+      "caption": "The attacker can make the browser send the cookie but cannot read your page to learn the per-session token, so the forged request fails verification. SameSite=Lax cookies usually stop the cookie from being sent at all, and the token check is the second line of defense."
+    },
+    {
+      "type": "explanation",
+      "title": "XSS: Auto-Escaping and How It Gets Bypassed",
+      "content": "ERB's `<%= %>` **HTML-escapes** everything by default: `<script>` becomes `&lt;script&gt;`. Rails tracks \"already safe\" strings with `ActiveSupport::SafeBuffer`, so helpers like `link_to` and `content_tag` return safe HTML while escaping their arguments.\n\nYou get XSS when you tell Rails a string is safe when it isn't:\n- **`html_safe`** doesn't sanitize anything. It only *marks* a string as trusted. `\"<b>#{user.bio}</b>\".html_safe` is a vulnerability.\n- **`raw(x)`** and **`<%== x %>`** are the same thing as `html_safe`.\n- **User URLs:** `link_to \"site\", user.website` with `javascript:alert(1)` executes on click. Validate the scheme (`URI.parse(url).scheme.in?(%w[http https])`).\n- **Rich text:** use `sanitize(html)`, an allowlist of tags and attributes, or Action Text. Never `html_safe` on user HTML.\n- **Data in `<script>` tags:** Rails' `to_json` escapes `<`, `>` and `&` by default (`escape_html_entities_in_json`), but building JS strings by interpolation is unsafe. Pass data through `data-` attributes or `json_escape`.\n\n**CSP** is the defense-in-depth layer: if an injection slips through, a strict `script-src` with nonces stops inline scripts from running. Rails generates `config/initializers/content_security_policy.rb`, but it is **commented out by default**. You must enable it, ideally in `content_security_policy_report_only` mode first."
+    },
+    {
+      "type": "explanation",
+      "title": "SQL Injection and Mass Assignment",
+      "content": "**SQL injection.** Active Record parameterizes values in hash conditions and placeholders, so `where(email: params[:email])`, `where(\"price > ?\", min)` and `where(\"name = :n\", n: q)` are safe. Injection comes back the moment you **interpolate into a SQL string**:\n- `where(\"email = '#{params[:email]}'\")`. The input `' OR '1'='1` returns every row.\n- `order(params[:sort])`, `group`, `pluck`, `joins(\"...#{x}\")`, `select`, `find_by_sql`, `exists?(\"...\")`. Since Rails 6.0, `order` and `pluck` **raise** on raw SQL that isn't a column name unless wrapped in `Arel.sql`. Wrapping user input in `Arel.sql` just turns the check off. **Allowlist** sort columns and directions instead.\n- `LIKE` patterns: use `sanitize_sql_like(q)` so `%` and `_` from the user aren't wildcards.\n\n**Mass assignment.** `User.update(params[:user])` would let a user post `user[admin]=true`. Strong parameters reject unpermitted keys:\n- Classic: `params.require(:user).permit(:name, :email, addresses_attributes: [:id, :street, :_destroy])`.\n- **Rails 8: `params.expect(user: [:name, :email])`**. If the shape is wrong (missing key, or a string where a hash should be), it raises `ParameterMissing` and returns **400**. The old chain could raise `NoMethodError` and return a 500.\n- **Never `permit!`** on user input. Set `config.action_controller.action_on_unpermitted_parameters = :raise` in development and test to catch typos.\n- Role fields: permit `:role` only in admin controllers, or compute it server-side.\n\n**IDOR / broken access control** is the \"#1 OWASP risk\" in Rails form: `Invoice.find(params[:id])` returns *anyone's* invoice. Scope through the owner (`current_user.invoices.find(params[:id])`) or a policy scope. Strong params decide *which fields*. Authorization decides *which records*."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Unsafe vs safe: escaping, SQL, params",
+      "code": "# ── XSS ────────────────────────────────────────────────────────\n# UNSAFE: html_safe trusts user input\nhelper_output = \"<p>#{user.bio}</p>\".html_safe\n# SAFE: let Rails escape, or allowlist-sanitize rich text\ncontent_tag(:p, user.bio)                                  # escaped\nsanitize(user.bio_html, tags: %w[b i a p], attributes: %w[href])\n\ndef safe_url(url)                                          # block javascript: links\n  uri = URI.parse(url.to_s)\n  %w[http https].include?(uri.scheme) ? uri.to_s : nil\nrescue URI::InvalidURIError\n  nil\nend\n\n# ── SQL injection ──────────────────────────────────────────────\n# UNSAFE: interpolation into SQL\nUser.where(\"email = '#{params[:email]}'\")\nProduct.order(\"#{params[:sort]} #{params[:dir]}\")          # raises since Rails 6, so people add Arel.sql... don't\n# SAFE: bound values and allowlists\nUser.where(email: params[:email])\nProduct.where(\"name ILIKE ?\", \"%#{Product.sanitize_sql_like(params[:q])}%\")\nSORTABLE = %w[name price created_at].freeze\ncolumn = SORTABLE.include?(params[:sort]) ? params[:sort] : \"created_at\"\nProduct.order(column => (params[:dir] == \"asc\" ? :asc : :desc))\n\n# ── Mass assignment + access control ───────────────────────────\nclass InvoicesController < ApplicationController\n  def update\n    invoice = Current.user.invoices.find(params[:id])     # scoped: no IDOR\n    invoice.update!(invoice_params)\n    redirect_to invoice\n  end\n\n  private\n    def invoice_params\n      params.expect(invoice: [:title, :due_on, line_items_attributes: [[:id, :description, :amount_cents, :_destroy]]])\n    end\nend",
+      "explanation": "Each pair shows the opt-out and the default-safe version. In `params.expect`, a nested *array of hashes* is written with **double brackets** (`[[:id, ...]]`). That is how `expect` tells \"an array of these hashes\" from \"a hash with these keys\". The interpolation inside the `ILIKE` string is safe only because it builds the *bound value*, not the SQL text: the `?` placeholder is still what reaches the database. The scoped `find` turns someone else's invoice ID into a 404 instead of a data leak. `Current.user` matches the Rails 8 authentication generator, which stores the session in `Current`. With Devise you would use `current_user`."
+    },
+    {
+      "type": "explanation",
+      "title": "Secrets: Credentials and Active Record Encryption",
+      "content": "**Encrypted credentials.** `bin/rails credentials:edit --environment production` edits `config/credentials/production.yml.enc`. The file is encrypted, so it's safe to commit. The key lives in `config/credentials/production.key`, or for the default file `config/master.key`, or comes from the `RAILS_MASTER_KEY` env var in deploys. Those key files are git-ignored by default, so **never commit them**. Read values with `Rails.application.credentials.dig(:stripe, :secret_key)`. Many teams keep only the master key in their secret manager and everything else in credentials. Others inject everything from a vault as env vars. Either way, nothing secret goes in plain YAML or source.\n\n**Active Record Encryption** (Rails 7.0+) encrypts columns at the application layer, so a database dump, backup or SQL-injection read shows ciphertext:\n- `bin/rails db:encryption:init` generates the primary, deterministic and key-derivation keys, which you put in credentials.\n- `encrypts :ssn` is **non-deterministic** (AES-256-GCM with a random IV): the same plaintext gives different ciphertext each time. It is the most secure option, but you **can't query** by it.\n- `encrypts :email, deterministic: true` produces the same ciphertext for the same value, so `User.find_by(email:)` and unique indexes work. It leaks equality (an attacker can see two rows share a value), so use it only for lookup columns.\n- Key rotation: add a new key and keep the old ones in `previous`, so old rows still decrypt. `encrypts` attributes are also **filtered from logs** automatically.\n- Also extend `config.filter_parameters` (the default includes `:passw, :email, :secret, :token, :_key, :crypt, :salt, :certificate, :otp, :ssn, :cvv, :cvc`) so request logs don't leak sensitive values.\n\n**Passwords** never get encrypted. They get **hashed**: `has_secure_password` uses bcrypt with a per-password salt. `User.authenticate_by(email:, password:)` (Rails 7.1) takes the same time whether or not the email exists, which resists user enumeration by timing. In Rails 8, `has_secure_password` also gives `password_reset_token` / `find_by_password_reset_token!`, built on `generates_token_for`: signed, expiring tokens that become invalid once the password changes."
+    },
+    {
+      "type": "explanation",
+      "title": "Secure Headers, Rate Limits and Security Tooling",
+      "content": "**Defaults you get:** responses carry `X-Frame-Options: SAMEORIGIN` (clickjacking), `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `X-Permitted-Cross-Domain-Policies: none`, and `X-XSS-Protection: 0` (the old browser filter is disabled on purpose, because it caused its own bugs). The Rails 8 production template sets **`config.force_ssl = true`**: it redirects HTTP to HTTPS, sends **HSTS**, and marks cookies `secure`. `config.assume_ssl = true` is set as well, for TLS terminated at a proxy (Thruster, kamal-proxy, a load balancer). `config.hosts` (**Host authorization**) blocks DNS-rebinding and Host-header attacks. Configure it in production with your domains.\n\n**Rate limiting** is built in since Rails 7.2: `rate_limit to: 10, within: 3.minutes, only: :create` in a controller, counted in the cache store. The authentication generator puts exactly this on the login action. For IP blocklists, throttling across many endpoints, or rules by path, `Rack::Attack` is the long-standing middleware.\n\n**Tooling (all in a new Rails 8.1 app):**\n- **Brakeman**, a static analyzer for Rails. It flags interpolated SQL, `html_safe` on params, unsafe redirects (`redirect_to params[:url]`), mass assignment, command injection, and dangerous `send`/`constantize` on user input. Run it in CI with `--exit-on-warn`. Review false positives and record them in `config/brakeman.ignore` with a note.\n- **bundler-audit** checks `Gemfile.lock` against the Ruby advisory database. Run it on every build, and add Dependabot/Renovate for upgrades. `bin/importmap audit` covers JS pins.\n- **`bin/ci`** (Rails 8.1) runs the steps in `config/ci.rb`: setup, RuboCop, bundler-audit, Brakeman, tests. The same pipeline runs on a laptop and in CI."
+    },
+    {
+      "type": "explanation",
+      "title": "Authentication: Rails 8 Generator vs Devise",
+      "content": "**`bin/rails generate authentication`** (Rails 8.0+) writes plain code into your app, not a gem:\n- A `User` model with `has_secure_password` (bcrypt), and a **`Session` model**: one DB row per login, holding user agent and IP. Sessions can be listed and revoked, so \"log out other devices\" is one `destroy`.\n- An `Authentication` concern that adds `before_action :require_authentication` everywhere. `allow_unauthenticated_access only: %i[new create]` opts actions out. `start_new_session_for(user)` creates the row and sets a **signed, httponly, SameSite=Lax permanent cookie** with the session ID. `Current.session` / `Current.user` hold the request's identity.\n- A `SessionsController` with `rate_limit` on `create`, and a `PasswordsController` + mailer for reset-by-email with expiring tokens.\n- **Not included:** sign-up, email confirmation, account lockout, OAuth/social login, 2FA, remember-me options. You build those yourself, which is a few dozen lines each, and they're your code to audit.\n\n**Devise** (5.x) is the long-time standard: a Warden-based engine with modules (`database_authenticatable`, `registerable`, `confirmable`, `recoverable`, `lockable`, `timeoutable`, `trackable`, `omniauthable`). It's battle-tested and fast to get a full feature set from. The costs: lots of behavior lives in the gem, customizing flows means overriding its controllers and views, and upgrades can be painful.\n\n**How to choose (interview answer):** for a new app with simple needs, or when you want to own and understand every line, use the generator. When you need many flows quickly (confirmable + lockable + OmniAuth), use Devise, or Rodauth for the most security features. For **APIs**, use token auth: opaque tokens in the DB (`has_secure_token`, revocable) or short-lived JWTs (stateless, but hard to revoke, so pair them with refresh tokens). Don't confuse authentication (who are you) with authorization (what may you do)."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant B as Browser\n  participant S as SessionsController\n  participant DB as Database\n  participant C as Any controller\n  B->>S: POST /session email + password\n  S->>DB: User.authenticate_by, bcrypt compare\n  S->>DB: INSERT sessions user_id, ip, user_agent\n  S-->>B: Set-Cookie signed session_id, httponly, SameSite=Lax\n  B->>C: GET /invoices with cookie\n  C->>DB: Session.find_by id from signed cookie\n  Note over C: Current.session set, request allowed\n  B->>S: DELETE /session\n  S->>DB: destroy session row, cookie deleted",
+      "caption": "The Rails 8 authentication generator's flow. Identity is a database Session row referenced by a signed cookie, so logging out (or revoking a stolen session) deletes the row, and the cookie stops working everywhere at once."
+    },
+    {
+      "type": "explanation",
+      "title": "Authorization with Pundit",
+      "content": "Authentication tells you **who** the user is. Authorization decides **what** they may do with **which records**, and it is where most real Rails vulnerabilities live (Broken Access Control, OWASP #1).\n\n**Pundit** keeps rules in plain Ruby **policy classes**, one per model:\n- `authorize @invoice` calls `InvoicePolicy.new(current_user, @invoice).update?` (named after the action) and raises `Pundit::NotAuthorizedError` if it returns false.\n- `policy_scope(Invoice)` returns only the records the user may see, through `InvoicePolicy::Scope#resolve`. Use it for every index and search. Forgetting to scope a list is a classic IDOR.\n- `after_action :verify_authorized` (and `verify_policy_scoped` on index) raises in development and test if an action forgot to authorize. It's a cheap safety net.\n- Policies are plain objects, so you can unit-test them directly: `expect(InvoicePolicy.new(other_user, invoice).update?).to be false`.\n\nAlternatives: **CanCanCan** (all rules in one `Ability` class, convenient for small apps but grows into a god object), **Action Policy** (Pundit-like, with caching and better failure reasons), or hand-rolled scoping through associations (`current_user.invoices`) for simple ownership. Whatever you choose, authorize on the **server** for every action. Hiding a button in the view is UX, not security."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Pundit policy, scope and controller",
+      "code": "class InvoicePolicy < ApplicationPolicy\n  def show?    = owner_or_accountant?\n  def update?  = record.draft? && owner?\n  def destroy? = user.admin?\n\n  class Scope < ApplicationPolicy::Scope\n    def resolve\n      if user.admin? || user.accountant?\n        scope.where(company_id: user.company_id)\n      else\n        scope.where(user_id: user.id)\n      end\n    end\n  end\n\n  private\n    def owner?               = record.user_id == user.id\n    def owner_or_accountant? = owner? || (user.accountant? && record.company_id == user.company_id)\nend\n\nclass ApplicationController < ActionController::Base\n  include Pundit::Authorization\n  def pundit_user = Current.user      # Rails 8 generator; Devise apps use current_user (the default)\n  after_action :verify_authorized, except: :index\n  after_action :verify_policy_scoped, only: :index\n\n  rescue_from Pundit::NotAuthorizedError do\n    head :not_found                   # 404 hides whether the record exists\n  end\nend\n\nclass InvoicesController < ApplicationController\n  def index\n    @invoices = policy_scope(Invoice).order(created_at: :desc)\n  end\n\n  def update\n    @invoice = policy_scope(Invoice).find(params[:id])   # scope first: no IDOR\n    authorize @invoice                                   # then per-action rule\n    @invoice.update!(params.expect(invoice: [:title, :due_on]))\n    redirect_to @invoice\n  end\nend",
+      "explanation": "The policy expresses business rules in one testable place: owners edit drafts, accountants read their company's invoices, admins delete. `policy_scope(...).find` returns 404 for records outside the user's scope, and `authorize` adds per-action checks on top. The `verify_*` callbacks make a forgotten check fail loudly in tests instead of shipping. Pundit calls `current_user` by default. Overriding `pundit_user` connects it to the Rails 8 generator's `Current.user`. Endless one-line methods (`def show? = ...`) need Ruby 3.0+."
+    },
+    {
+      "type": "explanation",
+      "title": "RSpec vs Minitest, and the Kinds of Rails Tests",
+      "content": "**Minitest** is Rails' built-in framework: plain Ruby classes, `assert_*`, fixtures, `bin/rails test`, and built-in parallelization. It's fast to boot, has little magic, and is what Rails itself and 37signals use. **RSpec** (`rspec-rails` 8.x) is the most common choice in company codebases: `describe`/`context`/`it`, `let`, shared examples, a rich matcher library, and lots of community gems. Both are fine. In an interview, show you know why teams pick one, and that consistency within a codebase matters more.\n\n**Test types:**\n- **Model / unit tests**: validations, scopes, domain methods, service objects, policies, jobs called with `perform_now`. These are fast and should be the bulk.\n- **Request specs / integration tests**: a real HTTP request through routing, middleware, controller and views, with no browser. Use them for status codes, redirects, JSON shape, auth and authorization rules. They replaced controller specs. `assigns` and `assert_template` were extracted to the `rails-controller-testing` gem in Rails 5, and the Rails and RSpec teams recommend request specs.\n- **System tests**: Capybara driving a real (headless) browser through Selenium, or Cuprite over CDP. They are the only kind that runs JavaScript, and they're 10–100× slower and the main source of flakiness. Since **Rails 8.1, scaffolds no longer generate system tests by default**, which reflects the advice to keep only a few, for critical journeys like sign-up and checkout.\n- **Also:** mailer tests (`deliver_later` enqueues, and the mail body renders), job tests (`assert_enqueued_with` / `have_enqueued_job`), and Action Cable channel tests.\n\n**The pyramid in a Rails app:** hundreds or thousands of model/service tests, a solid layer of request specs covering every endpoint's happy path, auth and error cases, and a handful of system tests. An inverted pyramid (mostly system tests) is the usual cause of 40-minute, flaky builds (Testing & CI/CD chapter)."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  S[\"System tests: Capybara + browser<br/>few: sign-up, checkout\"] --> R[\"Request specs: full Rack stack, no browser<br/>every endpoint: status, auth, JSON\"]\n  R --> M[\"Model, service, policy, job tests<br/>most of the suite, milliseconds each\"]\n  M --> F[\"Shared foundations: factories or fixtures,<br/>WebMock, transactional tests, parallel workers\"]",
+      "caption": "The test pyramid in Rails terms. Each layer up is slower and more brittle, so it should be smaller. Request specs give most of the confidence of system tests at a fraction of the cost whenever JavaScript isn't involved."
+    },
+    {
+      "type": "explanation",
+      "title": "Factories vs Fixtures",
+      "content": "**Fixtures** (Rails default) are YAML files loaded **once per test run** with bulk inserts, then each test runs in a rolled-back transaction. They're very fast, and named records (`users(:duy)`) read clearly. The downsides: a single shared dataset that every test depends on, invisible coupling (changing a fixture breaks distant tests), and awkward variations.\n\n**FactoryBot** builds records per test: `create(:order, :paid, user: user)` with **traits** and **sequences** (`sequence(:email) { |n| \"user#{n}@example.com\" }`). Each test states its own data, so tests are explicit and isolated. The danger is **speed**. `create(:order)` may cascade into a user, a company, an address and products, so 8 INSERTs for one object, and suites slow to a crawl. Mitigations:\n- `build` (not saved) or `build_stubbed` (fake ID, no DB) whenever the test doesn't need persistence.\n- Keep factories minimal. Put optional associations in traits.\n- `test-prof`'s `let_it_be` / `before_all` creates shared records once per file inside a transaction. Its `FactoryProf` shows which factories cascade.\n\n**Common senior position:** factories for test-specific data, plus a small set of fixtures or `let_it_be` for heavy reference data (plans, countries, roles). Whatever you choose, profile it. On big suites, data setup is usually most of the runtime."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Request spec, factory and WebMock",
+      "code": "# spec/factories/orders.rb\nFactoryBot.define do\n  factory :user do\n    sequence(:email_address) { |n| \"user#{n}@example.com\" }   # Rails 8 generator's column\n    password { \"s3cret-pass\" }\n  end\n\n  factory :order do\n    user\n    total_cents { 5_000 }\n    trait(:paid) { paid_at { Time.current } }\n  end\nend\n\n# spec/requests/orders_spec.rb\nRSpec.describe \"Orders\", type: :request do\n  let(:user) { create(:user) }\n  before { sign_in_as(user) }   # helper: post session_path with credentials\n\n  it \"creates an order and enqueues the charge\" do\n    expect {\n      post orders_path, params: { order: { total_cents: 5_000 } }, as: :json\n    }.to change(Order, :count).by(1)\n      .and have_enqueued_job(ChargeOrderJob)    # needs the :test queue adapter\n\n    expect(response).to have_http_status(:created)\n    expect(response.parsed_body[\"total_cents\"]).to eq(5_000)\n  end\n\n  it \"returns 404 for another user's order\" do\n    other = create(:order)                     # belongs to a different user\n    get order_path(other), as: :json\n    expect(response).to have_http_status(:not_found)\n  end\nend\n\n# spec/services/shipping_quote_spec.rb: external HTTP is stubbed\nRSpec.describe ShippingQuote do\n  it \"parses the carrier's rate\" do\n    stub_request(:post, \"https://api.carrier.example/v2/rates\")\n      .with(body: hash_including(\"postal_code\" => \"70000\"))\n      .to_return(status: 200, body: { rate_cents: 1_250 }.to_json,\n                 headers: { \"Content-Type\" => \"application/json\" })\n\n    expect(ShippingQuote.new(postal_code: \"70000\").rate_cents).to eq(1_250)\n  end\n\n  it \"raises a domain error on carrier timeouts\" do\n    stub_request(:post, %r{api.carrier.example}).to_timeout\n    expect { ShippingQuote.new(postal_code: \"70000\").rate_cents }\n      .to raise_error(ShippingQuote::Unavailable)\n  end\nend\n# spec/rails_helper.rb: WebMock.disable_net_connect!(allow_localhost: true)",
+      "explanation": "The request spec goes through the full stack and checks the behavior that matters: record created, job enqueued, status and JSON, plus the authorization case that prevents IDOR. `have_enqueued_job` requires the `:test` Active Job adapter in the test environment. The WebMock tests pin both the happy path and the failure path of a third-party API without touching the network. `disable_net_connect!` makes any forgotten real HTTP call fail loudly instead of slowly. `sign_in_as` is a small helper you write, the same way the Rails 8 generator adds one for Minitest."
+    },
+    {
+      "type": "explanation",
+      "title": "Mocking External APIs: WebMock and VCR",
+      "content": "Tests must **never** call real third-party APIs. Real calls are slow and rate-limited, they can charge real cards or send real SMS, and they fail whenever the vendor does.\n- **WebMock** intercepts Ruby HTTP libraries. `WebMock.disable_net_connect!(allow_localhost: true)` turns any unstubbed request into an error. `stub_request(...).to_return / to_timeout / to_raise` lets you test error paths you can't trigger for real (timeouts, 500s, malformed JSON).\n- **VCR** records a real interaction once into a YAML \"cassette\" and replays it. It's realistic payloads for little effort. Watch for **secrets** in cassettes (`filter_sensitive_data`), stale cassettes that hide API changes (re-record on a schedule, `re_record_interval`), and cassettes nobody understands.\n- **Design for it:** wrap each vendor in your own client class (`ShippingQuote`, `PaymentGateway`). Unit-test your code against a fake or stubbed client, test the client itself with WebMock/VCR, and optionally add **contract tests** or a nightly smoke test against the vendor's sandbox. \"Don't mock what you don't own\": mock your wrapper, not `Net::HTTP` internals or the vendor SDK's private methods.\n- Prefer **vendor test modes** when they exist. Stripe test keys and `stripe-mock` behave like the real API."
+    },
+    {
+      "type": "explanation",
+      "title": "Flaky Tests, Database Cleaning and CI Parallelization",
+      "content": "**Database state.** By default each test runs inside a transaction that is **rolled back** afterwards (`use_transactional_tests` in Minitest, `use_transactional_fixtures` in RSpec), which is fast and isolating. Since Rails 5.1, system tests share the database connection with the test thread, so the old **DatabaseCleaner** truncation setup is rarely needed. Reach for it only when another *process* must see committed data.\n\n**Usual causes of flakiness, and fixes:**\n- **Time:** tests that break at midnight, at month-end or across time zones. Freeze time with `travel_to` / `freeze_time` (ActiveSupport::Testing::TimeHelpers), and compare against `Time.current`, not `Time.now`.\n- **Order dependence:** leaked global state (class variables, `Current` attributes, a memoized constant, a real cache). Run in **random order** (`config.order = :random`, which Minitest does by default) and reproduce with the printed seed. Rails' test env uses `:null_store` for the cache.\n- **Async browser tests:** `sleep 1` or `expect(page.find(\".x\").text).to eq(...)` race against JavaScript. Use Capybara's **waiting matchers** (`expect(page).to have_content(\"Saved\")`), which retry until a timeout.\n- **Uniqueness collisions:** hard-coded emails across factories. Use `sequence`.\n- **Real network and background threads:** WebMock everywhere, and run jobs inline or assert them as enqueued, never \"wait for Sidekiq\".\n- **Policy:** quarantine a flaky test, file a ticket and fix it within days. Automatic retries (`rspec-retry`) hide real race conditions in your *code*, not just your tests.\n\n**CI parallelization.** Minitest has `parallelize(workers: :number_of_processors)` built in (in the generated `test_helper.rb`; it kicks in above 50 tests). It forks workers, each with **its own database** (`app_test-0`, `app_test-1`, ...). RSpec teams use the `parallel_tests` gem locally and **split by timing** across CI machines (CircleCI test splitting, Knapsack Pro, or GitHub Actions matrix shards fed with timing data). Splitting by file count leaves one shard holding all the slow system specs. Also cache gems and assets, run Brakeman and bundler-audit in parallel jobs, and run the slow system suite in its own job."
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "title": "Rails security and testing mistakes reviewers look for",
+      "content": "- `html_safe` / `raw` on anything containing user input, or `link_to` with a user-supplied URL.\n- String-interpolated SQL, or `Arel.sql(params[:sort])` to silence Rails' raw-SQL error.\n- `permit!`, or permitting `:role` / `:admin` in user-facing controllers.\n- `Model.find(params[:id])` without an ownership scope or a policy check (IDOR).\n- `skip_forgery_protection` without signature verification, and state-changing GET routes.\n- `master.key` committed, or secrets in `database.yml` or ENV defaults in code.\n- A suite of mostly system tests, `sleep` in Capybara, real HTTP in tests, and flaky tests \"fixed\" by retrying."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "**\"How does Rails protect against CSRF / XSS / SQL injection?\"**\n- *Mid-level:* \"Authenticity tokens, ERB escaping, Active Record parameterization.\"\n- *Senior adds:* what bypasses each one (`skip_forgery_protection`, state-changing GETs, cookie-auth APIs without CSRF; `html_safe`/`raw`/user URLs; interpolation in `where`/`order`, `Arel.sql` misuse) and the second layer (SameSite cookies, CSP with nonces, Brakeman in CI).\n\n**\"What are strong parameters for, and what don't they protect?\"** They allowlist assignable attributes, which stops mass assignment. Mention Rails 8's `params.expect` (400 on a bad shape). They do **not** decide which *records* a user may touch. That's authorization: scoping plus Pundit.\n\n**\"Devise or the Rails 8 authentication generator?\"** The generator gives DB-backed sessions, a signed cookie, rate-limited login, password reset and code you own, but no sign-up, confirmation, lockout or OAuth. Devise gives breadth at the cost of magic. For APIs, token auth and the revocation trade-offs of JWTs.\n\n**\"How do you store an SSN / API key?\"** Credentials for app secrets. `encrypts` for user data: non-deterministic by default, deterministic only for lookup columns. bcrypt for passwords. Log filtering.\n\n**\"Our suite takes 40 minutes and fails randomly.\"** Profile first (slowest tests, FactoryProf). Fix the pyramid shape (system → request specs). Use `build_stubbed` and `let_it_be`. Stub HTTP with WebMock. Freeze time. Random order with seeds. Waiting matchers. Parallelize with per-worker DBs and timing-based splits. Quarantine flaky tests instead of retrying them.\n\n**\"Request specs or system specs?\"** Request specs for everything server-side (fast, stable). System specs only where JavaScript behavior is the point and for a few critical journeys."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Rails defaults**: CSRF tokens on non-GET requests (422 on failure) + SameSite=Lax cookies, ERB auto-escaping, bound SQL parameters, strong params, `force_ssl` with HSTS, secure headers. Vulnerabilities come from **opting out**.",
+        "**XSS bypasses**: `html_safe`, `raw`, `<%==`, user-supplied `link_to` URLs. Use `sanitize` for rich text. CSP ships commented out, so enable it, report-only first.",
+        "**SQL injection** returns with interpolation in `where`/`order`/`pluck`/`find_by_sql`. Rails 6+ raises on raw `order` SQL, and `Arel.sql(user_input)` defeats that. Allowlist sort columns, and `sanitize_sql_like` for LIKE.",
+        "**Strong params** (`params.expect` in Rails 8) stop mass assignment. **Authorization** (scoped finds, Pundit `authorize` + `policy_scope` + `verify_authorized`) stops IDOR, the #1 real-world Rails bug.",
+        "**Secrets**: encrypted credentials (never commit `master.key`). **`encrypts`** for PII: deterministic only when you must query. bcrypt via `has_secure_password` with `authenticate_by` for passwords. Filter logs.",
+        "**Rails 8 auth generator** = User + DB Session rows + signed httponly cookie + `Current` + rate-limited login + password reset. There's no sign-up, confirmation, lockout or OAuth, so use Devise or Rodauth when you need those.",
+        "**Tooling**: Brakeman and bundler-audit (both in new Rails 8.1 apps) and `bin/ci`, plus `rate_limit` (7.2+) or Rack::Attack.",
+        "**Testing**: Minitest (Rails default) or RSpec (common in companies). Mostly model and request specs, few system specs (Rails 8.1 stopped generating them by default). FactoryBot for explicit data (`build_stubbed`, `let_it_be` for speed) vs fixtures for fast shared data.",
+        "**External APIs**: `WebMock.disable_net_connect!`, stub both success and failure, VCR with secret filtering, and wrap vendors in your own client to mock.",
+        "**Flaky and slow suites**: transactional tests (DatabaseCleaner rarely needed since 5.1), `travel_to`, random order with a seed, Capybara waiting matchers, parallel workers with per-worker DBs, timing-based CI splits. Quarantine flaky tests and fix them. Don't retry them."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "A developer adds `skip_forgery_protection` to a controller that receives Stripe webhooks. What makes this acceptable?",
+      "type": "mcq",
+      "options": [
+        "Webhooks are always sent over HTTPS",
+        "Stripe sends a valid Rails authenticity token",
+        "The endpoint verifies Stripe's HMAC signature header, so requests are authenticated without cookies",
+        "SameSite=Lax cookies protect the endpoint"
+      ],
+      "correct": 2,
+      "explanation": "CSRF protection matters for cookie-authenticated browser requests. A webhook has no session. Its authenticity comes from verifying the signature (e.g. `Stripe::Webhook.construct_event` with the signing secret). Skipping CSRF without that check accepts forged requests from anyone."
+    },
+    {
+      "id": "q2",
+      "question": "Which ERB line is vulnerable to XSS when `comment.body` contains user input?",
+      "type": "mcq",
+      "options": [
+        "`<%= comment.body %>`",
+        "`<%= content_tag(:p, comment.body) %>`",
+        "`<%= sanitize(comment.body, tags: %w[b i]) %>`",
+        "`<%= \"<p>#{comment.body}</p>\".html_safe %>`"
+      ],
+      "correct": 3,
+      "explanation": "`html_safe` does not sanitize. It marks the whole string, including the interpolated user input, as trusted, so a `<script>` inside `comment.body` renders as live HTML. Plain `<%= %>` and `content_tag` escape, and `sanitize` allowlists tags."
+    },
+    {
+      "id": "q3",
+      "question": "Rails raises an error for `Product.order(params[:sort])` when `params[:sort]` is `\"price; DROP TABLE users\"`. What is the right fix?",
+      "type": "mcq",
+      "options": [
+        "Wrap it in `Arel.sql(params[:sort])`",
+        "Allowlist the sortable columns and pass a hash like `order(column => direction)`",
+        "Call `params[:sort].html_safe`",
+        "Use `find_by_sql` with the same string"
+      ],
+      "correct": 1,
+      "explanation": "Since Rails 6.0, `order`/`pluck` refuse raw SQL to stop this injection. `Arel.sql` tells Rails the string is trusted, which reopens the hole. Map user input onto a fixed list of allowed columns and directions."
+    },
+    {
+      "id": "q4",
+      "question": "Strong parameters permit `:title` and `:due_on` for invoices, but users can still edit other users' invoices by changing the ID in the URL. What is missing?",
+      "type": "mcq",
+      "options": [
+        "A CSRF token on the edit form",
+        "`params.expect` instead of `require/permit`",
+        "Active Record Encryption on the invoices table",
+        "Authorization: scope the lookup to the user (`current_user.invoices.find` or `policy_scope`) and/or `authorize` the record"
+      ],
+      "correct": 3,
+      "explanation": "Strong params control which *attributes* can be assigned, not which *records* a user may act on. This is an IDOR (broken access control). Scoped finds and Pundit policies close it."
+    },
+    {
+      "id": "q5",
+      "question": "When should you use `encrypts :email, deterministic: true` instead of the default non-deterministic encryption?",
+      "type": "mcq",
+      "options": [
+        "When you need to query or enforce uniqueness on the encrypted column, accepting that equal values produce equal ciphertexts",
+        "Whenever the data is especially sensitive, since deterministic is stronger",
+        "For passwords, so they can be decrypted for password reset",
+        "Only for columns longer than 255 characters"
+      ],
+      "correct": 0,
+      "explanation": "Deterministic encryption allows `find_by(email:)` and unique indexes, but it leaks which rows share a value. Non-deterministic (random IV) is stronger but not queryable. Passwords are never encrypted: they're hashed with bcrypt."
+    },
+    {
+      "id": "q6",
+      "question": "Which feature is NOT produced by `bin/rails generate authentication` in Rails 8?",
+      "type": "mcq",
+      "options": [
+        "A Session model with one row per login",
+        "Rate limiting on the login action",
+        "A user sign-up (registration) flow",
+        "A password-reset controller and mailer"
+      ],
+      "correct": 2,
+      "explanation": "The generator creates User (has_secure_password), Session, Current, the Authentication concern, SessionsController with `rate_limit`, and PasswordsController plus mailer. Sign-up, confirmation, lockout and OAuth are left for you to build (or to Devise)."
+    },
+    {
+      "id": "q7",
+      "question": "Why do the Rails and RSpec teams recommend request specs over controller specs?",
+      "type": "mcq",
+      "options": [
+        "Controller specs cannot test JSON responses",
+        "Request specs exercise the real stack (routing, middleware, controller, rendering) at nearly the same speed, while controller-spec helpers like `assigns` were extracted from Rails 5",
+        "Request specs run JavaScript in a headless browser",
+        "Controller specs require fixtures instead of factories"
+      ],
+      "correct": 1,
+      "explanation": "Request specs send a real request through Rack, so they catch routing, middleware and authentication issues that isolated controller tests miss, without the cost of a browser. `assigns`/`assert_template` moved to the `rails-controller-testing` gem."
+    },
+    {
+      "id": "q8",
+      "question": "A test suite using FactoryBot has become very slow. Profiling shows `create(:order)` inserts 9 rows. Which change helps most without losing test intent?",
+      "type": "mcq",
+      "options": [
+        "Switch every spec to system specs",
+        "Wrap each test in `DatabaseCleaner` truncation",
+        "Use `build` / `build_stubbed` where persistence isn't needed, slim factories (optional associations in traits), and `let_it_be` for shared setup",
+        "Disable transactional tests"
+      ],
+      "correct": 2,
+      "explanation": "Factory cascades are the usual cost. `build_stubbed` avoids the DB entirely, minimal factories stop cascades, and test-prof's `let_it_be` creates shared records once per file. Truncation and disabling transactions make things slower."
+    },
+    {
+      "id": "q9",
+      "question": "A Capybara system spec fails intermittently on `expect(page.find(\".flash\").text).to eq(\"Saved\")`. What is the most likely fix?",
+      "type": "mcq",
+      "options": [
+        "Add `sleep 2` before the assertion",
+        "Retry the spec automatically up to 3 times",
+        "Switch the spec to fixtures",
+        "Use a waiting matcher such as `expect(page).to have_css(\".flash\", text: \"Saved\")`"
+      ],
+      "correct": 3,
+      "explanation": "`find(...).text` reads the text once, and if JavaScript hasn't updated it yet, the comparison fails. Capybara's `have_css`/`have_content` matchers retry until the default wait time, which removes the race. Sleeps slow the suite, and retries hide the problem."
+    },
+    {
+      "id": "q10",
+      "question": "With Minitest `parallelize(workers: :number_of_processors)`, how do the parallel workers avoid stepping on each other's data?",
+      "type": "mcq",
+      "options": [
+        "They share one database and use row-level locks",
+        "Each forked worker gets its own test database (e.g. app_test-0, app_test-1), and tests still run in rolled-back transactions",
+        "Tests are serialized whenever they touch the database",
+        "Parallelization only applies to tests that don't use the database"
+      ],
+      "correct": 1,
+      "explanation": "Rails creates and loads a database per worker process, so workers never see each other's rows, and each test's transaction rollback keeps that worker's database clean between tests."
+    }
+  ]
+}

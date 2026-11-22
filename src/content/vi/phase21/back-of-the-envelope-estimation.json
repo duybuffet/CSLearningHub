@@ -1,0 +1,242 @@
+{
+  "sourceHash": "b471eb570d05",
+  "title": "Ước lượng nhanh (Back-of-the-Envelope Estimation)",
+  "tagline": "Latency numbers, lũy thừa của 2, QPS, storage, bandwidth, bộ nhớ cache và số server — phép tính giúp biến đề \"design X\" thành các quyết định kiến trúc cụ thể trong năm phút.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Ước lượng nhanh (back-of-the-envelope estimation) là năm phút làm toán quyết định bốn mươi phút còn lại của một buổi system design interview. Đề \"Design a chat app\" chẳng cho bạn biết gì. Còn \"700,000 lượt ghi tin nhắn mỗi giây lúc đỉnh, 4 PB mỗi năm tính cả replication, 150 triệu connection đang mở\" thì gần như nói hết: bạn không thể dùng một database, bandwidth không phải vấn đề, và vấn đề thật nằm ở đội gateway giữ các connection đó.\n\nMục tiêu là **đúng bậc độ lớn (order of magnitude)**, không phải chính xác. Nếu kết quả lệch thực tế trong khoảng 2–3×, kiến trúc thường vẫn như nhau. Lệch 10× thì kiến trúc đổi: 3 server hay 30 server, một Postgres primary hay một cluster đã shard, RAM hay SSD. Vì vậy kỹ năng ở đây không phải là chia nhẩm cho giỏi. Đó là thuộc một nhóm nhỏ con số mốc, luôn ghi rõ đơn vị, và nói to các giả định đã làm tròn để người phỏng vấn theo kịp và sửa bạn nếu cần.\n\nChương System Design Interview Framework cho thấy ước lượng nằm *ở đâu* (bước 2) và vòng tính cơ bản DAU → QPS. Chương này đi sâu hơn: latency numbers mà mọi kỹ sư nên biết (cập nhật theo phần cứng và mạng cloud năm 2026), lũy thừa của 2 và kích thước dữ liệu, mẹo quy đổi thời gian, QPS trung bình so với QPS đỉnh, storage qua N năm có tính replication, bandwidth, bộ nhớ cho cache, số server với Little's law, ba ví dụ giải trọn vẹn (chat, lưu trữ ảnh, URL shortener), cách sanity check, và cách trình bày chính xác trong buổi interview."
+    },
+    {
+      "type": "diagram",
+      "caption": "Mọi ước lượng bắt đầu từ vài giả định được nói rõ, rồi tỏa ra bốn con số — QPS đỉnh, storage, bandwidth và bộ nhớ — cùng nhau quyết định kiến trúc."
+    },
+    {
+      "type": "analogy",
+      "title": "Ước lượng như một nhà thầu xây dựng",
+      "content": "Một nhà thầu báo giá xây nhà không đếm từng viên gạch. Họ thuộc lòng vài con số mốc — khoảng 50–60 viên gạch mỗi mét vuông tường, một tổ thợ xây được vài trăm viên mỗi giờ — rồi nhân lên. Trong mười phút họ cho bạn biết công trình mất một tuần hay cả một mùa, cần một xe tải hay mười xe. Lệch 15% thì chẳng ai quan tâm. Nhưng nếu nhầm mét vuông với foot vuông, báo giá lệch 10× và dự án đổ bể.\n\nƯớc lượng hệ thống cũng vậy. Con số mốc của bạn là latency numbers, kích thước dữ liệu, 86,400 giây mỗi ngày và vài con số capacity cho mỗi server. Phép nhân của bạn là DAU × số hành động, × kích thước, × số ngày, × số bản sao. Cái bẫy \"mét vuông hay foot vuông\" của bạn là bit với byte, KB với MB, mỗi ngày với mỗi giây. Nắm đúng con số mốc và đơn vị thì phần còn lại chỉ là làm tròn."
+    },
+    {
+      "type": "explanation",
+      "title": "Latency numbers mọi kỹ sư nên biết (bản 2026)",
+      "content": "Danh sách gốc đến từ bài viết \"Teach Yourself Programming in Ten Years\" (2001) của Peter Norvig và được Jeff Dean phổ biến qua các bài nói tại Google (khoảng 2009). Phiên bản tương tác của Colin Scott ngoại suy các con số đó theo từng năm. Phần cứng đã thay đổi từ đó: SSD thay ổ đĩa quay, NVMe giúp random read nhanh hơn SSD SATA khoảng 10×, NIC trong data centre tăng từ 1 lên 25–100 Gbps. Nhưng vài con số gần như đứng yên: latency của DRAM vẫn khoảng 100 ns và tốc độ ánh sáng thì không nhanh lên. Hãy coi đây là **bậc độ lớn**, không phải benchmark:\n\n| Thao tác | Điển hình (2026) |\n|---|---|\n| Truy cập L1 cache | ~1 ns |\n| Branch mispredict | ~3 ns |\n| Truy cập L2 cache | ~4 ns |\n| Lock/unlock mutex không tranh chấp | ~20 ns |\n| Truy cập bộ nhớ chính (DRAM) | ~100 ns |\n| Nén 1 KB (cỡ Snappy/LZ4) | ~1–2 µs |\n| Gửi 1 KB trên NIC 10 Gbps (chỉ thời gian đẩy bit) | ~1 µs |\n| Đọc tuần tự 1 MB từ RAM | ~10–50 µs |\n| Random read 4 KB từ NVMe SSD local | ~20–100 µs |\n| Round trip trong một data centre / AZ | ~0.1–0.5 ms |\n| Đọc tuần tự 1 MB từ NVMe SSD | ~0.2–0.5 ms |\n| Redis GET từ app server cùng AZ | ~0.2–1 ms |\n| Round trip giữa các AZ trong một region cloud | ~1–2 ms (AWS ghi là \"single-digit ms\") |\n| Query SQL đơn giản có index, tính cả mạng | ~1–5 ms |\n| HDD seek | ~5–10 ms |\n| Đọc tuần tự 1 MB từ HDD | ~5 ms |\n| Round trip US East ↔ US West | ~60–80 ms |\n| Round trip California ↔ Hà Lan | ~150 ms |\n\n**Bảng này dạy bạn điều gì:**\n- **Bộ nhớ nhanh hơn random read trên SSD khoảng 1,000×, và SSD lại nhanh hơn HDD seek khoảng 100×.** Đó là lý do cache tồn tại, và lý do random I/O trên ổ đĩa quay là dấu hiệu thiết kế có vấn đề.\n- **Tuần tự luôn thắng ngẫu nhiên** trên mọi loại thiết bị lưu trữ. Storage kiểu log-structured (Kafka, LSM-tree) tận dụng chính điều này.\n- **Một hop mạng trong data centre rẻ nhưng không miễn phí.** Ở mức ~0.5 ms, pattern N+1 query với 100 round trip cộng thêm ~50 ms — nhiều hơn cả thời gian chạy các query.\n- **Ánh sáng trong cáp quang đi ~200,000 km/s**: khoảng **1 ms round trip cho mỗi 100 km**. Một service \"nói nhiều\" gọi tuần tự 5 lần sang region khác, mỗi lần 70 ms, đã đốt 350 ms trước khi làm được việc gì. Không phần cứng nào sửa được vật lý — chỉ có cách giảm số round trip hoặc đưa dữ liệu lại gần người dùng (CDN, replica theo vùng).\n- **Nén rẻ hơn nhiều so với mạng.** Nén 1 KB tốn ~2 µs, còn gửi nó qua region khác tốn vài millisecond."
+    },
+    {
+      "type": "diagram",
+      "caption": "Bậc thang latency. Mỗi bậc xuống chậm hơn khoảng 10–100×. Hãy thiết kế sao cho hot path nằm càng cao trên bậc thang càng tốt."
+    },
+    {
+      "type": "explanation",
+      "title": "Lũy thừa của 2, kích thước dữ liệu và mẹo quy đổi thời gian",
+      "content": "**Lũy thừa của 2.** Khi ước lượng, coi 2¹⁰ = 1,024 là 1,000. Sai số là 2.4% ở mức KB và ~10% ở mức TB — không đáng kể ở độ chính xác này.\n\n| Lũy thừa | Chính xác | Xấp xỉ | Đơn vị |\n|---|---|---|---|\n| 2¹⁰ | 1,024 | nghìn (10³) | KB |\n| 2²⁰ | 1,048,576 | triệu (10⁶) | MB |\n| 2³⁰ | ~1.07 tỉ | tỉ (10⁹) | GB |\n| 2⁴⁰ | ~1.1 nghìn tỉ | nghìn tỉ (10¹²) | TB |\n| 2⁵⁰ | ~1.13 × 10¹⁵ | triệu tỉ | PB |\n\nHữu ích: 2³² ≈ 4.3 tỉ (giới hạn của int32 / IPv4 — lý do id auto-increment kiểu `INT` bị cạn), 2⁶³ ≈ 9.2 × 10¹⁸ (`BIGINT`), 62⁷ ≈ 3.5 nghìn tỉ (mã Base62 dài 7 ký tự).\n\n**Kích thước điển hình.**\n\n| Thứ cần đo | Kích thước |\n|---|---|\n| Ký tự ASCII / ký tự tiếng Việt trong UTF-8 | 1 B / 1–3 B |\n| int32 / int64 / timestamp | 4 B / 8 B / 8 B |\n| UUID dạng binary / dạng text | 16 B / 36 B |\n| Một row text ngắn (tin nhắn chat, tweet) kèm metadata | ~200 B – 1 KB |\n| Response JSON API điển hình | ~1–10 KB |\n| Ảnh chụp điện thoại đã nén | ~2–4 MB |\n| 1 phút video 1080p ở ~5 Mbps | ~40 MB |\n| Overhead mỗi row trong Postgres (tuple header) | ~24 B + các entry của index |\n\n**Mẹo quy đổi thời gian.**\n- 1 ngày = **86,400 s ≈ 10⁵ s**. Chia cho 10⁵ thay vì 86,400 làm QPS thấp hơn ~14% — chấp nhận được, nhưng hãy nói ra.\n- 1 tháng ≈ 2.6 × 10⁶ s, 1 năm ≈ 3.15 × 10⁷ s (≈ π × 10⁷).\n- **1 request/s ≈ 86,400/ngày ≈ 2.6 triệu/tháng ≈ 31.5 triệu/năm.**\n- 1 triệu mỗi ngày ≈ 12/s. 100 triệu mỗi ngày ≈ 1,160/s. 1 tỉ mỗi ngày ≈ 11,600/s.\n\n**Số \"nines\" của availability** (hay được hỏi kèm phần ước lượng):\n\n| SLA | Downtime mỗi năm | Mỗi tháng (30 ngày) |\n|---|---|---|\n| 99% | ~3.65 ngày | ~7.2 giờ |\n| 99.9% | ~8.76 giờ | ~43 phút |\n| 99.99% | ~52.6 phút | ~4.3 phút |\n| 99.999% | ~5.3 phút | ~26 giây |"
+    },
+    {
+      "type": "explanation",
+      "title": "QPS: trung bình so với đỉnh",
+      "content": "QPS trung bình = tổng request mỗi ngày ÷ 86,400. Đây là con số quyết định **hóa đơn hằng tháng**. QPS đỉnh mới là con số quyết định **quy mô fleet server**, vì hệ thống sập lúc đỉnh chứ không sập lúc trung bình.\n\n**Hệ số đỉnh (peak factor) đến từ đâu:**\n- **Chu kỳ ngày đêm.** Traffic đi theo giờ thức của người dùng. Một sản phẩm cho một quốc gia (ví điện tử ở Việt Nam, app giao đồ ăn) dồn phần lớn traffic vào khoảng 12–16 tiếng, với đỉnh nhọn vào bữa trưa và buổi tối, nên tỉ lệ đỉnh/trung bình **2–4×** là bình thường. Sản phẩm toàn cầu trải tải qua nhiều múi giờ nên phẳng hơn.\n- **Sự kiện.** Flash sale, Black Friday, Tết, một bài viral, trận chung kết thể thao phát trực tiếp. Những lúc này traffic có thể vọt lên **10× hoặc hơn** trong vài phút. Hãy nói rõ bạn xử lý bằng dư địa capacity, autoscaling, hay bằng cách loại bớt tải (queue, rate limit — xem chương Rate Limiting).\n- **Burst trong từng giây.** Kể cả ở mức \"ổn định\" 1,000 QPS, request vẫn đến ngẫu nhiên. Queue hình thành khi server chạy gần 100% utilisation, vì vậy hãy lên kế hoạch cho khoảng 50–70% utilisation lúc đỉnh.\n\n**Tách đọc và ghi.** Chúng đi vào các thành phần khác nhau. Một URL shortener với tỉ lệ đọc:ghi 100:1 là bài toán cache. Một pipeline log với tỉ lệ 1:0 là bài toán throughput ghi. Một app chat xấp xỉ 1 lượt ghi cho N lượt giao tin (fan-out). Hãy nói rõ tỉ lệ này, vì nó quyết định bạn cần read replica và cache, hay một store tối ưu cho ghi cùng một queue.\n\n**Ngưỡng kinh nghiệm** (con số để lên kế hoạch, phụ thuộc nhiều vào chi phí mỗi query):\n- Dưới ~1k QPS: một relational primary có index tốt cộng một replica thường là đủ.\n- ~10k QPS: cache đứng trước DB, read replica, tầng app stateless sau load balancer.\n- ~100k+ QPS: cache là đường đọc chính, sharding hoặc distributed store, pipeline bất đồng bộ cho phần ghi."
+    },
+    {
+      "type": "explanation",
+      "title": "Storage qua N năm, và bandwidth",
+      "content": "**Storage** được quyết định bởi tốc độ **ghi**, không bao giờ là tốc độ đọc:\n\n`storage = writes/day × bytes per write × 365 × years × copies (+ indexes)`\n\nNhững thứ ứng viên hay quên:\n- **Replication.** Ba bản sao là mặc định kinh điển (Cassandra RF=3, HDFS, Kafka replication factor 3). Object store thường dùng erasure coding, với overhead khoảng 1.2–1.5× thay vì 3×. Hãy nói bạn giả định cái nào.\n- **Index và overhead.** Secondary index trong relational DB có thể cộng thêm 30–100% so với bảng. Hệ số an toàn khi lên kế hoạch là 1.5–2× kích thước row thô.\n- **Metadata và blob.** Ảnh và video đi vào object storage (S3, GCS). Chỉ một row metadata nhỏ (~0.5–1 KB) vào database. Hãy tách hai con số này — chúng tăng với tốc độ khác nhau và nằm ở các store khác nhau.\n- **Retention.** Dữ liệu giữ mãi, giữ 30 ngày (log), hay chỉ đến khi giao xong (một số hệ thống chat)? Retention có thể làm kết quả thay đổi tới 100×.\n- **Bản phái sinh.** Thumbnail, các bản video đã transcode và search index nhân thêm dung lượng blob.\n\n**Bandwidth** = QPS × số byte mỗi request. Có hai cái bẫy:\n- **Bit và byte.** Đường truyền mạng được tính bằng bit mỗi giây. **1 Gbps = 125 MB/s.** Nhân số byte với 8.\n- **Ingress và egress.** Với app media, upload (ingress) và download (egress) chênh nhau nhiều bậc độ lớn. Egress cũng là thứ nhà cung cấp cloud tính tiền, và đó mới là lý do thật khiến hệ thống media đặt CDN phía trước.\n\nCon số mốc: NIC của server trên cloud thường là 10–25 Gbps, lên tới 100 Gbps với instance lớn. Nếu ước lượng egress của bạn ra ~1 Tbps, riêng con số đó đã nói \"cần CDN, không phải origin server\"."
+    },
+    {
+      "type": "explanation",
+      "title": "Bộ nhớ cho cache và số lượng server",
+      "content": "**Bộ nhớ cho cache.** Tính kích thước cache từ **working set** (tập dữ liệu đang được dùng nóng), không phải toàn bộ dataset. Heuristic kinh điển: mức độ phổ biến của request bị lệch (thường gần với phân phối Zipf), nên cache khoảng 20% item nóng nhất đã phục vụ phần lớn lượt đọc. Cận trên nhanh là `daily reads × 20% × object size` — nó đếm dư vì cùng một key nóng xuất hiện nhiều lần trong request của một ngày, nên dùng để định cỡ là an toàn. Sau đó cộng thêm:\n- **Overhead mỗi key** trong Redis/Memcached — vài chục byte mỗi key (thường ~50–100 B). Với value rất nhỏ (counter, id ngắn), overhead có thể lớn hơn cả dữ liệu.\n- **Replica** (Redis primary + replica nhân đôi RAM) và **dư địa** (đừng chạy Redis sát `maxmemory` — eviction liên tục và cơ chế persistence dựa trên fork cần RAM trống).\nMột node cache với 32–128 GB RAM là bình thường. 100 GB dữ liệu nóng nghĩa là \"vài node\", 10 TB nghĩa là \"một cluster lớn — hoặc nên xem lại bạn đang cache cái gì\".\n\n**Server.** `servers = peak QPS ÷ (per-server capacity × target utilisation) + spare`. Phần spare (N+1 hoặc N+2) bù cho một instance hỏng và cho rolling deploy. Với thiết lập multi-AZ, bạn cần đủ capacity còn lại khi cả một AZ sập.\n\nCapacity mỗi server là thứ bạn nên **đo** bằng load test. Trong interview, hãy nêu một con số để lên kế hoạch kèm giả định: một instance Node.js hoặc Puma (Rails) stateless làm một lượt tra cache và trả JSON nhỏ — khoảng vài nghìn request/s cho mỗi process cỡ một core; logic nghiệp vụ nặng hoặc server-side rendering — vài trăm. Một node Redis xử lý cỡ 100k thao tác đơn giản mỗi giây. Một relational primary xử lý từ vài nghìn tới vài chục nghìn query đơn giản có index mỗi giây, tùy phần cứng và dạng query.\n\n**Little's law** liên kết throughput với latency: `in-flight requests = arrival rate × time in system`. Ở 10,000 QPS và 50 ms mỗi request, có ~500 request đang được xử lý cùng lúc. Con số này quyết định kích thước **connection pool, thread pool và số thread của Puma**. Nếu mỗi request đang chạy giữ một DB connection, bạn cần ~500 connection — vượt xa mức `max_connections` thoải mái của Postgres, và đó là tín hiệu cần thêm pooler (PgBouncer) hoặc rút ngắn thời gian mỗi request giữ connection."
+    },
+    {
+      "type": "diagram",
+      "caption": "Số server bằng nhu cầu lúc đỉnh chia cho capacity an toàn của mỗi server, cộng dư địa cho sự cố. Khả năng chịu lỗi multi-AZ có thể nhân thêm 1.5× nữa."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "Bảy công thức một dòng bao trọn hầu hết các câu hỏi ước lượng. Hãy giữ đơn vị trong tên biến hoặc comment. Giá trị mặc định mã hóa các giả định thông dụng: đỉnh 3×, 3 bản sao, 20% tập nóng, 60% utilisation mục tiêu, 2 server dự phòng. Mỗi khi dùng một giả định, hãy nói nó ra.",
+      "label": "Khái niệm"
+    },
+    {
+      "type": "explanation",
+      "title": "Ví dụ 1: app chat",
+      "content": "**Giả định** (nói ra trước, rồi mới tính): 500 triệu DAU, mỗi người gửi 40 tin nhắn/ngày, ~200 B mỗi tin nhắn được lưu (~100 B text cộng người gửi, conversation id, timestamp, trạng thái). Hệ số đỉnh 3×. Tin nhắn lưu vĩnh viễn với 3 replica.\n\n1. **Khối lượng ghi:** 500 triệu × 40 = **2 × 10¹⁰ tin nhắn/ngày**.\n2. **QPS trung bình:** 2 × 10¹⁰ ÷ 86,400 ≈ **230k lượt ghi/s**. Đỉnh ≈ **700k/s**.\n3. **Storage:** 2 × 10¹⁰ × 200 B = **4 TB/ngày** dữ liệu thô → ~1.5 PB/năm → **~4.4 PB/năm với 3 replica**. Điều này loại bỏ một relational DB đơn lẻ và chỉ về hướng một wide-column store partition theo conversation id (kiểu Cassandra/ScyllaDB; Discord nổi tiếng với việc chuyển dữ liệu tin nhắn sang ScyllaDB).\n4. **Bandwidth:** 230k/s × 200 B ≈ 46 MB/s ≈ **0.4 Gbps ingress**. Rất nhỏ. Fan-out trong nhóm nhân egress lên, nhưng text vẫn rẻ.\n5. **Connection — ràng buộc thật sự:** nếu 30% DAU online vào giờ cao điểm, đó là **150 triệu WebSocket connection đồng thời**. Với con số kế hoạch ~200k connection cho mỗi gateway server đã tinh chỉnh (bị giới hạn bởi bộ nhớ mỗi connection và file descriptor), cần **~750 gateway server** trước khi tính dư địa.\n\n**Kết luận nên nói to:** \"Bandwidth không phải vấn đề. Throughput ghi cần một store partition theo chiều ngang, và phần khó là tầng connection: hàng trăm gateway server và một cách route tin nhắn tới đúng gateway đang giữ connection của người nhận.\" Câu cuối đó là thứ giúp bạn được mời đi deep dive (xem case study chat trong chương System Design Case Studies)."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Chạy bằng `node`. Để ý code giữ riêng từng hệ số thô (`peakFactor`, `replication`, `concurrentShare`) — trong interview mỗi hệ số là một giả định mà người phỏng vấn có thể đổi, nên bạn muốn tính lại một hệ số chứ không phải làm lại toàn bộ.",
+      "label": "Ví dụ"
+    },
+    {
+      "type": "explanation",
+      "title": "Ví dụ 2: lưu trữ ảnh",
+      "content": "**Giả định:** 500 triệu DAU. 10% trong số đó upload 2 ảnh/ngày → **10⁸ lượt upload/ngày**. Ảnh gốc ~2 MB, cộng ~300 KB cho các bản resize (thumbnail, feed, toàn màn hình). Mỗi DAU xem ~100 ảnh cỡ feed (~200 KB) mỗi ngày. Giữ mọi thứ trong 5 năm.\n\n1. **QPS upload:** 10⁸ ÷ 86,400 ≈ **1,160/s**, đỉnh ~3,500/s. Thấp nếu xét về xử lý request — chi phí nằm ở số byte.\n2. **Bandwidth upload:** 1,160/s × 2 MB ≈ 2.3 GB/s ≈ **18.5 Gbps** ingress trung bình. Chia ra cả fleet, và tốt nhất là client upload **thẳng lên object storage** qua pre-signed URL, để app server không bao giờ phải proxy các byte này.\n3. **Blob storage:** 10⁸ × 2.3 MB = **230 TB/ngày** → **84 PB/năm**. Qua 5 năm với 3 replica đầy đủ là **~1.26 EB**; với erasure coding ~1.5× thì ~630 PB. Riêng con số này đã đủ biện minh cho erasure coding, chuyển ảnh cũ sang storage class rẻ hơn, và đặt câu hỏi có nhất thiết giữ ảnh gốc độ phân giải đầy đủ mãi mãi không.\n4. **Đường đọc:** 500 triệu × 100 = 5 × 10¹⁰ lượt xem/ngày ≈ **580k lượt đọc ảnh/s**. × 200 KB ≈ **~0.9 Tbps egress trung bình**. Không fleet origin nào phục vụ mức đó một cách kinh tế — đây là bài toán **CDN**, và cache hit ratio ở edge trở thành metric then chốt.\n5. **Metadata:** 10⁸ row/ngày × ~500 B ≈ 50 GB/ngày ≈ **18 TB/năm** — vừa vặn với một relational database đã shard hoặc một key-value store.\n\n**Sanity check:** lượng upload Instagram từng công bố ở cỡ 100 triệu ảnh và video mỗi ngày, nên 10⁸ đúng bậc độ lớn."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Kết quả cho thấy rõ sự phân tách: QPS request cho upload nhỏ (~1k/s), metadata vừa phải (18 TB/năm), nhưng blob storage (hàng chục PB/năm) và egress của feed (~1 Tbps) chiếm ưu thế. Hai con số đó quyết định kiến trúc: object storage với erasure coding và một CDN.",
+      "label": "Ví dụ"
+    },
+    {
+      "type": "explanation",
+      "title": "Ví dụ 3: URL shortener — cache, không gian key, số server",
+      "content": "Chương System Design Case Studies ước lượng storage cho một shortener lớn. Ở đây ta dùng một hệ thống nhỏ hơn và tập trung vào những gì suy ra được từ các con số.\n\n**Giả định:** 10 triệu link mới/ngày, tỉ lệ đọc:ghi 100:1, ~500 B mỗi row tính cả phần index, retention 5 năm, hệ số đỉnh 5× (link có thể viral).\n\n1. **QPS:** ghi 10⁷ ÷ 86,400 ≈ **116/s**. Đọc 10⁹/ngày ≈ **11.6k/s**, đỉnh ≈ **58k/s**. Rõ ràng nặng về đọc → ưu tiên cache.\n2. **Storage:** 10⁷ × 365 × 5 ≈ 1.8 × 10¹⁰ row × 500 B ≈ **9 TB** sau 5 năm. Một Postgres lớn chứa được, nhưng phép tra key→value ở kích thước và tốc độ đọc này rất hợp với các store kiểu DynamoDB/Cassandra. Câu trả lời nào cũng được nếu bạn giải thích được.\n3. **Không gian key:** 7 ký tự Base62 = 62⁷ ≈ 3.5 × 10¹². Sau 5 năm ta dùng ~0.5%. 6 ký tự (~5.7 × 10¹⁰) cũng đủ, nhưng ít dư địa tăng trưởng hơn.\n4. **Cache:** 10⁹ lượt đọc × 20% × 500 B ≈ **100 GB** (cận trên). Tức là hai hoặc ba node Redis, cộng replica.\n5. **App server:** với ~5k lượt redirect/s mỗi instance (đã đo), utilisation mục tiêu 60% và N+2: 58k ÷ 3k ≈ 20, + 2 = **22 instance**.\n6. **Little's law:** 58k/s × 20 ms ≈ **1,200 request đang xử lý** trên toàn fleet, ~55 mỗi instance — nhẹ nhàng với server event-loop, và là gợi ý cho kích thước pool của Redis client."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Ước lượng cache cố ý là một cận trên: nó đếm mọi request nóng chứ không phải số key nóng duy nhất. Trong interview hãy nói \"trường hợp xấu nhất 100 GB, thực tế có lẽ ít hơn nhiều — dù thế nào cũng vừa một cluster Redis nhỏ\". Nói rõ một con số là cận trên hay cận dưới là thói quen của người senior.",
+      "label": "Ví dụ"
+    },
+    {
+      "type": "explanation",
+      "title": "Sanity check và cách trình bày",
+      "content": "**Sanity check** mất mười giây và bắt được những lỗi sai 1,000×:\n- **So với thứ bạn đã biết.** \"230k lượt ghi/s cho 500 triệu DAU — WhatsApp từng công bố khoảng 100 tỉ tin nhắn mỗi ngày với lượng người dùng gấp khoảng bốn lần, nên con số 20 tỉ của tôi đúng tầm.\"\n- **Kiểm tra theo từng người dùng.** Chia ngược lại: 4 PB/năm ÷ 500 triệu người dùng = 8 MB text mỗi người mỗi năm. Hợp lý. Nếu ra 8 GB mỗi người cho một app text, có một đơn vị bị sai.\n- **Kiểm tra theo từng server.** Nếu kế hoạch cần 0.3 server hay 300,000 server, hãy đọc lại các đơn vị.\n- **Giới hạn vật lý.** 1 Tbps từ một data centre tới người dùng, một node Redis 10 TB, 1 triệu lượt ghi/s vào một Postgres primary — những thứ này phải khiến bạn nghĩ ngay \"không thể là một máy\".\n\n**Cách trình bày:**\n1. Hỏi hoặc đề xuất input: \"Can I assume 500M DAU and about 40 messages per user per day?\"\n2. Viết từng con số kèm đơn vị lên bảng, mỗi bước một dòng.\n3. Làm tròn mạnh tay và nói ra: \"86,400 — tôi gọi là 10⁵ — vậy khoảng 200k/s.\"\n4. Sau mỗi con số, **nói nó dẫn tới điều gì**: \"...vậy phần ghi cần một store đã partition.\"\n5. Dừng khi các con số không còn làm thay đổi quyết định. Mục tiêu là một thiết kế, không phải một bảng tính."
+    },
+    {
+      "type": "diagram",
+      "caption": "Một cuộc đối thoại ước lượng tốt: nêu giả định, tính theo từng bước đã làm tròn, gắn một hệ quả thiết kế cho mỗi con số, và chỉ tính lại đúng hệ số mà người phỏng vấn thay đổi."
+    },
+    {
+      "type": "explanation",
+      "title": "Những lỗi thường gặp",
+      "content": "- **Sai đơn vị.** Bit và byte (8×), KB và MB (1,000×), mỗi ngày và mỗi giây (86,400×), ms và µs. Hãy viết đơn vị sau mọi con số.\n- **Dùng tốc độ đọc để tính storage.** Storage tăng theo lượt ghi. Lượt đọc quyết định cache, replica và bandwidth.\n- **Quên replication và index.** Kích thước thô × 3 replica × 1.5 cho index là 4.5× con số ngây thơ.\n- **Thiết kế cho mức trung bình.** Fleet phải sống sót qua lúc đỉnh — và lý tưởng là cả khi mất một node hoặc một AZ ngay lúc đỉnh.\n- **Lên kế hoạch cho 100% utilisation.** Latency bùng nổ khi utilisation tiến gần 100% (do xếp hàng). Hãy lên kế hoạch cho ~50–70%.\n- **Chính xác giả tạo.** \"231,481.48 QPS\" tốn thời gian và cho thấy bạn hiểu sai mục đích. \"Khoảng 230k\" tốt hơn.\n- **Ước lượng thứ không quan trọng.** Nếu thiết kế vẫn vậy dù storage là 5 TB hay 50 TB, hãy đi tiếp.\n- **Giả định ngầm.** Nếu người phỏng vấn không thấy hệ số đỉnh của bạn, họ không thể sửa nó — và cũng không thể cho bạn điểm vì nó.\n- **Coi latency numbers là chính xác.** Chúng là bậc độ lớn. Mức hữu ích là: \"Cross-AZ khoảng một millisecond, nên synchronous replication giữa các AZ chấp nhận được, nhưng giữa các châu lục thì không\"."
+    },
+    {
+      "type": "explanation",
+      "title": "Chủ đề này xuất hiện trong interview thế nào",
+      "content": "Ở cấp mid–senior, ước lượng gần như không bao giờ là một câu hỏi riêng. Nó nằm trong system design, và đôi khi trong câu hỏi behavioral hoặc debug (\"vì sao cache vẫn không đủ?\").\n\n**Đề thường gặp:**\n- \"Before you design, how big is this?\" (bước 2 tiêu chuẩn)\n- \"How many servers do we need for 50k QPS?\"\n- \"How much RAM would the cache need?\"\n- \"Can a single Postgres handle this?\"\n- \"Why is this API slow? It makes 30 calls to another service.\" (latency numbers: 30 × 1 ms = 30 ms chỉ riêng round trip)\n- \"Estimate the storage for 5 years of order history.\" (hệ thống nghiệp vụ — đơn hàng, thanh toán, log — rất hay gặp với vị trí backend)\n\n**Câu trả lời cấp mid:** tính đúng QPS trung bình và storage với giả định được nói rõ, ra đúng bậc độ lớn.\n\n**Câu trả lời senior bổ sung thêm:**\n- Tách đọc khỏi ghi và trung bình khỏi đỉnh, và nói hệ số đỉnh đến từ đâu (chu kỳ ngày đêm, sự kiện).\n- Tính cả replication, index, retention và bản phái sinh — và nói cái nào chiếm ưu thế.\n- Chỉ ra **ràng buộc quyết định** (connection với chat, egress với media, throughput ghi với log) thay vì tính mọi thứ.\n- Dùng Little's law để định cỡ pool và phát hiện giới hạn kéo theo (DB connection, file descriptor).\n- Sanity check bằng một con số thực tế hoặc con số theo từng người dùng.\n- Gắn mỗi con số với một quyết định và với chi phí (\"1 Tbps egress là lý do CDN là bắt buộc\")."
+    },
+    {
+      "type": "callout",
+      "content": "**Bẫy 8× và 1,000×.** Lỗi ước lượng phổ biến nhất là trượt đơn vị, không phải giả định tồi. \"Ta phục vụ 2 GB/s, vậy NIC 10 Gbps là đủ\" là sai: 2 GB/s = 16 Gbps. \"1 triệu người dùng × 1 KB = 1 GB\" là đúng, nhưng \"1 triệu người dùng × 1 MB = 1 GB\" lệch 1,000×. Hãy viết đơn vị sau mọi con số và kiểm tra theo từng người dùng ở cuối."
+    },
+    {
+      "type": "callout",
+      "content": "**Các con số đến từ đâu.** Danh sách latency bắt đầu từ bài \"Teach Yourself Programming in Ten Years\" (2001) của Peter Norvig và được lan rộng qua các bài nói của Jeff Dean về xây dựng hệ thống lớn tại Google (khoảng 2009). Trang \"Latency Numbers Every Programmer Should Know\" của Colin Scott ngoại suy chúng theo năm từ dữ liệu xu hướng phần cứng. Latency giữa các AZ lấy từ whitepaper về fault isolation của AWS, trong đó mô tả các AZ cách nhau tới ~100 km với latency ở mức vài millisecond (single-digit). Load test và metric cloud của chính bạn luôn đáng tin hơn bất kỳ bảng nào."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Mục tiêu là đúng bậc độ lớn**: lệch trong 2–3× là ổn, 10× thì đổi kiến trúc. Nói to giả định và làm tròn mạnh tay.",
+        "**Mốc latency**: L1 ~1 ns, DRAM ~100 ns, NVMe random read ~20–100 µs, round trip trong DC ~0.5 ms, cross-AZ ~1–2 ms, HDD seek ~5–10 ms, xuyên nước Mỹ ~70 ms, liên lục địa ~150 ms. Cáp quang ≈ 1 ms RTT mỗi 100 km.",
+        "**Mẹo thời gian và kích thước**: 86,400 s/ngày ≈ 10⁵. 1 req/s ≈ 2.6 triệu/tháng. 1 triệu/ngày ≈ 12/s, 1 tỉ/ngày ≈ 11.6k/s. 2¹⁰ ≈ 10³. 1 Gbps = 125 MB/s.",
+        "**QPS**: trung bình quyết định hóa đơn, đỉnh quyết định fleet. Hệ số đỉnh 2–4× với traffic theo ngày đêm, 10×+ với sự kiện. Luôn tách đọc và ghi.",
+        "**Storage = writes/ngày × kích thước × số ngày × số bản sao (+ index)** — do lượt ghi quyết định, nhân 3 cho replica (hoặc ~1.5 với erasure coding). Tách blob khỏi metadata.",
+        "**Bandwidth = QPS × số byte × 8**. Tách ingress khỏi egress. ~1 Tbps egress nghĩa là cần CDN.",
+        "**RAM cho cache ≈ lượt đọc mỗi ngày × 20% × kích thước object** (cận trên) + overhead mỗi key + replica + dư địa.",
+        "**Server = đỉnh ÷ (capacity đo được × 0.6) + N+2**. Little's law (in-flight = QPS × latency) quyết định kích thước connection pool và thread pool.",
+        "**Tìm ràng buộc quyết định**: connection với chat, egress và blob storage với ảnh, read QPS và cache với URL shortener.",
+        "**Sanity check mọi kết quả** theo từng người dùng, từng server, và so với một con số thực tế đã biết — và gắn một quyết định thiết kế cho mỗi con số."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Một service xử lý 100 triệu request mỗi ngày. QPS trung bình xấp xỉ bao nhiêu?",
+      "options": [
+        "~120",
+        "~1,200",
+        "~12,000",
+        "~100,000"
+      ],
+      "explanation": "10⁸ ÷ 86,400 ≈ 1,157, tức khoảng 1,200 request mỗi giây. Mẹo nhanh: 1 triệu/ngày ≈ 12/s, nên 100 triệu/ngày ≈ 1,200/s."
+    },
+    {
+      "id": "q2",
+      "question": "Service của bạn gửi 2 GB/s response. Một network interface 10 Gbps có đủ không?",
+      "options": [
+        "Đủ — 2 GB/s thấp hơn nhiều so với 10 Gbps",
+        "Đủ, còn dư 80%",
+        "Không — 2 GB/s là 16 Gbps, vượt quá đường truyền",
+        "Chỉ phụ thuộc vào số TCP connection"
+      ],
+      "explanation": "Đường truyền mạng được tính bằng bit mỗi giây. 2 GB/s × 8 = 16 Gbps, nhiều hơn mức một đường 10 Gbps mang được. Bit và byte là lỗi đơn vị 8× kinh điển."
+    },
+    {
+      "id": "q3",
+      "question": "Khi ước lượng tốc độ tăng storage của một hệ thống, bạn nên bắt đầu từ tốc độ nào?",
+      "options": [
+        "Tốc độ ghi — dữ liệu mới mỗi ngày — nhân kích thước object và retention",
+        "Tốc độ đọc, vì đọc chiếm ưu thế trong hầu hết hệ thống",
+        "QPS đỉnh, vì storage phải sống sót qua lúc đỉnh",
+        "Số server nhân dung lượng đĩa của chúng"
+      ],
+      "explanation": "Storage chỉ tăng khi dữ liệu được ghi. Lượt đọc quyết định cache, replica và bandwidth. Sau đó nhân với retention, replication và overhead của index."
+    },
+    {
+      "id": "q4",
+      "question": "Một random read 4 KB từ NVMe SSD local so với một lần truy cập bộ nhớ chính thì thế nào?",
+      "options": [
+        "Gần như bằng nhau, ~100 ns",
+        "SSD chậm hơn khoảng 10×",
+        "SSD chậm hơn khoảng 1,000,000×",
+        "SSD chậm hơn khoảng 200–1,000× (vài chục µs so với ~100 ns)"
+      ],
+      "explanation": "DRAM khoảng 100 ns. Một random read trên NVMe khoảng 20–100 µs, tức chậm hơn vài trăm tới một nghìn lần. Khoảng cách đó là lý do cache dữ liệu nóng trong bộ nhớ vẫn quan trọng dù SSD đã nhanh."
+    },
+    {
+      "id": "q5",
+      "question": "Một API xử lý 10,000 request/s lúc đỉnh, và mỗi request ở trong hệ thống 50 ms trong khi giữ một DB connection. Cùng lúc có khoảng bao nhiêu DB connection đang được dùng?",
+      "options": [
+        "50",
+        "500",
+        "10,000",
+        "200,000"
+      ],
+      "explanation": "Little's law: in-flight = tốc độ đến × thời gian trong hệ thống = 10,000/s × 0.05 s = 500. Con số này quyết định kích thước connection pool và là tín hiệu cần thêm một pooler như PgBouncer."
+    },
+    {
+      "id": "q6",
+      "question": "Trong ước lượng app chat (500 triệu DAU, 40 tin nhắn mỗi người mỗi ngày, ~200 B mỗi tin nhắn), tài nguyên nào hóa ra là ràng buộc quyết định?",
+      "options": [
+        "Bandwidth ingress cho text tin nhắn",
+        "CPU cho việc serialise JSON",
+        "Số connection đồng thời ở tầng gateway",
+        "Disk seek trên database"
+      ],
+      "explanation": "Ingress cho text chỉ ~0.4 Gbps. Storage lớn nhưng giải được bằng một store đã partition. Phần khó là ~150 triệu WebSocket connection đồng thời, cần hàng trăm gateway server và cơ chế route giữa chúng."
+    },
+    {
+      "id": "q7",
+      "question": "Ước lượng dữ liệu thô của bạn là 10 TB mỗi năm. Store giữ 3 replica và secondary index cộng thêm khoảng 50%. Bạn nên lên kế hoạch bao nhiêu mỗi năm?",
+      "options": [
+        "10 TB",
+        "15 TB",
+        "30 TB",
+        "Khoảng 45 TB"
+      ],
+      "explanation": "10 TB × 3 replica × 1.5 cho index = 45 TB. Quên replication và overhead của index là một trong những lỗi ước lượng phổ biến nhất."
+    },
+    {
+      "id": "q8",
+      "question": "Read QPS đỉnh là 60,000, load test cho thấy một instance xử lý 5,000 request/s, và bạn nhắm 60% utilisation với 2 instance dự phòng. Cần bao nhiêu instance?",
+      "options": [
+        "12",
+        "14",
+        "22",
+        "34"
+      ],
+      "explanation": "60,000 ÷ (5,000 × 0.6) = 20, cộng 2 dự phòng = 22. Lên kế hoạch cho 100% utilisation (12) không chừa chỗ cho burst xếp hàng, sự cố hay deploy."
+    },
+    {
+      "id": "q9",
+      "question": "Phát biểu nào về SLA availability 99.99% là đúng?",
+      "options": [
+        "Cho phép khoảng 52 phút downtime mỗi năm",
+        "Cho phép khoảng 8.8 giờ downtime mỗi năm",
+        "Cho phép khoảng 5 phút downtime mỗi năm",
+        "Cho phép khoảng 4 giây downtime mỗi tháng"
+      ],
+      "explanation": "0.01% của 525,600 phút ≈ 52.6 phút mỗi năm (khoảng 4.3 phút mỗi tháng). 8.8 giờ là 99.9%, và khoảng 5 phút là 99.999%."
+    },
+    {
+      "id": "q10",
+      "question": "Với một app ảnh, ước lượng cho thấy ~1,200 lượt upload/s nhưng ~0.9 Tbps egress trung bình cho feed. Hệ quả thiết kế quan trọng nhất là gì?",
+      "options": [
+        "Shard database metadata theo photo id",
+        "Thêm app server để xử lý QPS upload",
+        "Lưu ảnh trong relational database để đảm bảo consistency",
+        "Phục vụ ảnh qua CDN, với object storage phía sau"
+      ],
+      "explanation": "~1,200 lượt upload/s là vừa phải với việc xử lý request. ~1 Tbps egress không thể phục vụ kinh tế từ origin server, nên CDN đặt trước object storage là quyết định mà các con số buộc ta đưa ra."
+    }
+  ]
+}

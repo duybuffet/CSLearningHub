@@ -1,0 +1,278 @@
+{
+  "id": "phase22_nodejs-concurrency-and-scaling",
+  "title": "Concurrency & Scaling in Node.js",
+  "phase": 22,
+  "week": 64,
+  "icon": "code",
+  "tagline": "When to reach for worker_threads, child processes, cluster or more pods, how to bound outgoing concurrency, and why single-threaded code still has race conditions.",
+  "readTime": "~28 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "\"Node is single-threaded, so how does it scale?\" is one of the most common Node interview questions, and the weak answers stop at \"the event loop\". The real answer is a toolbox, and a senior engineer knows which tool fits which bottleneck:\n\n- **I/O-bound work** (most APIs: wait for the database, call other services) scales with async concurrency inside one process. The limits are downstream, so you need **bounded concurrency** and **connection pools**, not more threads.\n- **CPU-bound work** (image processing, PDF rendering, hashing, big JSON transforms) blocks the event loop. It needs **`worker_threads`**, a **child process**, or a separate service.\n- **Throughput beyond one core** needs **more processes**: the `cluster` module or PM2 on a VM, or, more commonly today, more container replicas behind a load balancer in Kubernetes.\n\nAnd because every `await` is a point where other requests can run, single-threaded Node still has **race conditions**. Check-then-act bugs, lost updates and cache stampedes are the async cousins of the thread races you saw in the operating systems chapters.\n\nThis chapter assumes the runtime model from Node.js Runtime Internals (loop, threadpool, blocking) and builds the scaling decisions on top of it."
+    },
+    {
+      "type": "analogy",
+      "title": "A Call Center",
+      "content": "One very fast **operator** (the event loop) handles all the calls. Most calls are \"please hold while I check with the warehouse\" (I/O). The operator puts the caller on hold, takes the next call, and comes back when the warehouse answers, so one operator can juggle hundreds of callers. But if the warehouse only has **10 phone lines** (the DB connection pool), putting 500 callers on hold at once doesn't make the warehouse faster. It just makes a long hold queue. So you **limit how many go to the warehouse at once**.\n\nSome callers need a 20-minute calculation (CPU-bound work). If the operator does it personally, every other line rings unanswered. So the center has **specialists in a back room** (`worker_threads`). The operator passes a note under the door and keeps answering calls. Some jobs go to an **outside contractor** with their own office (a child process running ffmpeg).\n\nWhen one operator isn't enough, you **open more call centers** (processes or pods) behind one phone number (a load balancer). They don't share a notepad, so anything they must agree on goes in a **shared ledger** (the database or Redis). And two operators updating the same ledger line need a rule, or both will sell the last seat."
+    },
+    {
+      "type": "explanation",
+      "title": "CPU-Bound vs I/O-Bound: Do the Math First",
+      "content": "A request handler spends time in two ways: **on-CPU** (your JavaScript, JSON serialisation, template rendering, GC) and **waiting** (DB, HTTP, disk). Only on-CPU time occupies the event loop.\n\n- If a request costs **2 ms of CPU** and 50 ms of waiting, one process can complete at most about **500 requests/s** (1000 ms / 2 ms), no matter how many requests it keeps in flight. At that point the event loop utilization (ELU) is close to 1, and latency grows with the queue.\n- If it costs **0.2 ms of CPU**, the ceiling is ~5,000 req/s per process. The real limit is then downstream: DB pool size, partner rate limits, network.\n\nHow to tell which one you have: **ELU near 1 with one core at 100%** means CPU-bound, so profile it (`--cpu-prof`), optimise, offload, or add processes. **Low ELU with high latency** means I/O-bound, so look at pool wait times, slow queries and downstream latency. Adding processes to an I/O-bound service often makes things *worse*, because each process brings another connection pool to an already saturated database.\n\nTypical CPU-heavy work in Node backends: image and video processing, PDF/Excel generation, password hashing, compression, big `JSON.parse`/`stringify`, cryptographic signing in bulk, server-side rendering, data transformations over 100k+ rows, and ML inference."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  START{\"What is the bottleneck?\"} -->|\"waiting on I/O\"| IO[\"async/await in one process\"]\n  IO --> LIM[\"bound concurrency + connection pools\"]\n  START -->|\"CPU inside a request\"| CPU{\"How heavy?\"}\n  CPU -->|\"under ~10 ms\"| CHUNK[\"optimise, or chunk and yield<br/>with setImmediate\"]\n  CPU -->|\"heavy, JS code\"| WT[\"worker_threads pool, e.g. piscina\"]\n  CPU -->|\"external program\"| CP[\"child_process.spawn<br/>ffmpeg, ImageMagick\"]\n  START -->|\"total throughput<br/>beyond one core\"| SCALE[\"more processes:<br/>pods behind a load balancer,<br/>or cluster / PM2 on a VM\"]\n  WT --> SCALE",
+      "caption": "Choosing a concurrency tool by bottleneck. Most API work is the left branch. Offload only real CPU work, and scale out with processes or pods once one core is saturated."
+    },
+    {
+      "type": "explanation",
+      "title": "worker_threads: Real Threads, Separate Heaps",
+      "content": "`worker_threads` runs JavaScript on additional OS threads **inside the same process**. Each worker has its **own V8 isolate, heap and event loop**. Workers do not see each other's variables, so there is no accidental shared state. They do share the process: memory limits, file descriptors, environment and the **libuv threadpool**.\n\n**Costs**: creating a worker takes on the order of **tens of milliseconds** and several MB of memory (a new isolate plus your modules loaded again). So **never spawn a worker per request. Keep a pool** sized to the cores (`os.availableParallelism()`, often minus one for the main thread).\n\n**Communication** is message passing:\n- `postMessage(value)` uses the **structured clone** algorithm: it copies plain objects, arrays, Maps, Dates, typed arrays and errors. Functions, class prototypes, sockets and DB connections cannot be sent. Cloning a 50 MB object costs real time on *both* threads.\n- **`transferList`** moves an `ArrayBuffer` (or a `MessagePort`) **without copying**. The sender loses access to it. Use this for image bytes and big binary results.\n- **`SharedArrayBuffer`** is memory that both threads see at the same time, coordinated with `Atomics` (next section).\n\n**Errors**: an uncaught exception in a worker ends that worker and emits `'error'` on the `Worker` object in the main thread. Without a listener, that error crashes the main thread too. Use `resourceLimits` (`maxOldGenerationSizeMb`) to stop one runaway task from consuming the process's memory.\n\n**When workers don't help**: I/O-bound work (the worker would just wait too), tiny tasks where the cloning overhead exceeds the work, and libraries that already run outside the main thread. `sharp` (libvips) and `bcrypt` already use native threads, so wrapping them in a worker adds overhead without gaining parallelism."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Example",
+      "code": "// One file, two roles: main thread (pool + server-ish loop) and worker (CPU task).\nconst { Worker, isMainThread, parentPort } = require('node:worker_threads');\nconst os = require('node:os');\n\nfunction fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } // deliberately CPU-heavy\n\nif (!isMainThread) {\n  parentPort.on('message', ({ id, n }) => parentPort.postMessage({ id, result: fib(n) }));\n  return; // CommonJS: stop here inside the worker\n}\n\n// A minimal fixed-size pool: reuse workers (startup costs ~tens of ms + memory), queue the rest.\nclass WorkerPool {\n  constructor(size) {\n    this.idle = [];\n    this.queue = [];\n    this.pending = new Map();\n    this.nextId = 0;\n    for (let i = 0; i < size; i++) {\n      const w = new Worker(__filename);\n      w.on('message', ({ id, result }) => {\n        this.pending.get(id).resolve(result);\n        this.pending.delete(id);\n        this.idle.push(w);\n        this.#drain();\n      });\n      w.on('error', (err) => { for (const p of this.pending.values()) p.reject(err); });\n      this.idle.push(w);\n    }\n  }\n  run(n) {\n    return new Promise((resolve, reject) => {\n      const id = this.nextId++;\n      this.pending.set(id, { resolve, reject });\n      this.queue.push({ id, n });\n      this.#drain();\n    });\n  }\n  #drain() {\n    while (this.idle.length && this.queue.length) this.idle.pop().postMessage(this.queue.shift());\n  }\n  close() { return Promise.all(this.idle.map((w) => w.terminate())); }\n}\n\nasync function main() {\n  // Prove the main loop stays responsive while 4 heavy jobs run.\n  let ticks = 0;\n  const ticker = setInterval(() => ticks++, 10);\n\n  let t = performance.now();\n  for (let i = 0; i < 4; i++) fib(34);             // on the main thread\n  const mainMs = performance.now() - t;\n  const ticksDuringMain = ticks;                    // 0: the interval could not run\n\n  const pool = new WorkerPool(Math.min(4, os.availableParallelism()));\n  t = performance.now();\n  ticks = 0;\n  const results = await Promise.all([34, 34, 34, 34].map((n) => pool.run(n)));\n  const poolMs = performance.now() - t;\n\n  clearInterval(ticker);\n  await pool.close();\n  console.log(`main thread: ${Math.round(mainMs)} ms, timer ticks meanwhile: ${ticksDuringMain}`);\n  console.log(`worker pool: ${Math.round(poolMs)} ms, timer ticks meanwhile: ${ticks}, results: ${results[0]}`);\n}\nmain();\n// Typical output on a 4+ core machine (numbers vary):\n// main thread: 210 ms, timer ticks meanwhile: 0\n// worker pool: 85 ms, timer ticks meanwhile: 8, results: 5702887\n// In production use a maintained pool (piscina) rather than this sketch: it adds\n// task cancellation, timeouts, worker restarts after crashes and queue limits.",
+      "explanation": "The comparison shows both benefits. The main loop keeps ticking while the pool computes, and four independent jobs run in parallel on separate cores. On the main thread, the same work froze every timer for the whole 210 ms. This sketch covers the core of what interviewers ask you to build (an idle list, a FIFO queue, matching responses by id). For production, `piscina` adds what the sketch lacks: replacing crashed workers, per-task timeouts and AbortSignal, a `maxQueue` limit for load shedding, and utilisation metrics."
+    },
+    {
+      "type": "explanation",
+      "title": "SharedArrayBuffer and Atomics",
+      "content": "With a `SharedArrayBuffer` passed to workers, several threads read and write the **same memory**. This brings back the classic **data race**: `counter++` is three steps (read, add, write), and two threads interleaving them lose updates. JavaScript gives you the same primitives as C for this:\n- `Atomics.add`, `sub`, `and`, `or`, `exchange` and `compareExchange` perform an indivisible read-modify-write. `compareExchange` is the building block for lock-free structures and spin locks.\n- `Atomics.load`/`store` give ordering guarantees (no stale or torn reads).\n- `Atomics.wait(arr, i, expected)` blocks the thread until another thread calls `Atomics.notify(arr, i)`. It is a futex-style primitive for building mutexes and semaphores. `wait` is not allowed on the main thread in browsers. In Node it is allowed, but blocking the main thread freezes the event loop, so use `Atomics.waitAsync` there.\n\nWhen is shared memory worth it? Large numeric data that many workers read (matrices, image buffers, ML tensors), lock-free ring buffers for high-rate messages, and shared counters or stats. For typical backend jobs (\"render this PDF\", \"resize this image\"), **message passing with transfer** is simpler and safe enough. Shared memory is an optimisation you justify with measurements."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Example",
+      "code": "const { Worker, isMainThread, workerData } = require('node:worker_threads');\n\nconst N = 1_000_000;\n\nif (!isMainThread) {\n  const counters = new Int32Array(workerData.sab);\n  for (let i = 0; i < N; i++) {\n    counters[0]++;                 // read-modify-write: NOT atomic across threads\n    Atomics.add(counters, 1, 1);   // a single indivisible operation\n  }\n  return;\n}\n\nconst sab = new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT); // shared, not copied\nconst workers = Array.from({ length: 4 }, () => new Worker(__filename, { workerData: { sab } }));\n\nPromise.all(workers.map((w) => new Promise((r) => w.on('exit', r)))).then(() => {\n  const counters = new Int32Array(sab);\n  console.log(`expected:   ${4 * N}`);\n  console.log(`plain ++:   ${counters[0]}`);              // lost updates: less than expected\n  console.log(`Atomics.add: ${Atomics.load(counters, 1)}`); // always 4000000\n});\n// Typical output (the plain ++ number changes every run):\n// expected:   4000000\n// plain ++:   1678157   (varies, always well below 4000000)\n// Atomics.add: 4000000",
+      "explanation": "Four threads each increment two shared counters a million times. The plain `++` loses a large share of the updates on a multi-core machine (often around half), and the exact number changes every run, which is the signature of a data race. `Atomics.add` is always exactly 4,000,000. This is the same lost-update problem as two database transactions doing read-modify-write, and the same fix: make the read-modify-write a single atomic operation."
+    },
+    {
+      "type": "explanation",
+      "title": "child_process: Other Programs, Full Isolation",
+      "content": "`child_process` starts a separate **OS process**. Use it for non-JS tools (ffmpeg, ImageMagick, LibreOffice, git, a Python ML script), or when you want a crash or memory leak in risky code **isolated** from the server.\n\n| API | Shell? | Output | Use for |\n|---|---|---|---|\n| `spawn(cmd, args)` | no | **streams** (stdout/stderr) | long-running or large-output tools such as ffmpeg |\n| `execFile(file, args)` | no | buffered, `maxBuffer` (1 MiB default) | short commands with small output |\n| `exec(cmdString)` | **yes** | buffered | rarely: it is a **command-injection** risk with user input |\n| `fork(modulePath)` | no | IPC channel + `process.send` | a child Node process that exchanges messages |\n\nSecurity rule: **never interpolate user input into `exec`**. `` exec(`convert ${filename} out.png`) `` with `filename = \"a.png; rm -rf /\"` runs both commands. Use `spawn`/`execFile` with an argument array, which bypasses the shell.\n\nOperational rules: always handle `'error'` (the binary is missing) and `'exit'`/`'close'` with non-zero codes, apply timeouts (`timeout` option or an AbortSignal), cap concurrency (10 parallel ffmpeg processes will thrash a 4-core box), and stream large outputs rather than buffering them. Each process costs far more than a worker thread: a separate address space, and tens of MB for a Node child. In exchange you get **true isolation**: a segfault or OOM in the child doesn't take down the server."
+    },
+    {
+      "type": "explanation",
+      "title": "Scaling Out: cluster, PM2, or More Pods",
+      "content": "One Node process runs your JavaScript on about **one core** (plus some GC and threadpool help). To use an 8-core machine, run several processes.\n\n**The `cluster` module**: a primary process forks N workers (`os.availableParallelism()`), and they all appear to `listen()` on the same port. The primary accepts connections and hands them to workers **round-robin** (the default on every platform except Windows). It restarts workers that die. **PM2's cluster mode** is built on it and adds zero-downtime reloads, log management and monitoring.\n\nConsequences of multiple processes, whichever way you run them:\n- **No shared memory.** In-memory sessions, rate-limit counters, caches and WebSocket rooms become per-process, so move shared state to **Redis or the database**.\n- **Sticky sessions** are needed for protocols that keep per-connection state across requests (Socket.IO long-polling), or use a shared adapter (Redis pub/sub) so any process can reach any client.\n- Every process has its **own DB pool**, so the total connection count multiplies (see pooling below).\n\n**In Kubernetes, the usual answer is one Node process per container and scale with replicas.** The orchestrator already provides what `cluster` gives you: restarts, load balancing (Service/Ingress), health checks, rolling deploys and autoscaling (HPA). Running `cluster` inside a pod adds a second supervisor that hides crashes from the probes, makes memory limits and OOM kills hit all workers at once, and complicates CPU limits. Size pods for one process: request about **1 CPU**, set the memory limit to match `--max-old-space-size` plus headroom, and autoscale on CPU or ELU. Use cluster/PM2 where you don't have an orchestrator: a VM, bare metal, or a single big box."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  LB[\"Load balancer / Ingress\"] --> VM[\"VM: PM2 or cluster primary\"]\n  VM --> W1[\"worker process 1\"]\n  VM --> W2[\"worker process 2\"]\n  LB --> SVC[\"Kubernetes Service\"]\n  SVC --> P1[\"pod A: 1 Node process\"]\n  SVC --> P2[\"pod B: 1 Node process\"]\n  SVC --> P3[\"pod C: 1 Node process\"]\n  W1 --> SHARED[(\"Redis / Postgres:<br/>sessions, counters, locks\")]\n  W2 --> SHARED\n  P1 --> SHARED\n  P2 --> SHARED\n  P3 --> SHARED",
+      "caption": "Two ways to run N Node processes. On a VM, cluster or PM2 forks workers behind one port. In Kubernetes, each pod runs one process, and the Service load-balances across pods. Either way, shared state must live in Redis or the database."
+    },
+    {
+      "type": "explanation",
+      "title": "Bounding Outgoing Concurrency",
+      "content": "The easiest way to take down a partner API, or your own database, is `await Promise.all(items.map(callApi))` with 10,000 items. All 10,000 requests start at once: you open thousands of sockets, hit **429 rate limits**, exhaust the DB pool (requests then wait in the pool queue and time out), and hold every response in memory at the same time.\n\nBound it:\n- **A concurrency limiter** (`p-limit`, ESM-only, or the small `limit()` in the example) allows at most N tasks in flight. Pick N from the downstream's capacity: the partner's documented limit, or your DB pool size.\n- **A rate limiter** (`p-queue` with `intervalCap`/`interval`, or a token bucket, see the Rate Limiting chapter) when the constraint is requests *per second*, not in flight.\n- **HTTP agent limits**: Node's `http.Agent` has `maxSockets: Infinity` by default, and `fetch` (undici) pools connections per origin. Use keep-alive to reuse connections, and cap sockets per host for fragile upstreams.\n- **Batching**: one `WHERE id = ANY($1)` query instead of 1,000 single-row queries, or a bulk API endpoint.\n- **Retries** with exponential backoff and **jitter**, only for idempotent operations, and with a retry budget so retries don't multiply load during an outage.\n\nIn a stream pipeline, the same idea is a bounded-concurrency stage (see the Streams chapter). In a queue consumer, it is the worker's `concurrency` setting."
+    },
+    {
+      "type": "explanation",
+      "title": "Promise.all, allSettled, race, any: Picking the Right Combinator",
+      "content": "| Combinator | Settles when | Typical use | Trap |\n|---|---|---|---|\n| `Promise.all` | all fulfil, or the **first rejection** | independent calls that are all required | **fail-fast does not cancel the others**: they keep running and their later errors are swallowed |\n| `Promise.allSettled` | all settle | batch jobs, partial results, \"notify 50 webhooks\" | you must inspect each `status` yourself |\n| `Promise.race` | the first to settle (either way) | deadline: `race([work, timeout])` | the loser keeps running, so timers and sockets are not freed |\n| `Promise.any` | the **first fulfilment**, or `AggregateError` if all fail | hedged requests to replicas, fallback sources | ignores failures until all have failed |\n\nSenior details:\n- **Cancellation is separate.** To really stop the losers, pass an `AbortSignal` (`AbortSignal.timeout(ms)`, `AbortSignal.any([...])`) to `fetch` and to drivers that support it, and abort it when one task fails or the deadline passes.\n- **Sequential `await` in a loop** is right when order matters or the downstream can't take parallel load. It is wrong for independent calls (latency T1 + T2 + … instead of max).\n- **Unhandled rejections**: a promise created early and awaited later can reject in between. Since Node 15, an unhandled rejection crashes the process. Start the work and attach handlers (or the combinator) right away."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Example",
+      "code": "// A p-limit style limiter: at most `max` tasks in flight, the rest wait in a FIFO queue.\nfunction limit(max) {\n  let active = 0;\n  const queue = [];\n  const next = () => {\n    if (active >= max || queue.length === 0) return;\n    active++;\n    const { fn, resolve, reject } = queue.shift();\n    fn().then(resolve, reject).finally(() => { active--; next(); });\n  };\n  return (fn) => new Promise((resolve, reject) => { queue.push({ fn, resolve, reject }); next(); });\n}\n\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\nlet inFlight = 0, peak = 0;\nasync function callPartnerApi(id) {          // stands in for fetch() to a rate-limited API\n  inFlight++; peak = Math.max(peak, inFlight);\n  await sleep(50);\n  inFlight--;\n  if (id % 25 === 0) throw new Error(`partner 500 for id ${id}`);\n  return { id };\n}\n\nasync function main() {\n  const ids = Array.from({ length: 100 }, (_, i) => i + 1);\n  const run = limit(10);\n\n  let t = Date.now();\n  const results = await Promise.allSettled(ids.map((id) => run(() => callPartnerApi(id))));\n  const failed = results.filter((r) => r.status === 'rejected').map((r) => r.reason.message);\n  console.log(`limit 10: ${Date.now() - t} ms, peak in flight ${peak}, ok ${results.length - failed.length}, failed ${failed.length}`);\n\n  // Promise.all fails fast: it rejects on the first error, but the other calls keep running.\n  peak = 0;\n  try {\n    await Promise.all(ids.map((id) => callPartnerApi(id)));   // unbounded: 100 at once\n  } catch (e) {\n    console.log(`Promise.all rejected with \"${e.message}\", peak in flight ${peak}`);\n  }\n\n  // Promise.race for a deadline (prefer AbortSignal.timeout when the API accepts a signal).\n  const timeout = (ms) => sleep(ms).then(() => { throw new Error(`timeout after ${ms} ms`); });\n  await Promise.race([callPartnerApi(1), timeout(20)]).catch((e) => console.log(e.message));\n\n  // Promise.any: first success wins (hedged requests to replicas).\n  const fastest = await Promise.any([sleep(30).then(() => 'replica-b'), sleep(10).then(() => 'replica-a')]);\n  console.log(`Promise.any -> ${fastest}`);\n}\nmain();\n// Output (timings approximate):\n// limit 10: 503 ms, peak in flight 10, ok 96, failed 4\n// Promise.all rejected with \"partner 500 for id 25\", peak in flight 100\n// timeout after 20 ms\n// Promise.any -> replica-a",
+      "explanation": "A 100-item fan-out to a slow, flaky partner. With `limit(10)` plus `allSettled`, there were never more than 10 calls in flight, the run took ~500 ms (10 waves of 50 ms), and the 4 failures came back as data instead of aborting the batch. Unbounded `Promise.all` hit the partner with 100 calls at once and rejected on the first error, while the other 99 calls still ran to completion. `race` gives a deadline without cancelling anything. `any` returns the first success."
+    },
+    {
+      "type": "explanation",
+      "title": "Race Conditions in Single-Threaded Code",
+      "content": "No two callbacks run at the same time, so **synchronous** code between two `await`s is atomic. But **every `await` is a yield point**, and anything can happen to shared state before your function resumes. Classic bugs:\n- **Check-then-act across an await**: read the balance, `await`, write balance − amount. Two concurrent requests both see 100 and both withdraw 80. The same shape causes double-booking a seat, sending a welcome email twice, or two \"first\" orders getting the same coupon.\n- **Lost updates**: read-modify-write of a JSON column or a cached object. Whichever request writes last silently overwrites the other.\n- **Duplicate initialisation**: `if (!client) client = await connect()` called by 50 concurrent requests during startup opens 50 connections. Fix: memoize the **promise**, not the result (`clientPromise ??= connect()`).\n- **Cache stampede**: a hot key expires, and 1,000 concurrent requests all miss and all query the database. Fix: **single-flight** (share one in-flight promise per key), stale-while-revalidate, or a short lock in Redis.\n\n**Fixes, from local to global:**\n1. **In one process**: a per-key promise mutex or single-flight map. These are cheap, but **useless once you run 2+ processes or pods**, because each has its own memory.\n2. **In the database (the real fix)**: one atomic statement (`UPDATE ... SET balance = balance - $1 WHERE id = $2 AND balance >= $1`, then check the affected row count), **unique constraints** (let the DB reject the duplicate), `SELECT ... FOR UPDATE` inside a transaction, or **optimistic locking** with a `version` column. See the Transaction Isolation Levels chapter.\n3. **Across services**: **idempotency keys** for retried requests, and distributed locks (Redis `SET key value NX PX`) only with fencing tokens and an understanding of their failure modes."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant A as Request A\n  participant DB as Database\n  participant B as Request B\n  A->>DB: getBalance()\n  B->>DB: getBalance()\n  DB-->>A: 100\n  DB-->>B: 100\n  Note over A,B: both checks pass: 100 >= 80\n  A->>DB: setBalance(20)\n  B->>DB: setBalance(20)\n  Note over DB: 160 paid out, balance shows 20",
+      "caption": "Check-then-act across await. Both requests read the balance before either writes, so both pass the check. Code between two awaits is atomic, but the gap at each await is not."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Example",
+      "code": "const sleep = (ms) => new Promise((r) => setTimeout(r, ms));\n\n// A fake async \"database\": every call yields to the event loop, like a real query.\nconst db = {\n  balance: 100,\n  async getBalance() { await sleep(5); return this.balance; },\n  async setBalance(v) { await sleep(5); this.balance = v; },\n  // What a real DB gives you: UPDATE accounts SET balance = balance - $1\n  //                            WHERE id = $2 AND balance >= $1   (one atomic statement)\n  async debitIfEnough(amount) { await sleep(5); if (this.balance < amount) return false; this.balance -= amount; return true; },\n};\n\n// BUG: check-then-act across an await. Single-threaded does NOT mean atomic.\nasync function withdrawRacy(amount) {\n  const balance = await db.getBalance();      // 1. check ... (other requests run during this await)\n  if (balance < amount) return 'insufficient';\n  await db.setBalance(balance - amount);      // 2. ... then act on a stale value\n  return 'ok';\n}\n\n// FIX A (one process only): serialise per key with a promise-chain mutex.\nconst locks = new Map();\nfunction withLock(key, fn) {\n  const prev = locks.get(key) ?? Promise.resolve();\n  const run = prev.then(fn, fn);                 // start after the previous holder settles\n  const tail = run.catch(() => {});\n  locks.set(key, tail);\n  tail.then(() => { if (locks.get(key) === tail) locks.delete(key); }); // don't leak keys\n  return run;\n}\n\n// FIX B (works across processes and pods): make the database do the check and the write atomically.\nasync function withdrawAtomic(amount) {\n  return (await db.debitIfEnough(amount)) ? 'ok' : 'insufficient';\n}\n\nasync function main() {\n  db.balance = 100;\n  console.log('racy:  ', await Promise.all([withdrawRacy(80), withdrawRacy(80)]), 'balance', db.balance);\n\n  db.balance = 100;\n  console.log('locked:', await Promise.all([1, 2].map(() => withLock('acct-1', () => withdrawRacy(80)))), 'balance', db.balance);\n\n  db.balance = 100;\n  console.log('atomic:', await Promise.all([withdrawAtomic(80), withdrawAtomic(80)]), 'balance', db.balance);\n}\nmain();\n// Output:\n// racy:   [ 'ok', 'ok' ] balance 20         <- 160 withdrawn from 100, and the balance is wrong too\n// locked: [ 'ok', 'insufficient' ] balance 20\n// atomic: [ 'ok', 'insufficient' ] balance 20",
+      "explanation": "The racy version \"withdraws\" 160 from a balance of 100, and the stored balance ends up as 20, which is wrong as well. That is a lost update and an invariant violation together, with no threads involved. The promise-chain mutex fixes it inside one process. In an interview, immediately add that it breaks with two pods. The atomic conditional update fixes it everywhere, because the database serialises the check and the write. This is the answer interviewers want."
+    },
+    {
+      "type": "explanation",
+      "title": "Connection Pooling to Databases",
+      "content": "Opening a Postgres connection costs a TCP handshake, often TLS, authentication, and a **new backend process on the server** (several MB of RAM each). That is far too slow and heavy to do per request. A **pool** keeps N connections open and lends one to each query.\n\nKey facts for `pg` (node-postgres), and similar for mysql2, Prisma and Knex:\n- `new Pool({ max: 10 })`: **10 is the default** `max`. `pool.query()` checks a connection out and returns it automatically. With `pool.connect()` you **must** `client.release()` in a `finally`, or the pool leaks until every request hangs.\n- A **transaction must run on one client** (`BEGIN`, queries, `COMMIT` on the same checked-out connection). Running `BEGIN` through `pool.query` sends each statement to a random connection.\n- Set `connectionTimeoutMillis` (how long to wait for a free connection, so requests fail fast instead of hanging), `idleTimeoutMillis`, and a server-side `statement_timeout`.\n\n**Sizing is a fleet-level calculation**: total connections = pods × processes per pod × `max`. 30 pods × 10 = 300, but Postgres's default `max_connections` is 100, and each connection costs server memory. Because Node is single-threaded, a per-process pool of **5–20** is usually enough. A bigger pool just moves the queue into the database, where contention makes everything slower. When the fleet is large or autoscaled, put **PgBouncer** (transaction pooling) or a managed proxy (RDS Proxy) in front, and monitor pool wait time and checked-out counts.\n\nThe same applies to outgoing HTTP: a keep-alive connection pool per upstream (undici `Agent`, `http.Agent({ keepAlive: true, maxSockets })`) avoids a TCP and TLS handshake, and a `dns.lookup` on the threadpool, for every call."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  subgraph FLEET[\"30 pods × 1 process × pool max 10\"]\n    P1[\"pod 1 pool: 10\"]\n    P2[\"pod 2 pool: 10\"]\n    P3[\"... pod 30 pool: 10\"]\n  end\n  P1 --> BOUNCER[\"PgBouncer, transaction mode<br/>300 client connections\"]\n  P2 --> BOUNCER\n  P3 --> BOUNCER\n  BOUNCER --> PG[(\"Postgres<br/>~40 server connections<br/>max_connections 100\")]\n  P3 -.->|\"without a pooler:<br/>300 > 100, connections fail\"| PG",
+      "caption": "Connection math across a fleet. Each process has its own pool, so the database sees pods × processes × max. A pooler such as PgBouncer multiplexes many client connections onto a few server connections."
+    },
+    {
+      "type": "explanation",
+      "title": "Graceful Shutdown Basics",
+      "content": "Scaling out means processes are started and stopped all the time: deploys, autoscaling, node drains. Each stop must not drop in-flight requests. In Kubernetes the pod gets **SIGTERM**, and then SIGKILL after `terminationGracePeriodSeconds` (default **30 s**). The minimum handler:\n\n```js\nprocess.on('SIGTERM', async () => {\n  shuttingDown = true;                       // readiness probe now returns 503\n  const force = setTimeout(() => process.exit(1), 25_000).unref();\n  server.close(async () => {                 // stop accepting; runs after in-flight requests finish\n    await pool.end();                        // then close DB pools, queue consumers, etc.\n    clearTimeout(force);\n    process.exit(0);\n  });\n  server.closeIdleConnections();             // drop idle keep-alive sockets now (Node 18.2+)\n});\n```\n\nOrder matters: stop receiving new work (readiness, `server.close`, pause queue consumers), finish in-flight work, release resources, then exit before the force-kill. Many teams also add a short `preStop` sleep so the load balancer removes the pod before it stops accepting connections. For depth (draining long-lived connections, background jobs, `uncaughtException` handling, health-check design) see the Debugging Node.js in Production chapter."
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "content": "**Concurrency mistakes that reach production:**\n- Unbounded `Promise.all` over user-sized arrays. Always bound fan-out, and remember that `all` doesn't cancel the losers.\n- Spawning a `Worker` per request. Pool workers, and offload only real CPU work. Don't wrap `sharp`/`bcrypt`, which are already off-thread.\n- `exec()` with user input (command injection). Use `spawn`/`execFile` with an argument array.\n- In-memory locks, sessions or rate limits in a multi-pod deployment.\n- Check-then-act across `await` for money, stock or uniqueness. Use atomic SQL, constraints or optimistic locking.\n- A pool `max` chosen per process without multiplying by the fleet size. Postgres runs out of connections at deploy time, when old and new pods overlap.\n- `cluster` inside Kubernetes pods by default. Prefer one process per pod and scale replicas."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "**\"How does Node handle CPU-intensive tasks?\"** A mid-level answer: \"Use worker threads.\" A senior answer: first confirm it is CPU-bound (ELU, profile), then pick the tool: a worker pool (piscina) for JS CPU work, sized to the cores, with transfer for binary data and queue limits; a child process for external tools; a separate service or job queue when the work is heavy or slow enough that it shouldn't run in the request path at all. Mention that `sharp` and `bcrypt` already run off the main thread.\n\n**\"Worker threads vs cluster vs child_process?\"** Workers are threads in one process with separate heaps: cheap message passing, shared memory possible, and they parallelise CPU work. Cluster runs several processes sharing a port, which adds throughput and fault isolation per process. child_process runs any program with full isolation. In Kubernetes, prefer replicas over cluster.\n\n**\"You need to call a partner API for 50,000 users. How?\"** Bound concurrency to the partner's limit, add rate limiting, retries with backoff and jitter for idempotent calls, `allSettled`-style partial-failure handling, checkpointing so you can resume, and preferably run it as a background job, not in a request.\n\n**\"Can Node have race conditions? It's single-threaded.\"** Yes: at every `await`. Give check-then-act, lost updates or a cache stampede as examples, then fix it in-process (mutex, single-flight), and say why that is not enough with multiple pods. Then fix it at the DB level (atomic update, unique constraint, `FOR UPDATE`, optimistic version).\n\n**\"How do you size the DB pool?\"** Use the fleet-level multiplication against `max_connections`, small pools per process, pool wait-time metrics, and PgBouncer for large fleets.\n\n**\"Walk me through deploying a new version without dropping requests.\"** SIGTERM → readiness fails → `server.close` → drain → close pools → exit before the grace period ends, with a preStop delay."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Diagnose before you scale**: ELU ≈ 1 with one core pegged means CPU-bound (profile, offload, add processes). Low ELU with high latency means I/O-bound (pools, queries, downstream limits).",
+        "**CPU ceiling per process ≈ 1000 ms ÷ CPU-ms per request.** Async concurrency can't raise it, only more cores (processes or workers) can.",
+        "**`worker_threads`**: separate isolate, heap and loop per thread in one process. Startup costs tens of ms, so **pool them** (piscina). Message passing uses structured clone, `transferList` moves ArrayBuffers without copying, and SharedArrayBuffer needs `Atomics`.",
+        "**`child_process`**: `spawn` for streaming external tools, `execFile` for small outputs, `fork` for Node with IPC. **Never pass user input to `exec`**.",
+        "**Scale out with processes**: `cluster`/PM2 on VMs (round-robin across workers, restarts). In Kubernetes, **one process per pod** and replicas. Shared state goes to Redis or the DB.",
+        "**Bound every fan-out** with a limiter sized to the downstream. `Promise.all` is fail-fast but **doesn't cancel**. `allSettled` gives partial results, `race` sets deadlines, `any` takes the first success. Use AbortSignal for real cancellation.",
+        "**Every `await` is a yield point**: check-then-act and read-modify-write race even on one thread. In-process mutexes stop working at two pods. The real fixes are atomic SQL, unique constraints, `FOR UPDATE` and optimistic versions.",
+        "**DB pools**: `pg` default max 10. Total = pods × processes × max, which must stay under `max_connections` (Postgres default 100). Use small per-process pools, always release clients, and add PgBouncer for big fleets.",
+        "**Graceful shutdown**: on SIGTERM, fail readiness, `server.close()`, drain, close pools, and exit before the 30 s default grace period."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "A Node API spends 4 ms of CPU and 80 ms waiting on the database per request. Roughly what is the throughput ceiling of one process, regardless of concurrency?",
+      "type": "mcq",
+      "options": [
+        "About 12 requests/s",
+        "About 250 requests/s",
+        "About 12,000 requests/s",
+        "Unlimited, because the waiting is async"
+      ],
+      "correct": 1,
+      "explanation": "Only on-CPU time occupies the event loop: 1000 ms / 4 ms ≈ 250 requests/s. Waiting time overlaps across requests, but CPU time on one thread does not."
+    },
+    {
+      "id": "q2",
+      "question": "Which workload benefits most from moving into a worker_threads pool?",
+      "type": "mcq",
+      "options": [
+        "Calling three microservices in parallel",
+        "Resizing images with sharp",
+        "Generating large PDF reports with a pure-JavaScript library",
+        "Reading many small files with fs.promises"
+      ],
+      "correct": 2,
+      "explanation": "Pure-JS CPU work blocks the event loop, and workers run it in parallel. I/O calls gain nothing from workers. sharp and fs already run off the main thread (libvips threads and the libuv threadpool)."
+    },
+    {
+      "id": "q3",
+      "question": "What happens when you pass a large plain object to `worker.postMessage(obj)`?",
+      "type": "mcq",
+      "options": [
+        "The worker receives a reference to the same object",
+        "The object is copied with the structured clone algorithm, which costs time on both threads",
+        "It is moved and becomes unusable in the sender, like a transfer",
+        "It fails, because only strings can be posted"
+      ],
+      "correct": 1,
+      "explanation": "postMessage structured-clones the value. Only ArrayBuffers and MessagePorts in the transferList are moved without copying, and SharedArrayBuffer is shared."
+    },
+    {
+      "id": "q4",
+      "question": "Four worker threads each run `shared[0]++` one million times on a SharedArrayBuffer. Why is the final value below 4,000,000?",
+      "type": "mcq",
+      "options": [
+        "`++` is a non-atomic read-modify-write, so concurrent increments overwrite each other. Atomics.add fixes it",
+        "Workers cannot write to a SharedArrayBuffer",
+        "The structured clone copies the buffer per worker",
+        "V8 GC moves the buffer during the loop"
+      ],
+      "correct": 0,
+      "explanation": "Two threads read the same old value and both write old + 1, so updates are lost. Atomics.add performs the read-modify-write as one indivisible operation."
+    },
+    {
+      "id": "q5",
+      "question": "Your service runs on Kubernetes. What is usually the best way to use more CPU for an HTTP API?",
+      "type": "mcq",
+      "options": [
+        "Run the cluster module with 8 workers inside each pod",
+        "Raise UV_THREADPOOL_SIZE to 64",
+        "Spawn a worker thread per request",
+        "Run one Node process per pod and scale the number of replicas, with shared state in Redis or the DB"
+      ],
+      "correct": 3,
+      "explanation": "Kubernetes already provides restarts, load balancing, health checks and autoscaling. Cluster inside a pod hides crashes from probes and makes memory and CPU limits harder to reason about. The threadpool size doesn't run your JavaScript in parallel."
+    },
+    {
+      "id": "q6",
+      "question": "`await Promise.all(ids.map(callPartner))` rejects on the third call. What happens to the other calls?",
+      "type": "mcq",
+      "options": [
+        "They are cancelled automatically",
+        "Promise.all retries them",
+        "They are paused until you call .then again",
+        "They keep running, and their results or errors are ignored"
+      ],
+      "correct": 3,
+      "explanation": "Promises are not cancellable. Promise.all only stops waiting. Use an AbortSignal to really stop them, and a concurrency limiter so you don't start them all at once."
+    },
+    {
+      "id": "q7",
+      "question": "A handler does `const stock = await getStock(id); if (stock > 0) await setStock(id, stock - 1)`. With one Node process, can two concurrent requests oversell the last item?",
+      "type": "mcq",
+      "options": [
+        "No, Node is single-threaded, so the handler is atomic",
+        "Only with worker_threads enabled",
+        "Yes, because both requests can read stock = 1 before either writes, since each await yields to other requests",
+        "Only if the database is replicated"
+      ],
+      "correct": 2,
+      "explanation": "Code between awaits is atomic, but the check and the write are separated by an await. Fix it with one atomic conditional UPDATE (WHERE stock > 0) or a transaction with row locks. An in-process mutex only works for a single process."
+    },
+    {
+      "id": "q8",
+      "question": "40 pods each run one Node process with a pg Pool of max 10. Postgres has max_connections = 200. What happens during a rolling deploy?",
+      "type": "mcq",
+      "options": [
+        "Connection errors are likely: 400 potential connections exceed 200, and it gets worse while old and new pods overlap",
+        "Nothing, because pools open connections lazily and never reach max",
+        "The pg driver automatically divides max by the pod count",
+        "Postgres queues extra connections without errors"
+      ],
+      "correct": 0,
+      "explanation": "Total connections = pods × processes × max. Shrink per-process pools, put PgBouncer in front, or raise the server limit with care, and alert on pool wait time."
+    },
+    {
+      "id": "q9",
+      "question": "Why is `exec('ffmpeg -i ' + req.query.file + ' out.mp4')` dangerous, and what should you use instead?",
+      "type": "mcq",
+      "options": [
+        "It is slow. Use fork()",
+        "It blocks the event loop. Use execSync()",
+        "It buffers output. Use exec with a bigger maxBuffer",
+        "It runs through a shell, so crafted input can inject commands. Use spawn/execFile with an argument array"
+      ],
+      "correct": 3,
+      "explanation": "exec passes the string to /bin/sh, so characters like ; or $( ) in user input run extra commands. spawn and execFile pass arguments directly, without a shell, and spawn also streams large output."
+    },
+    {
+      "id": "q10",
+      "question": "On SIGTERM, what should a Node HTTP server do first?",
+      "type": "mcq",
+      "options": [
+        "Call process.exit(0) immediately",
+        "Close the database pool, then stop the server",
+        "Stop accepting new work (fail readiness, server.close()), let in-flight requests finish, then close pools and exit before the grace period ends",
+        "Ignore it, because Kubernetes sends SIGKILL anyway"
+      ],
+      "correct": 2,
+      "explanation": "Draining before releasing resources prevents dropped requests and errors from queries that would run on a closed pool. A force-exit timer below terminationGracePeriodSeconds guarantees a clean exit."
+    }
+  ]
+}

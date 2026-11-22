@@ -1,0 +1,247 @@
+{
+  "sourceHash": "1bdfb6576d88",
+  "title": "Thiết kế: Lưu trữ & đồng bộ file (File Storage & Sync)",
+  "tagline": "Thiết kế Dropbox hay Google Drive từ đầu đến cuối: chunking và dedup, metadata tách khỏi blob storage, upload resumable, giao thức sync bằng journal và cursor, xử lý conflict, version và chia sẻ.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "\"Thiết kế Dropbox\" là một trong những câu system design phổ biến nhất ở level senior, vì nhìn qua nó chỉ là CRUD trên file, nhưng thật ra là ba bài toán khó chồng lên nhau: chuyển **dữ liệu nhị phân lớn** một cách tin cậy qua mạng chập chờn, giữ **metadata** nhất quán mạnh trong khi hàng triệu thiết bị cùng sửa, và báo cho mọi thiết bị biết **cái gì đã thay đổi** mà không bắt chúng poll server đến kiệt sức.\n\nNước đi then chốt — thứ phân biệt câu trả lời mạnh với câu trả lời yếu — là **cắt file thành các block và tách hệ thống thành hai mặt phẳng**. *Data plane* lưu các block bất biến, đánh địa chỉ theo nội dung (content-addressed), trong một object store như S3. *Control plane* lưu metadata nhỏ, thay đổi được, trong một relational database đã shard: path nào ứng với danh sách block hash nào theo thứ tự, ở revision nào, ai được thấy. Gần như mọi tính năng khác đều suy ra từ cách tách này: dedup (cùng hash thì lưu một lần), delta sync (chỉ upload block mà server chưa có), versioning (một revision cũ chỉ là một danh sách block cũ) và restore rẻ.\n\nChương này đi theo khung interview của chương System Design Interview Framework — requirements, estimation, API, data model, high-level design, deep dive, bottleneck — cho một dịch vụ kiểu Dropbox/Google Drive. Các deep dive gồm: chunking cố định so với content-defined chunking, dedup và cái bẫy quyền riêng tư của nó, upload qua presigned URL và resumable upload, giao thức sync bằng journal + cursor, xử lý conflict, versioning, thông báo thay đổi, chia sẻ, và hóa đơn bandwidth/storage. Co-editing thời gian thực trong tài liệu (kiểu Google Docs với OT/CRDT) là một bài toán khác và nằm ngoài phạm vi."
+    },
+    {
+      "type": "diagram",
+      "caption": "Cách tách hai mặt phẳng mà mọi câu trả lời tốt đều bắt đầu từ đó: metadata nhỏ, thay đổi được nằm trong database đã shard; block lớn, bất biến nằm trong object store; và một kênh thông báo chỉ nói \"có gì đó vừa đổi\"."
+    },
+    {
+      "type": "analogy",
+      "title": "Thư viện và tủ phiếu mục lục",
+      "content": "Hãy hình dung một thư viện khổng lồ, nơi mỗi cuốn sách đã bị cắt thành các chương được đánh số, và mỗi chương được xếp lên kệ theo dấu vân tay (fingerprint) của nội dung. Nếu hai cuốn sách có chung một chương, kệ chỉ giữ một bản. **Tủ phiếu mục lục** là thứ duy nhất biết rằng \"Báo cáo năm v3\" gồm các chương #9f86, #a1c2 và #77de theo đúng thứ tự đó.\n\nSửa một cuốn sách nghĩa là viết một chương mới, xếp nó lên kệ, rồi thay một tấm phiếu. Khôi phục bản của tuần trước nghĩa là lấy lại tấm phiếu của tuần trước — các chương vẫn còn trên kệ. Thủ thư ở quầy giữ một **cuốn sổ ghi chép** mọi thay đổi phiếu, đánh số 1, 2, 3…; một độc giả đi vắng lâu chỉ cần nói \"lần cuối tôi thấy mục 1.000\" là nhận được từ mục 1.001 trở đi.\n\nĐó là toàn bộ thiết kế: kệ = blob store, tủ phiếu = metadata DB, sổ ghi chép = change journal, \"lần cuối tôi thấy 1.000\" = sync cursor."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 1 — Requirements",
+      "content": "**Chức năng (chốt những điều này trước):**\n- Upload, download, đổi tên, di chuyển, xóa file và thư mục; file có thể tới hàng chục GB.\n- **Sync**: thay đổi trên một thiết bị tự động xuất hiện trên các thiết bị khác của user, kể cả khi chúng online trở lại sau một thời gian.\n- **Sửa offline** rồi gộp lại; có hành vi được định nghĩa rõ khi hai thiết bị sửa cùng một file.\n- **Lịch sử version** (ví dụ 30 ngày, lâu hơn với gói trả phí) và khôi phục file đã xóa.\n- **Chia sẻ**: chia sẻ thư mục với user khác (viewer/editor), hoặc một link có hạn dùng.\n\n**Phi chức năng:**\n- **Durability trên hết** — mất hoặc làm hỏng file của user là lỗi duy nhất không thể tha thứ. Object store như S3 được thiết kế cho durability 99.999999999% (11 số 9); metadata của bạn cũng phải cẩn thận tương xứng.\n- **Nhất quán mạnh cho metadata trong mỗi namespace**: hai thiết bị không bao giờ được bất đồng lâu về revision hiện tại, và một commit không bao giờ được trỏ tới block không tồn tại.\n- **Độ trễ sync** vài giây cho thay đổi nhỏ; tiết kiệm bandwidth (không upload lại file 2 GB chỉ vì một byte thay đổi).\n- Availability: đọc và sync phải chịu được việc mất một zone; ghi tạm thời không được còn hơn mất dữ liệu.\n\n**Ngoài phạm vi (nói rõ ra):** co-editing thời gian thực bên trong tài liệu, full-text search, preview/thumbnail (nhắc tới như các async worker), và bản thân driver file system trên desktop."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 2 — Estimation",
+      "content": "Giả sử **500M user đăng ký, 100M DAU**, trung bình mỗi user lưu **10 GB** (đa số user lưu ít hơn nhiều so với quota).\n- **Storage logic**: 500M × 10 GB = **5 EB**. Dedup giữa các user và nén thường tiết kiệm được một phần đáng kể, nhưng hãy lên kế hoạch cho quy mô exabyte. Riêng con số này đã cho thấy blob store phải là một object store (hoặc tự xây — Dropbox chuyển phần lớn dữ liệu khỏi S3 sang hệ thống Magic Pocket của riêng họ vào khoảng 2016 vì chi phí).\n- **Tốc độ ghi**: 100M DAU × 4 thay đổi file/ngày = 400M commit/ngày ≈ **4,600 commit/s** trung bình (1 ngày ≈ 86,400 s). Lên kế hoạch cho khoảng 3× lúc cao điểm (giờ làm việc ở nhiều múi giờ): ~14k/s.\n- **Ingress**: nếu mỗi thay đổi trung bình upload 1 MB block *mới* sau dedup và delta, 400M × 1 MB = 400 TB/ngày ≈ **37 Gbps** liên tục. Không có delta sync (upload lại toàn bộ file, giả sử trung bình 10 MB) thì sẽ là 370 Gbps — đó là lý do chunking không phải tối ưu hóa, nó chính là thiết kế.\n- **Metadata**: 500M user × 2,000 file = 10^12 dòng file. Với ~300 byte mỗi dòng là **~300 TB** metadata, chưa tính index và lịch sử. Quá lớn cho một database: shard theo namespace.\n- **Block index**: 5 EB ÷ block 4 MB ≈ 1.25 × 10^12 block; ~64 byte mỗi entry (SHA-256 32 byte + vị trí) là ~80 TB — cũng shard, theo hash.\n- **Kết nối notification**: nếu 50M thiết bị giữ một long poll hoặc WebSocket mở, và một server giữ thoải mái ~100k–500k kết nối rảnh, bạn cần **100–500 notification server**.\n\nTỉ lệ đọc/ghi cân bằng hơn so với social feed: mỗi lần ghi kéo theo lượt đọc trên N thiết bị khác. Traffic nặng là **byte**, không phải số request."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 3–4 — API và Data Model",
+      "content": "**API.** Client không bao giờ stream byte của file đi qua application server. Metadata API phát **presigned URL**; byte đi thẳng tới object store.\n\n- `POST /v1/uploads` `{ path, size, block_hashes: [...] }` → `{ upload_id, missing: [hash...], urls: { hash: presignedPutUrl } }`. Server chỉ trả về các block nó chưa có — dedup diễn ra *trước* khi có byte nào di chuyển.\n- `PUT <presigned URL>` — client upload từng block còn thiếu thẳng lên object store, song song, retry từng block riêng.\n- `POST /v1/commit` `{ upload_id, path, parent_rev, block_hashes }` → `200 { rev, journal_id }`, hoặc `409 { current_rev }` khi có conflict, hoặc `400 { missing }` nếu có block chưa tới nơi.\n- `GET /v1/delta?cursor=...` → `{ entries: [...], cursor, has_more }` — mọi thay đổi sau cursor.\n- `GET /v1/longpoll?cursor=...&timeout=90` → `{ changes: true|false, backoff? }` — chỉ là chuông cửa, không bao giờ chứa dữ liệu.\n- `GET /v1/files/{id}?rev=...` → block list + presigned GET URL; `GET /v1/files/{id}/revisions`; `POST /v1/files/{id}/restore { rev }`.\n- `POST /v1/shares` `{ folder_id, user_or_email, role }`, `POST /v1/links` `{ file_id, expires_at }`.\n\nNhắc tới tính idempotent: `commit` mang theo `upload_id`, nên một commit được retry sau timeout sẽ trả về đúng `rev` cũ thay vì tạo revision thứ hai.\n\n**Data model.** Hai kho với hình dạng rất khác nhau:\n\n**Object store (block).** Key = `hex(SHA-256(block))`, value = byte (đã nén, mã hóa at rest). Block là **bất biến**: một key được ghi một lần và không bao giờ đổi, nên cache, replication và phân phối qua CDN trở nên đơn giản.\n\n**Metadata DB (relational, shard theo `ns_id`).** Một *namespace* là thư mục gốc của một user hoặc một thư mục được chia sẻ; mọi path bên trong nó nằm trên cùng một shard, nên một commit là transaction trên một shard duy nhất.\n- `namespaces(ns_id, latest_journal)` — counter của từng namespace.\n- `file_journal(ns_id, journal_id, path, rev, blocklist, is_deleted, committed_at)` — log **chỉ append** của mọi thay đổi; primary key `(ns_id, journal_id)`. Sync cursor trỏ vào đây; lịch sử version cũng đọc từ đây.\n- `files(ns_id, path, rev, journal_id)` — trạng thái mới nhất của mỗi path (thứ mà listing thư mục và kiểm tra conflict đọc).\n- `blocks(hash, size, storage_key)` — block index, shard theo hash, tách khỏi các shard namespace.\n- `mounts(user_id, ns_id, mount_path, role)` — namespace nào xuất hiện ở đâu trong cây thư mục của mỗi user (đây là cách chia sẻ hoạt động).\n\nTại sao relational mà không phải key-value store? Commit cần atomic trên nhiều dòng (tăng counter, compare-and-set revision, append journal) và listing cần range scan theo tiền tố path. Dropbox đã chạy phần này trên MySQL shard nhiều năm. Một wide-column store cũng dùng được, nhưng bạn sẽ phải tự dựng lại các transaction đó."
+    },
+    {
+      "type": "diagram",
+      "caption": "High-level design. Byte đi đường ngắn (client ↔ object store); metadata đi đường nhất quán (client ↔ metadata service ↔ DB đã shard). Mọi thứ chậm đều chạy bất đồng bộ."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 5 — Đi qua high-level design",
+      "content": "**Đường upload.** File watcher của client phát hiện thay đổi, chờ một chút cho việc ghi file xong hẳn (editor thường ghi một file nhiều lần), cắt file thành block và hash từng block. Nó gọi `POST /uploads` với danh sách hash. Metadata service kiểm tra block index và chỉ trả presigned PUT URL cho các block còn thiếu. Client upload chúng song song thẳng lên object store, rồi gọi `commit` với parent revision mà nó bắt đầu sửa.\n\n**Commit.** Trong một transaction trên shard của namespace: compare-and-set revision, xác minh mọi block được tham chiếu đều tồn tại, tăng journal counter của namespace, append một dòng journal, cập nhật dòng `files`. Commit là thời điểm **duy nhất** version mới trở nên thấy được, nên một upload dở dang không bao giờ bị nhìn thấy.\n\n**Fan-out.** Dòng journal mới được publish (từ change stream của database hoặc một transactional outbox) lên event bus. Notification service tra xem thiết bị nào đang subscribe namespace đó và đánh thức long poll của chúng. Mỗi thiết bị được đánh thức gọi `GET /delta` với cursor của nó, nhận các entry mới, chỉ tải các block nó còn thiếu và dựng lại file ở local.\n\n**Việc phụ bất đồng bộ** — thumbnail, quét virus, index cho search, và garbage collection các block không còn được tham chiếu — bám vào cùng event stream đó và không bao giờ chặn một commit."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 1 — Chunking: cố định hay content-defined",
+      "content": "Cắt file thành block mang lại truyền song song và resume được, dedup, và delta sync. Cắt *như thế nào* mới là điều quan trọng.\n\n**Fixed-size chunking** cắt mỗi N byte (Dropbox dùng block 4 MB). Nó đơn giản, nhanh, và hoạt động hoàn hảo khi chỉnh sửa ghi đè byte tại chỗ (database, VM image, phần lớn định dạng nhị phân). Nhưng **chèn một byte vào đầu** file thì mọi ranh giới phía sau đều lệch đi một: mọi block hash đổi và bạn upload lại cả file.\n\n**Content-defined chunking (CDC)** cắt tại chỗ mà một *rolling hash* trên vài chục byte gần nhất khớp một mẫu (ví dụ 13 bit thấp đều bằng 0 → trung bình cứ khoảng 8 KB cắt một lần). Vì ranh giới phụ thuộc vào nội dung chứ không vào offset, một lần chèn chỉ thay đổi chunk mà nó rơi vào; ranh giới kế tiếp được tìm thấy ở đúng nội dung như trước và mọi thứ sau đó hash y hệt. Rabin fingerprint là rolling hash kinh điển (công cụ backup restic dùng nó); **Gear hashing / FastCDC** là biến thể mới hơn, nhanh hơn nhiều, dựa trên cùng ý tưởng.\n\nCác núm vặn thực tế: đặt kích thước chunk **tối thiểu và tối đa** (để dữ liệu bệnh lý không tạo ra chunk 1 byte hay 1 GB), và chọn kích thước trung bình cân bằng giữa tỉ lệ dedup và chi phí metadata — chunk nhỏ dedup tốt hơn nhưng nhân số dòng index và chi phí mỗi request. Với dịch vụ sync, chunk khoảng 1–8 MB là điển hình; hệ thống backup dedup giữa các snapshot thường chọn nhỏ hơn.\n\nTrong interview: bắt đầu với block cố định 4 MB (đơn giản, đủ tốt), rồi nói \"nếu việc chèn vào file lớn là phổ biến, chuyển sang content-defined chunking\" và giải thích vì sao. Câu đó là một tín hiệu senior."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Chạy bằng Node 23+ (`node cdc.ts` tự bỏ type). Chèn 10 byte vào đầu một file 1 MB làm hỏng **mọi** chunk kích thước cố định, vì mọi ranh giới đều lệch. Với content-defined chunking chỉ chunk đầu tiên thay đổi: sau điểm cắt theo nội dung kế tiếp, chunker lại khớp nhịp với bản gốc, nên 89 trên 90 chunk hash đã có trên server và chỉ một chunk phải upload. Hai chốt `MIN`/`MAX` giữ kích thước chunk trong giới hạn với input bệnh lý (ví dụ file toàn số 0, nơi mask có thể không bao giờ khớp).",
+      "label": "Gear-hash CDC so với chunk cố định"
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 2 — Dedup bằng hash và những cái bẫy",
+      "content": "Khi block được đặt tên theo `SHA-256(content)`, dedup chỉ là một phép tra cứu: nếu block index đã có hash đó thì bỏ qua upload. **Trong phạm vi một user**, nó tiết kiệm việc upload lại file bị di chuyển hoặc sao chép. **Giữa các user**, nó tiết kiệm nhiều hơn nữa (cùng một file cài đặt, PDF hay ảnh được hàng triệu người lưu) — và mở ra một lỗ hổng.\n\n**Bẫy dùng hash làm bằng chứng.** Nếu server chấp nhận \"tôi có block với hash X\" như bằng chứng sở hữu, bất kỳ ai biết hash là có thể nhận file và tải nó về. Dropbox gặp đúng chuyện này năm 2011 (công cụ \"Dropship\" chia sẻ file bằng danh sách hash). Nó còn rò rỉ thông tin: câu trả lời nhanh kiểu \"đã có rồi\" cho attacker biết liệu *có ai đó* đã lưu một file cụ thể hay chưa. Cách giảm thiểu: chỉ dedup trong một user hoặc một team; hoặc với dedup giữa các user, vẫn yêu cầu client upload (hoặc chứng minh sở hữu bằng một thử thách trên các đoạn byte ngẫu nhiên) trước khi gắn block vào tài khoản của họ, và giữ thời gian phản hồi như nhau trong mọi trường hợp.\n\n**Mã hóa ảnh hưởng tới dedup.** Nếu block của mỗi user được mã hóa bằng key riêng của họ, cùng một plaintext cho ra ciphertext khác nhau và dedup giữa các user là không thể. Các sản phẩm mã hóa end-to-end chấp nhận cái giá đó; các dịch vụ sync phổ thông mã hóa at rest bằng key do dịch vụ quản lý và dedup ở tầng dưới.\n\n**Garbage collection.** Một block chỉ được xóa khi không còn revision nào của bất kỳ file nào trong bất kỳ namespace nào tham chiếu tới nó — kể cả các version còn trong thời hạn retention. Reference count theo từng block nhìn thì đơn giản nhưng sẽ lệch dần khi có retry và lỗi cục bộ (mất một lần giảm thì rò rỉ storage, giảm hai lần thì **mất dữ liệu**). Mẫu an toàn hơn là **mark-and-sweep**: định kỳ quét các block list còn sống, đánh dấu hash được tham chiếu, và chỉ xóa block không được đánh dấu sau một khoảng grace period dài hơn mọi upload đang dở (để block đã upload nhưng chưa commit không bị quét mất). Mất storage là vấn đề chi phí; xóa một block còn sống là một sự cố."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 3 — Presigned, multipart và resumable upload",
+      "content": "**Không bao giờ proxy byte qua app server.** Presigned URL là một URL tới object store chứa bucket, key, method, thời hạn và một chữ ký được tính từ credential của dịch vụ. Client có thể `PUT` đúng key đó cho tới khi URL hết hạn, và không gì khác. Metadata service stateless của bạn vẫn nhỏ gọn, còn front end khổng lồ của object store gánh bandwidth. Trên S3, presigned URL dùng SigV4 có hiệu lực tối đa 7 ngày; với upload, vài phút đến một giờ là lựa chọn hợp lý. Giới hạn mỗi URL vào một key content-addressed, để một URL bị lộ chỉ có thể ghi đúng những byte có hash bằng tên đó (server nên xác minh hash sau khi upload, hoặc cho client gửi một checksum header mà store bắt buộc kiểm tra).\n\n**Object đơn lẻ kích thước lớn.** Nếu bạn lưu cả file thay vì block (phổ biến trong thiết kế \"file hosting\" đơn giản hơn), dùng **multipart upload**: part trên S3 từ 5 MiB tới 5 GiB, tối đa 10,000 part mỗi upload, các part upload song song và retry riêng được. Một lệnh PUT đơn bị giới hạn 5 GB; từ tháng 12/2025, kích thước object tối đa trên S3 là 50 TB. Cấu hình một lifecycle rule để hủy các multipart upload dang dở, nếu không các part mồ côi sẽ âm thầm cộng dồn chi phí.\n\n**Resumable upload** rất quan trọng trên mobile. Với upload theo block, bạn được resume miễn phí: sau khi crash, client hỏi lại `POST /uploads` và danh sách `missing` co lại chỉ còn những gì chưa tới. Với giao thức upload cả file, các cơ chế resumable (resumable upload của Google Cloud Storage, giao thức mở **tus**) cấp một upload session URL; client hỏi \"anh có bao nhiêu byte rồi?\" và tiếp tục từ offset đó.\n\n**Chỉ commit sau khi mọi block đã durable.** Bước commit metadata kiểm tra lại rằng mọi hash đều tồn tại. Thứ tự này — dữ liệu trước, con trỏ metadata sau — là điều làm cho việc crash ở bất kỳ thời điểm nào cũng an toàn: trường hợp xấu nhất là một block mồ côi mà GC sẽ dọn sau, không bao giờ là một file trỏ tới dữ liệu không tồn tại."
+    },
+    {
+      "type": "diagram",
+      "caption": "Upload và commit. Dedup diễn ra trước khi byte di chuyển; commit metadata là bước atomic duy nhất làm revision mới hiện ra, và nó chỉ xảy ra sau khi mọi block đã được lưu."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 4 — Giao thức sync: journal, cursor và chuông cửa",
+      "content": "Câu hỏi \"làm sao laptop của tôi biết cái gì đã đổi trong ba ngày nó ngủ?\" chỉ có một câu trả lời vững chắc: **một change journal có thứ tự theo từng namespace cộng với một cursor do client giữ.**\n\n- Mỗi commit append một dòng có `journal_id` tăng đơn điệu *trong namespace của nó*. Counter theo từng namespace (không phải counter toàn cục) giữ commit trên một shard và tránh nút thắt của một sequencer toàn cục.\n- Cursor của một thiết bị về bản chất là `{ns_id: last_journal_id}` cho từng namespace nó mount, được mã hóa thành một chuỗi opaque để sau này bạn đổi định dạng được.\n- `GET /delta?cursor=` trả về các entry có `journal_id > cursor` theo thứ tự, mỗi lần một trang, kèm cursor mới. Client áp dụng từng entry, **rồi mới** lưu cursor mới. Nếu crash ở giữa, nó phát lại vài entry — nên việc áp dụng một entry phải **idempotent** (so sánh `rev` của entry với bản local và bỏ qua nếu đã áp dụng).\n- Khi bắt kịp, chỉ entry **mới nhất** của mỗi path là quan trọng. Nếu thiết bị tụt lại quá xa, server có thể nén lại: trả về trạng thái hiện tại của các path đã đổi thay vì mọi revision trung gian. Nếu cursor cũ hơn thời hạn retention của journal, trả về `reset` và client làm một listing đầy đủ rồi hash lại.\n\nTại sao không dùng timestamp? Đồng hồ trên các server lệch nhau, nhiều commit trùng cùng một millisecond, và \"đưa tôi mọi thứ sau 10:00:00.123\" hoặc bỏ sót hoặc nhân đôi dòng. Một sequence number theo shard không có vấn đề nào trong số đó.\n\n**Notification là chuông cửa, không phải hộp thư.** Kênh thông báo chỉ nói \"namespace 42 đã đổi\". Sau đó client tự kéo delta bằng cursor của nó. Cách này giữ notification nhỏ xíu, cho phép bạn thoải mái bỏ hoặc gộp chúng (lỡ một tiếng chuông thì lần kéo tiếp theo hoặc một lượt poll an toàn định kỳ sẽ bù lại), và chỉ giữ một nguồn sự thật duy nhất: journal. API công khai của Dropbox cung cấp đúng cặp này: `list_folder/continue` cho delta và `list_folder/longpoll` cho chuông cửa.\n\n**Truyền tiếng chuông** — các lựa chọn, từ đơn giản nhất tới mạnh nhất:\n- **Short polling** mỗi 30–60 s: dễ làm, nhưng 50M thiết bị × 1 request/phút ≈ 830k request/s mà hầu như luôn trả về rỗng, và độ trễ sync tới một phút.\n- **Long polling**: client gửi một request mà server giữ mở cho tới khi có gì đó đổi trong các namespace đã subscribe hoặc hết timeout (30–90 s). Chạy xuyên qua mọi proxy và firewall, dễ load-balance, và khi kết nối lại client đã có sẵn cursor. Desktop client của Dropbox đã dùng mô hình này từ lâu.\n- **WebSocket / SSE**: một kết nối lâu dài với push hai chiều; chi phí mỗi event thấp hơn, nhưng bạn phải quản lý trạng thái kết nối, heartbeat và sticky routing.\n- **Mobile push (APNs / FCM)**: điện thoại không giữ socket mở ở background được, nên gửi một silent push (\"namespace đã đổi\") và để app kéo delta khi nó thức dậy.\n\n**Định tuyến thay đổi tới đúng kết nối**: notification service giữ một map trong bộ nhớ `ns_id → set of connections` trên mỗi node và cho node đó subscribe các namespace nó đang giữ (qua một lớp pub/sub như Redis pub/sub, hoặc các partition của event bus). Một commit vào namespace 42 publish một event nhỏ; chỉ những node đang giữ subscriber của 42 mới nhận được.\n\n**Thundering herd**: sau khi tầng notification restart, hàng triệu client kết nối lại và kéo delta cùng lúc. Thêm jitter cho độ trễ kết nối lại, cho server gửi giá trị `backoff` khi quá tải, và giữ endpoint delta thật rẻ (range scan trên primary key)."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "Mỗi namespace chạy hai vòng lặp. Vòng kéo là trái tim của sync: nó chỉ lưu cursor sau khi đã áp dụng các entry, nên crash sẽ gây phát lại, và phát lại là vô hại vì việc áp dụng một entry là idempotent. Vòng đẩy không bao giờ gửi byte mà server đã có và không bao giờ ghi đè revision mới hơn của người khác: một `409` từ compare-and-set biến thành một conflicted copy thay vì âm thầm mất dữ liệu. `api`, `localDb` và các helper đại diện cho tầng HTTP và SQLite của client.",
+      "label": "Vòng lặp sync của client (concept)"
+    },
+    {
+      "type": "code_example",
+      "explanation": "Commit là transaction trên một shard vì mọi thứ đều có key theo `ns_id`. Câu `UPDATE … WHERE rev = 7` là một compare-and-set lạc quan (optimistic): nếu thiết bị khác đã commit rev 8 trước, không dòng nào đổi và server trả `409`. Row lock trên `namespaces` cấp journal id theo đúng thứ tự commit, nên cursor không bao giờ bỏ sót một dòng commit sau nhưng mang id nhỏ hơn. Câu query delta là range scan trên primary key — rẻ dù bảng có lớn đến đâu. Trong production, bước kiểm tra block tồn tại đọc block index (một shard khác), điều này an toàn vì block là bất biến và chỉ bị garbage collect sau một grace period.",
+      "label": "Schema metadata, commit và delta (PostgreSQL)"
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 5 — Conflict, sửa offline và versioning",
+      "content": "**Phát hiện conflict** rất dễ với CAS trên revision ở trên: một commit mang theo `parent_rev`; nếu revision hiện tại trên server khác đi, nghĩa là ai đó đã tới trước. **Giải quyết** nó là một quyết định sản phẩm, và bạn nên nêu tên các lựa chọn:\n- **Last-writer-wins** — đơn giản nhất, và âm thầm phá hủy công sức của một người. Chấp nhận được cho metadata kiểu \"lần mở gần nhất\", không chấp nhận được cho nội dung file.\n- **Conflicted copy** (lựa chọn của Dropbox) — giữ bản trên server tại path đó và lưu bản thua thành `plan (Duy's conflicted copy 2026-11-22).md`. Không mất dữ liệu; con người tự gộp.\n- **Merge tự động** — three-way merge cho các định dạng dạng text, dùng tổ tiên chung (chính là `parent_rev`), quay về conflicted copy khi các đoạn sửa chồng lên nhau.\n- **Co-editing thời gian thực** (operational transform hoặc CRDT) — chỉ dành cho trình soạn thảo sở hữu định dạng file. Nằm ngoài phạm vi của một dịch vụ sync file tổng quát.\n\n**Các tình huống khó** mà interviewer thích hỏi: sửa trên thiết bị A trong khi thiết bị B xóa file (câu trả lời thường gặp: bản sửa thắng và file được hồi sinh — xóa công sức chưa sync của ai đó còn tệ hơn); đổi tên và sửa cùng lúc (theo dõi file bằng `file_id` ổn định chứ không bằng path, để đổi tên chỉ là thay đổi metadata và bản sửa vẫn áp dụng được); một thư mục bị di chuyển khi thiết bị đang offline (di chuyển cũng là entry trong journal, áp dụng theo thứ tự).\n\n**Versioning** gần như miễn phí với block content-addressed: mỗi dòng journal *chính là* một version — một block list. Khôi phục rev 5 nghĩa là commit một rev mới có block list bằng của rev 5; không byte nào bị sao chép. Retention (ví dụ 30 hoặc 180 ngày) được áp bằng cách cắt bớt lịch sử journal, sau đó GC có thể thu hồi các block mà không version nào còn lại tham chiếu. File bị xóa chỉ là entry journal với `is_deleted = true`, đó là lý do \"khôi phục file đã xóa\" hoạt động được."
+    },
+    {
+      "type": "diagram",
+      "caption": "Vòng đời của một file trên client. Cách duy nhất để từ \"uploading\" về \"synced\" là một commit compare-and-set thành công; thua cuộc đua thì sang \"conflict\", và trạng thái đó không bao giờ bỏ phiên bản nào."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 6 — Chia sẻ và phân quyền",
+      "content": "Mô hình hóa một thư mục chia sẻ thành **namespace riêng của nó**, được *mount* vào cây thư mục của từng thành viên (`mounts(user_id, ns_id, mount_path, role)`). Những hệ quả bạn nên nêu:\n- Kiểm tra quyền diễn ra một lần ở ranh giới namespace: \"user này có mount của `ns_id` với role ≥ editor không?\" — không phải theo từng file.\n- Một commit bên trong thư mục chia sẻ append vào journal của namespace chia sẻ đó, và mọi thiết bị của thành viên có mount nó đều được thông báo. Cursor của mỗi thiết bị giữ một vị trí cho mỗi namespace đã mount.\n- Di chuyển một file **giữa** các namespace (từ thư mục gốc riêng vào một thư mục team) là thao tác cross-shard: hãy làm nó như copy-vào-đích (chỉ block list, không byte nào) cộng xóa-khỏi-nguồn, với một move id idempotent, thay vì một distributed transaction.\n- **Link**: share link là một token ngẫu nhiên, không đoán được (128 bit), ánh xạ tới `(file_id or ns_id, role, expires_at, password_hash?)`. Download qua link nhận **presigned GET URL thời hạn ngắn** (vài phút), nên thu hồi link có hiệu lực nhanh, và token sống lâu không bao giờ chạm tới object store.\n- **Thu hồi quyền** gỡ mount; lần gọi delta tiếp theo của thiết bị trả về một entry \"namespace unmounted\" và client xóa bản local.\n\nThư mục team lớn là điểm nóng: một namespace có 50,000 thành viên biến một commit thành 50,000 notification. Gộp notification theo namespace (tối đa một tiếng chuông mỗi thiết bị mỗi giây) và để thiết bị tự kéo."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 7 — Bandwidth và chi phí",
+      "content": "Ở quy mô exabyte, kiến trúc được quyết định bởi hóa đơn:\n- **Truyền ít hơn**: delta sync theo block, dedup trước khi upload, nén các block nén được (bỏ qua định dạng đã nén như JPEG và ZIP), và **LAN sync** (các thiết bị cùng mạng lấy block của nhau — Dropbox ra mắt tính năng này để tiết kiệm cả egress của họ lẫn đường internet của khách hàng).\n- **Lưu ít hơn trên mỗi byte**: replicate mỗi block 3× tốn 200% overhead; **erasure coding** (ví dụ 6 mảnh dữ liệu + 3 mảnh parity) chịu được mất vài mảnh với overhead ~50%. Object store làm điều này bên trong; nếu tự xây storage, đây là đòn bẩy chính.\n- **Phân tầng theo tuổi**: phần lớn block hiếm khi được đọc sau vài tuần. Lifecycle rule chuyển block nguội sang tầng infrequent-access hoặc archive (lưu rẻ hơn, lấy ra đắt hơn và chậm hơn). Các version cũ là ứng viên hoàn hảo.\n- **Egress thường là dòng chi phí đắt**: cloud provider tính tiền dữ liệu đi ra khỏi mạng của họ, nên download, traffic qua share link và file công khai bị lan truyền mạnh đáng có một CDN đứng trước các URL block bất biến (key bất biến cache hoàn hảo).\n- **File nhỏ** có chi phí cố định cho mỗi object (request, metadata). Gói nhiều block tí hon vào các object chứa lớn hơn ở tầng storage và giữ một index offset.\n\nHãy làm cho điểm chi phí trở nên cụ thể trong interview: \"5 EB ở tầng object storage standard với giá niêm yết khoảng $20 mỗi TB mỗi tháng sẽ vào khoảng $100M một tháng trước chiết khấu — nên tỉ lệ dedup, phân tầng và cuối cùng là tự sở hữu tầng storage là những quyết định thiết kế hàng đầu.\""
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 7 — Bottleneck, failure mode và lỗi thường gặp",
+      "content": "- **Namespace nóng**: mọi commit trong một namespace tuần tự hóa trên dòng counter của nó. Một thư mục team khổng lồ có thể làm bão hòa một shard. Giảm thiểu: giữ transaction thật nhỏ, tách cây chia sẻ rất lớn thành các sub-namespace, và đưa việc phụ (thumbnail, index search) ra khỏi đường commit.\n- **Metadata DB phình to**: journal lớn mãi. Partition nó theo thời gian, nén lịch sử cũ vượt quá thời hạn retention, và giữ bảng `files` (trạng thái hiện tại) nhỏ và nóng.\n- **Tra block index** trên mỗi lần upload: cache các hash gần đây; một Bloom filter trên mỗi shard có thể trả lời \"chắc chắn không có\" mà không cần đọc đĩa.\n- **Object store throttle**: S3 có giới hạn tốc độ request theo prefix (vài nghìn request mỗi giây mỗi prefix), nên hãy rải key theo tiền tố hash — tên content-addressed làm việc này một cách tự nhiên.\n- **Client cư xử sai**: một client lỗi lặp vô hạn commit lại cùng một file, hoặc một cơn bão sync sau một bản release tệ. Rate-limit theo thiết bị và theo namespace (xem chương Rate Limiting), và làm mọi endpoint idempotent.\n- **Giám sát tính đúng đắn**: chạy một **integrity checker** nền lấy mẫu file, đọc lại các block của chúng và xác minh hash. Hỏng dữ liệu âm thầm là lỗi quan trọng nhất và cũng ít tự lộ diện nhất.\n- **Disaster recovery**: metadata đủ nhỏ để backup liên tục (point-in-time recovery); block được object store replicate qua các zone hoặc region. Hãy test việc restore, không chỉ backup.\n\n**Lỗi thường gặp cần tránh:**\n- Stream byte của file qua API server thay vì dùng presigned URL — tầng app thành nút thắt bandwidth và mối nguy về bộ nhớ.\n- Lưu cả file và upload lại sau mỗi thay đổi; không chunking, nên không có delta sync, dedup hay resume.\n- Dùng timestamp thay vì sequence number theo namespace cho câu hỏi \"cái gì đã đổi từ lúc đó\", dẫn tới mất hoặc nhân đôi thay đổi.\n- Đẩy toàn bộ dữ liệu thay đổi qua WebSocket như nguồn sự thật — một message bị rơi nghĩa là thiết bị âm thầm lệch sync. Hãy dùng chuông cửa cộng kéo từ journal.\n- Commit metadata trước khi mọi block được lưu, khiến một lần crash để lại file trỏ tới dữ liệu không tồn tại.\n- Last-writer-wins cho nội dung file: âm thầm phá hủy công sức. Hãy nói \"conflicted copy\" và giải thích vì sao.\n- Coi \"client có hash\" là bằng chứng sở hữu trong dedup giữa các user.\n- GC bằng reference count mà không có grace period — loại bug duy nhất ở đây xóa dữ liệu của khách hàng."
+    },
+    {
+      "type": "explanation",
+      "title": "Câu hỏi này xuất hiện thế nào trong interview",
+      "content": "**Đề bài thường gặp:** \"Thiết kế Dropbox / Google Drive / iCloud Drive.\" \"Thiết kế dịch vụ upload file cho file 10 GB trên mạng di động.\" Câu hỏi nối tiếp: \"Hai thiết bị cùng sửa một file khi offline — chuyện gì xảy ra?\", \"Thiết bị biết có thay đổi bằng cách nào?\", \"Bạn tiết kiệm storage thế nào?\", \"Chia sẻ một thư mục với 10,000 người thì sao?\"\n\n**Khung 45 phút mạnh:** 5 phút requirements (nhấn mạnh durability và sync), 5 phút estimation (storage tính bằng EB, ingress tính bằng Gbps, metadata quá lớn cho một DB), 5 phút API (presigned URL, commit với `parent_rev`, delta với cursor), 10 phút high-level design (hai mặt phẳng, journal, notification), 15 phút deep dive mà interviewer chọn, 5 phút bottleneck.\n\n**Câu trả lời mid-level nói:** file lưu lên S3, metadata trong database, upload qua presigned URL, cắt thành chunk để upload resume được, notification qua WebSocket, giữ version cũ.\n\n**Câu trả lời senior bổ sung:**\n- Block content-addressed → dedup, delta sync và versioning là một cơ chế, không phải ba tính năng; CDC so với chunking cố định và khi nào cái nào thắng.\n- Thứ tự commit: dữ liệu trước, con trỏ metadata sau cùng, compare-and-set trên revision → không có file bị rách, conflict được định nghĩa rõ.\n- Journal + cursor theo namespace, notification như tiếng chuông, áp dụng idempotent và lưu cursor sau khi áp dụng — lập luận vì sao sync luôn hội tụ sau mọi lần crash.\n- Namespace là đơn vị của sharding *và* chia sẻ; tránh biến việc di chuyển giữa các namespace thành distributed transaction.\n- Bảo mật và chi phí: tấn công dùng hash làm bằng chứng, presigned URL thời hạn ngắn, grace period cho GC, erasure coding và phân tầng, egress.\n\n**Câu chốt mẫu:** \"Tôi sẽ coi blob store là một key-value store bất biến, content-addressed, và dồn toàn bộ phần nhất quán khó vào một transaction metadata nhỏ cho mỗi namespace. Khi đó sync chỉ là đọc một log theo namespace từ một cursor — notification chỉ báo cho bạn biết lúc nào nên đọc.\""
+    },
+    {
+      "type": "callout",
+      "content": "**Bug về durability nằm trong các job nền, không nằm trên đường upload.** Phần lớn sự cố mất dữ liệu thật trong các hệ thống storage đến từ garbage collection, migration và các job retention xóa thứ vẫn còn được tham chiếu. Dù trình bày thiết kế nào, hãy nói GC quyết định một block đã chết ra sao (mark-and-sweep trên mọi version còn sống, cộng một grace period dài hơn mọi upload đang dở) và việc xóa ban đầu là xóa mềm (cách ly trước, xóa cứng vài ngày sau)."
+    },
+    {
+      "type": "callout",
+      "content": "**Những con số nên thuộc:** block cố định 4 MB (Dropbox); multipart S3 với part 5 MiB–5 GiB, tối đa 10,000 part, PUT đơn ≤ 5 GB, object tới 50 TB (từ 12/2025); presigned URL SigV4 hiệu lực ≤ 7 ngày; object store được thiết kế cho durability 11 số 9; 1 PB/ngày ≈ 93 Gbps; replication 3× = 200% overhead so với erasure coding ~50%."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Hai mặt phẳng**: block bất biến, content-addressed trong object store; metadata nhỏ, nhất quán mạnh (path → danh sách block hash có thứ tự, rev) trong database shard theo namespace.",
+        "**Chunking chính là thiết kế, không phải tối ưu hóa**: nó cho truyền song song và resume được, dedup và delta sync. Block cố định 4 MB thì đơn giản; content-defined chunking chịu được việc chèn dữ liệu.",
+        "**Dedup bằng SHA-256** trước khi có byte nào di chuyển — nhưng đừng bao giờ chấp nhận hash làm bằng chứng sở hữu giữa các user, và nhớ rằng mã hóa theo từng user làm mất dedup giữa các user.",
+        "**Byte đi vòng qua app server** bằng presigned URL thời hạn ngắn; object lớn dùng multipart (S3: part 5 MiB–5 GiB, ≤ 10,000 part); upload theo block resume được bằng cách hỏi \"còn thiếu block nào?\".",
+        "**Commit sau cùng**: xác minh mọi block tồn tại, compare-and-set `parent_rev`, append một dòng journal, tất cả trong một transaction trên một shard — crash có thể để lại block mồ côi, không bao giờ để lại file hỏng.",
+        "**Sync = journal theo namespace + cursor của client**; lưu cursor sau khi áp dụng entry và làm việc áp dụng idempotent. Notification (long poll, WebSocket, mobile push) chỉ là chuông cửa.",
+        "**Conflict**: phát hiện bằng CAS trên revision; giải quyết bằng conflicted copy (hoặc merge với text), không bao giờ âm thầm last-writer-wins cho nội dung.",
+        "**Versioning gần như miễn phí** (một version là một block list cũ); retention cộng GC mark-and-sweep với grace period thu hồi dung lượng an toàn.",
+        "**Chia sẻ** = thư mục chia sẻ là namespace riêng, được mount vào cây của các thành viên; link là token ngẫu nhiên dùng để cấp URL download thời hạn ngắn.",
+        "**Đòn bẩy chi phí ở quy mô EB**: tỉ lệ dedup, nén, erasure coding thay cho replication, tầng lưu trữ nguội, CDN cho egress, gói file nhỏ."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "User chèn một đoạn văn gần đầu một file 500 MB mà dịch vụ lưu dưới dạng block cố định 4 MB. Vấn đề chính là gì, và cái gì sửa được nó?",
+      "options": [
+        "Không có gì thay đổi, vì block hash không phụ thuộc vị trí",
+        "File cần một namespace mới, và thư mục chia sẻ sửa được điều đó",
+        "Mọi ranh giới block sau chỗ chèn đều lệch, nên gần như mọi block hash đều đổi; content-defined chunking sửa được điều này",
+        "Chỉ block cuối cùng thay đổi; resumable upload sửa được điều này"
+      ],
+      "explanation": "Với fixed-size chunking, ranh giới nằm ở các offset cố định, nên chèn byte làm lệch mọi ranh giới phía sau và đổi mọi block hash phía sau — client phải upload lại gần như cả file. Content-defined chunking đặt ranh giới dựa trên nội dung (một rolling hash), nên chỉ chunk chứa chỗ chèn bị thay đổi."
+    },
+    {
+      "id": "q2",
+      "question": "Tại sao client nên upload byte của file lên object store bằng presigned URL thay vì gửi qua application server?",
+      "options": [
+        "Presigned URL mã hóa dữ liệu end-to-end",
+        "App server vẫn nhỏ gọn và stateless, front end của object store gánh bandwidth, còn mỗi URL chỉ cho phép đúng một thao tác có phạm vi và có hạn",
+        "Object store từ chối mọi upload không dùng presigned URL",
+        "Presigned URL loại bỏ nhu cầu có metadata database"
+      ],
+      "explanation": "Proxy hàng gigabyte qua app server biến chúng thành nút thắt về bandwidth và bộ nhớ. Presigned URL được ký bằng credential của dịch vụ và chỉ cho phép đúng một method trên một key cho tới khi hết hạn, nên client nói chuyện trực tiếp với object store. Nó không phải cơ chế mã hóa và không thay thế metadata."
+    },
+    {
+      "id": "q3",
+      "question": "Trong transaction commit, việc `UPDATE files SET rev = rev + 1 WHERE ns_id = 42 AND path = '/docs/plan.md' AND rev = 7` trả về 0 dòng có nghĩa là gì?",
+      "options": [
+        "File không tồn tại, nên server nên tạo nó",
+        "Các block chưa upload xong",
+        "Database đang quá tải và client nên retry ngay commit đó",
+        "Một thiết bị khác đã commit revision mới hơn trước, nên commit này là conflict (409)"
+      ],
+      "explanation": "Điều kiện `rev = 7` là một compare-and-set lạc quan trên parent revision mà client đã sửa. Không dòng nào được cập nhật nghĩa là revision hiện tại không còn là 7 — ai đó đã commit trước — nên server từ chối với 409 và client tạo conflicted copy thay vì ghi đè."
+    },
+    {
+      "id": "q4",
+      "question": "Một laptop offline ba ngày. Cách vững chắc nhất để nó bắt kịp là gì?",
+      "options": [
+        "Gửi cursor theo từng namespace và đọc các entry journal có journal id lớn hơn, từng trang một, rồi lưu cursor mới",
+        "Hỏi mọi file được sửa sau timestamp lần sync cuối",
+        "Chờ WebSocket server phát lại các notification nó đã lỡ",
+        "Tải lại mọi file trong tài khoản"
+      ],
+      "explanation": "Một journal id tăng đơn điệu theo từng namespace cộng với cursor do client giữ cho câu trả lời chính xác, không có khoảng trống, cho \"cái gì đã đổi từ lúc đó\". Timestamp làm mất hoặc nhân đôi thay đổi vì đồng hồ lệch nhau và trùng thời điểm. Notification chỉ là chuông cửa, không được lưu để phát lại. Tải lại toàn bộ chỉ là phương án dự phòng khi cursor cũ hơn thời hạn retention của journal."
+    },
+    {
+      "id": "q5",
+      "question": "Tại sao kênh notification được thiết kế chỉ mang thông tin \"namespace X đã đổi\" thay vì dữ liệu của file đã đổi?",
+      "options": [
+        "WebSocket không mang được dữ liệu nhị phân",
+        "Long polling không trả về được response body",
+        "Journal vẫn là nguồn sự thật duy nhất, nên một notification bị rơi hay bị gộp là vô hại — lần kéo delta tiếp theo từ cursor sẽ sửa lại",
+        "Nó giúp client không cần cursor"
+      ],
+      "explanation": "Nếu notification mang dữ liệu, chỉ một message bị rơi cũng khiến một thiết bị âm thầm lệch sync. Khi chỉ là chuông cửa, notification có thể bị rơi, gom lô hay gộp lại; thiết bị luôn kéo từ journal bằng cursor của nó, vốn có thứ tự và đầy đủ."
+    },
+    {
+      "id": "q6",
+      "question": "Rủi ro bảo mật của dedup giữa các user là gì, khi server bỏ qua upload mỗi khi nó đã có block với hash được khai báo?",
+      "options": [
+        "Collision SHA-256 cho phép attacker ghi đè block của user khác",
+        "Bất kỳ ai biết hash của một file đều có thể nhận và tải file đó, và câu trả lời nhanh \"đã lưu rồi\" làm lộ việc có ai đó đang giữ file đó",
+        "Dedup buộc mọi user dùng chung một key mã hóa",
+        "Nó làm resumable upload không thể thực hiện"
+      ],
+      "explanation": "Nếu chỉ hash thôi đã chứng minh sở hữu, một danh sách hash trở thành cách để lấy file (vụ \"Dropship\" của Dropbox năm 2011), và thời gian phản hồi tiết lộ liệu file có tồn tại ở đâu đó hay không. Cách giảm thiểu: chỉ dedup trong một user hoặc team, hoặc yêu cầu upload hay một thử thách chứng minh sở hữu trước khi gắn block. Collision SHA-256 trong thực tế không phải vấn đề."
+    },
+    {
+      "id": "q7",
+      "question": "Một dịch vụ sync garbage-collect các block. Cách nào an toàn nhất?",
+      "options": [
+        "Xóa block ngay khi reference count của nó về 0",
+        "Xóa các block cũ hơn 30 ngày",
+        "Xóa mọi block không được revision hiện tại của file nào tham chiếu",
+        "Đánh dấu mọi block được bất kỳ version còn giữ nào tham chiếu, rồi chỉ quét các block không được đánh dấu sau một grace period dài hơn mọi upload đang dở"
+      ],
+      "explanation": "Reference count lệch dần khi có retry và lỗi cục bộ, và giảm hai lần là xóa dữ liệu còn sống. Xóa theo tuổi hay theo \"chỉ revision hiện tại\" làm hỏng lịch sử version và các upload đang dở. Mark-and-sweep trên mọi version còn giữ với grace period (và xóa mềm trước) chỉ có rủi ro giữ rác lâu hơn một chút."
+    },
+    {
+      "id": "q8",
+      "question": "Nên mô hình hóa thư mục chia sẻ thế nào để kiểm tra quyền và thông báo thay đổi luôn đơn giản?",
+      "options": [
+        "Là một namespace riêng với journal riêng, được mount vào cây của từng thành viên, với role được kiểm tra ở ranh giới namespace",
+        "Là một bản sao của thư mục trong namespace của mỗi thành viên, được giữ đồng bộ bằng một job nền",
+        "Là các dòng ACL theo từng file, được kiểm tra trên mỗi lần download block",
+        "Là một public link mà mọi thành viên bookmark lại"
+      ],
+      "explanation": "Biến thư mục chia sẻ thành một namespace riêng nghĩa là một journal cho mọi thành viên, một lần kiểm tra quyền cho mỗi mount, và một shard cho mỗi commit. Sao chép vào namespace của từng thành viên nhân số lần ghi và tạo vấn đề nhất quán; ACL theo file trên mỗi block làm đường nóng bị chậm."
+    },
+    {
+      "id": "q9",
+      "question": "Ước lượng của bạn là 400M commit mỗi ngày, mỗi commit thêm 1 MB dữ liệu block mới. Bandwidth ingress liên tục vào khoảng bao nhiêu?",
+      "options": [
+        "~3.7 Gbps",
+        "~37 Gbps",
+        "~370 Gbps",
+        "~4.6 Gbps"
+      ],
+      "explanation": "400M × 1 MB = 400 TB/ngày. 400 × 10^12 byte × 8 bit ÷ 86,400 s ≈ 3.7 × 10^10 bit/s ≈ 37 Gbps. (4,600 là số commit mỗi giây, không phải Gbps; 370 Gbps là con số khi mỗi commit 10 MB, tức là không có delta sync.)"
+    },
+    {
+      "id": "q10",
+      "question": "Thiết bị A sửa một file khi offline trong lúc thiết bị B xóa chính file đó. A sync sau. Phần lớn dịch vụ sync file chọn kết quả nào, và vì sao?",
+      "options": [
+        "Lệnh xóa thắng, vì nó xảy ra trước",
+        "Bản sửa bị bỏ, vì xóa là dứt khoát",
+        "Bản sửa thắng và file được khôi phục với nội dung mới, vì mất công sức chưa sync tệ hơn việc hồi sinh một file đã xóa",
+        "Server từ chối cả hai thay đổi cho tới khi con người quyết định"
+      ],
+      "explanation": "Xóa công sức chưa sync của ai đó là thất bại tệ hơn, nên các dịch vụ thường để bản sửa hồi sinh file (và lệnh xóa vẫn hiện trong lịch sử). Last-writer-wins hay xóa-thắng âm thầm làm mất dữ liệu; chặn cả hai thay đổi khiến user bị kẹt."
+    }
+  ]
+}

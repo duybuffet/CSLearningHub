@@ -1,0 +1,247 @@
+{
+  "sourceHash": "1c556b5cd550",
+  "title": "Thiết kế: Thanh toán và sổ cái (Payments & Ledger)",
+  "tagline": "Trừ tiền thẻ qua PSP mà không trừ hai lần hay thất thoát một cent nào — idempotency key xuyên suốt, sổ cái bút toán kép, state machine cho payment, webhook và đối soát.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Hệ thống thanh toán là câu hỏi thiết kế duy nhất mà \"eventually consistent, đúng là chủ yếu\" không phải một câu trả lời chấp nhận được. Traffic khá khiêm tốn — kể cả một marketplace lớn cũng chỉ xử lý vài trăm payment mỗi giây — nhưng mỗi bug đều được đo bằng tiền: khách bị trừ tiền hai lần, người bán được trả tiền cho một đơn đã hoàn, một cent mất do làm tròn số thực rồi thành hàng nghìn đô sau một triệu giao dịch.\n\nVì vậy interview không xoay quanh việc scale tới hàng triệu QPS. Nó xoay quanh **tính đúng đắn khi có lỗi**:\n- Mạng timeout sau khi thẻ đã bị trừ tiền. Bạn có retry không? Retry bằng gì?\n- Webhook của PSP tới hai lần, hoặc tới trước cả khi lời gọi API của bạn trả về, hoặc không bao giờ tới.\n- Service của bạn crash giữa lúc \"PSP đồng ý\" và lúc \"ta đã ghi nhận\".\n- Cuối tháng, bộ phận tài chính hỏi vì sao sổ sách của bạn ghi $1,204,331.18 còn ngân hàng nói $1,204,328.02.\n\nCông cụ thì ai cũng biết, và interviewer mong bạn dùng chúng chính xác: **idempotency key ở mọi chặng**, **state machine cho payment** với các chuyển trạng thái được kiểm soát, **sổ cái bút toán kép chỉ ghi thêm (append-only)**, **webhook được xác thực và khử trùng**, **transactional outbox**, **job đối soát (reconciliation)**, và giữ dữ liệu thẻ ra khỏi hệ thống để thu nhỏ **phạm vi PCI**. Chương này đi theo khung interview — requirements, ước lượng, API, data model, thiết kế tổng thể, deep dive, bottleneck — và kết thúc bằng cách câu hỏi được đặt ra và được chấm điểm."
+    },
+    {
+      "type": "diagram",
+      "caption": "Bức tranh tổng thể. Dữ liệu thẻ đi thẳng từ trình duyệt tới PSP; hệ thống của bạn chỉ thấy token. Payment service sở hữu state machine và ghi sổ cái cùng outbox trong một database transaction; webhook và đối soát khép kín vòng lặp."
+    },
+    {
+      "type": "analogy",
+      "title": "Giao dịch viên ngân hàng và cuốn sổ biên lai",
+      "content": "Một giao dịch viên ngân hàng kiểu cũ không bao giờ \"sửa\" tiền. Mỗi thao tác được ghi bằng mực vào một cuốn sổ đóng gáy, thành hai dòng triệt tiêu nhau: *két tiền +100, tài khoản khách −100*. Sai thì không bao giờ tẩy xóa — giao dịch viên ghi một bút toán điều chỉnh mới, nên cuốn sổ luôn kể đủ câu chuyện. Mỗi yêu cầu của khách đi kèm một phiếu có số; nếu khách đưa cùng phiếu đó hai lần (\"cái đó xong chưa?\"), giao dịch viên tra lại thay vì làm lần nữa. Và cuối ngày, giao dịch viên đếm két và so với sổ; chênh lệch nào cũng được điều tra, không bị lấp đi. Đó là toàn bộ chương này: **bút toán kép, chỉ ghi thêm, idempotent, có đối soát**."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 1 — Requirements: xác định dòng tiền",
+      "content": "**Những câu nên hỏi để làm rõ:**\n- Ai trả tiền cho ai? Một merchant duy nhất (ta bán hàng của chính mình) hay một **marketplace** (khách trả tiền cho người bán, ta lấy hoa hồng và chi trả lại)? Marketplace cần một sổ cái có số dư theo từng người bán và có payout.\n- Những phương thức thanh toán nào? Thẻ qua **PSP** (payment service provider: Stripe, Adyen, Braintree…), ví điện tử, chuyển khoản ngân hàng? Ta sẽ **không** tự kết nối với các tổ chức thẻ.\n- Trừ tiền một bước, hay **authorize trước, capture sau** (khách sạn, hàng hóa vật lý giao sau)?\n- Hoàn tiền (toàn phần và một phần)? Chargeback/tranh chấp? Nhiều loại tiền tệ?\n- Ta có giữ số dư (ví) mà phải ngăn chi vượt số dư không?\n\n**Functional requirements:**\n1. Tạo payment cho một đơn hàng, authorize và capture (ngay hoặc sau), void một authorization chưa capture.\n2. Hoàn tiền toàn phần và một phần.\n3. Một **sổ cái (ledger)** ghi lại mọi dịch chuyển tiền bằng bút toán kép, để tính được số dư của bất kỳ tài khoản nào (khách hàng, khoản phải trả người bán, doanh thu nền tảng, PSP clearing) tại bất kỳ thời điểm nào.\n4. Xử lý webhook của PSP (succeeded, failed, refunded, dispute opened).\n5. **Đối soát** hằng ngày giữa sổ cái với báo cáo của PSP và ngân hàng; chi trả cho người bán.\n\n**Non-functional requirements:**\n- **Đúng đắn là trên hết**: không bao giờ trừ tiền hai lần, không bao giờ mất payment, không bao giờ tạo ra hay làm biến mất tiền trong sổ cái. Thà từ chối một request còn hơn làm nó hai lần.\n- **Hiệu ứng exactly-once** cho mọi dịch chuyển tiền, xây từ at-least-once delivery cộng idempotency.\n- **Truy vết được**: lịch sử bất biến; mọi thay đổi truy được về một request, một webhook hay một người vận hành.\n- **Availability**: cao cho luồng checkout, nhưng với sổ cái thì consistency thắng availability (CP, không phải AP).\n- **Bảo mật và tuân thủ**: dữ liệu thẻ không bao giờ chạm server của ta (phạm vi PCI tối thiểu); secret và webhook đều được xác thực.\n- **Latency**: checkout phản hồi trong ~1–3 s (bị chặn bởi PSP và ngân hàng phát hành thẻ); mọi thứ sau checkout có thể bất đồng bộ."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 2 — Ước lượng: con số nhỏ, rủi ro lớn",
+      "content": "**Throughput.** Một marketplace lớn: **10M payment/ngày** → 10M / 86.400 ≈ **116 payment/s** trung bình; đỉnh Black Friday gấp 5–10× → **~1.000/s**. Với database hiện đại thì con số này nhỏ. Áp lực thiết kế nằm ở tính đúng đắn và tranh chấp (contention), không phải QPS thô — hãy nói to điều này, nó cho thấy khả năng phán đoán.\n\n**Số lời gọi mỗi payment.** Mỗi payment sinh ~2–3 lời gọi API tới PSP (create/confirm, capture, đôi khi refund) và ~2–3 webhook → ~30M webhook/ngày ≈ 350/s trung bình.\n\n**Khối lượng sổ cái.** ~6 bút toán mỗi payment trong cả vòng đời (capture, phí, thanh toán bù trừ, chi trả) → ~60M bút toán/ngày ≈ **700 insert/s**, ~7.000/s lúc đỉnh. Với ~150 byte mỗi bút toán cộng index (overhead ~2×), đó là ~20 GB/ngày, **~7 TB/năm**. Một Postgres primary chịu được tốc độ ghi này; dung lượng đẩy bạn tới **partition theo tháng** và lưu trữ các partition cũ, rồi sau vài năm thì shard theo merchant/tài khoản (mọi bút toán của một journal transaction phải nằm cùng một shard).\n\n**Ngân sách latency.** Authorization thẻ ở PSP mất ~0,5–2 s (ngân hàng phát hành nằm trên đường đi; 3-D Secure thêm một bước của user). Giữ overhead của bạn ở mức vài chục millisecond và không làm gì khác một cách đồng bộ.\n\n**Thời gian lưu trữ.** Hồ sơ tài chính được giữ nhiều năm (thường 7–10 năm, tùy pháp luật từng nơi) — thêm một lý do cho thiết kế append-only có partition.\n\n**Các con số nói gì với ta:** một database quan hệ strongly consistent là lựa chọn mặc định đúng cho payment và sổ cái; hãy dành ngân sách phức tạp cho idempotency, chuyển trạng thái và đối soát thay vì cho sharding."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 3 — API và tiền tệ: mọi thao tác ghi đều mang idempotency key",
+      "content": "```text\nPOST /v1/payments\nIdempotency-Key: 3f8a0c52-9f8e-4c55-a3b1-1e0b2b7d6f10   (one per checkout attempt, reused on retries)\n{\n  \"order_id\": \"o_987\",\n  \"amount\": { \"value_minor\": 10000, \"currency\": \"USD\" },   // $100.00 as integer cents\n  \"payment_method\": \"pm_tok_visa_4242\",                     // PSP token, never a card number\n  \"capture\": \"manual\"                                       // authorize now, capture on shipment\n}\n→ 201 { \"payment_id\": \"pay_123\", \"status\": \"authorized\" }\n→ 200 { \"payment_id\": \"pay_123\", \"status\": \"requires_action\", \"next_action\": { \"type\": \"3ds_redirect\", ... } }\n\nPOST /v1/payments/pay_123/capture   Idempotency-Key: ...   { \"amount_minor\": 10000 }\nPOST /v1/payments/pay_123/refunds   Idempotency-Key: ...   { \"amount_minor\": 2500, \"reason\": \"item_damaged\" }\nPOST /v1/payments/pay_123/void      Idempotency-Key: ...\nGET  /v1/payments/pay_123\nGET  /v1/accounts/{id}/balance\nGET  /v1/accounts/{id}/entries?cursor=...\nPOST /webhooks/psp                  (signature-verified, see Deep Dive 3)\n```\n\nNhững điểm thiết kế nên nói to:\n- **Tiền là một object gồm số nguyên đơn vị nhỏ nhất và loại tiền tệ** — không bao giờ là số thực như `100.0`.\n- **Client sinh idempotency key** (một UUID cho mỗi lần thử checkout) và dùng lại nó ở mọi lần retry. Server lưu key kèm hash của request và response; lần phát lại trả về response đã lưu; cùng key nhưng tham số khác bị từ chối (`422`); request trùng chạy đồng thời nhận `409`.\n- **`order_id` là unique cho mỗi payment intent**, như lớp phòng thủ thứ hai: kể cả khi client bị bug sinh key mới mỗi lần retry, database vẫn từ chối hai payment đang hoạt động cho cùng một đơn.\n- **Kết quả bất đồng bộ là công dân hạng nhất**: `requires_action` (3-D Secure), `processing`, và một trạng thái nội bộ `unknown` khi PSP không trả lời.\n\n**Biểu diễn tiền.** Không bao giờ lưu hay tính tiền bằng số thực nhị phân (floating point):\n```javascript\n0.1 + 0.2;            // 0.30000000000000004\n10 + 20;              // 30 — integer cents are exact\n\n// Split 1000 cents three ways without losing a cent\nfunction allocate(total, parts) {\n  const base = Math.floor(total / parts);\n  return Array.from({ length: parts }, (_, i) => base + (i < total % parts ? 1 : 0));\n}\nallocate(1000, 3);    // [334, 333, 333]\n```\n\nNhững quy tắc đứng vững cả trong interview lẫn production:\n- **Số nguyên đơn vị nhỏ nhất + mã tiền tệ ISO 4217.** Số chữ số thập phân khác nhau theo loại tiền: USD và EUR có 2, JPY và VND có 0, KWD và BHD có 3. Lưu số mũ theo từng loại tiền; đừng bao giờ mặc định \"÷ 100\".\n- **`bigint` trong database**, còn trong JavaScript thì dùng số nguyên trong phạm vi `Number.MAX_SAFE_INTEGER` (2^53 − 1 ≈ 9 × 10^15 đơn vị nhỏ nhất — đủ cho mọi payment đơn lẻ) hoặc `BigInt`/thư viện decimal khi nhân với tỷ giá. Dùng kiểu `numeric`/decimal cho tỷ giá và phần trăm, rồi làm tròn một lần, một cách tường minh.\n- **Chính sách làm tròn là một business rule.** Quyết định làm tròn ở đâu (theo từng dòng hàng hay theo cả đơn), theo kiểu nào (half-up, half-even), và ai chịu phần dư. Phần chia phải cộng lại đúng bằng tổng — phân bổ phần dư như trên.\n- **Không bao giờ cộng lẫn các loại tiền.** Marketplace đa tiền tệ có mỗi loại tiền một tài khoản, và quy đổi ngoại tệ là một journal transaction riêng đi qua tài khoản FX với tỷ giá được ghi lại."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 4 — Data model: payment, key, event và sổ cái bút toán kép",
+      "content": "**Các bảng vận hành (thay đổi được, được state machine kiểm soát):**\n- `payments(id, order_id UNIQUE, amount_minor, currency, status, psp_payment_id UNIQUE, captured_minor, refunded_minor, version, created_at, updated_at)`\n- `refunds(id, payment_id, amount_minor, status, psp_refund_id UNIQUE, …)` với bất biến `SUM(refunds) ≤ captured`.\n- `idempotency_keys(scope, key, request_hash, state, response_code, response_body, locked_until)` — `PRIMARY KEY (scope, key)`; `scope` là merchant hoặc client id.\n- `psp_requests(id, payment_id, operation, idempotency_key, request, response, http_status, latency_ms)` — log kiểm toán mọi lời gọi tới PSP.\n- `webhook_events(event_id PRIMARY KEY, type, payload jsonb, received_at, processed_at)`.\n- `outbox(id, aggregate_id, event_type, payload, created_at, published_at)`.\n\n**Sổ cái (bất biến):** **kế toán bút toán kép (double-entry bookkeeping)**. Mỗi sự kiện nghiệp vụ trở thành một *journal transaction* gồm hai hoặc nhiều *bút toán (entry)*; mỗi bút toán ghi nợ (debit) hoặc ghi có (credit) một *tài khoản*; **tổng nợ bằng tổng có** trong mọi transaction. Tiền không bao giờ được tạo ra hay biến mất — nó chỉ chuyển giữa các tài khoản. Số dư không phải một cột để ghi đè: nó là tổng các bút toán của tài khoản đó.\n\nQuy ước cần biết: tài khoản *tài sản (asset)* và *chi phí (expense)* tăng khi ghi nợ; tài khoản *nợ phải trả (liability)*, *doanh thu (revenue)* và *vốn chủ (equity)* tăng khi ghi có. Trong marketplace, khoản ta nợ người bán là **liability**, hoa hồng của ta là **revenue**, còn tiền PSP đang giữ hộ ta trước khi thanh toán bù trừ là **asset** (\"PSP clearing\").\n\nMột đơn $100 với hoa hồng 10% và phí PSP $3,20, qua cả vòng đời:\n\n| Sự kiện | Ghi nợ | Ghi có |\n|---|---|---|\n| Capture | PSP clearing (tài sản) 100,00 | Phải trả người bán (nợ phải trả) 90,00, Doanh thu nền tảng 10,00 |\n| PSP chuyển tiền về ngân hàng của ta | Ngân hàng (tài sản) 96,80, Phí PSP (chi phí) 3,20 | PSP clearing 100,00 |\n| Chi trả cho người bán | Phải trả người bán 90,00 | Ngân hàng 90,00 |\n\nSau ba sự kiện, PSP clearing và khoản phải trả người bán đều về 0, ngân hàng còn 6,80, doanh thu là 10,00 và chi phí phí PSP là 3,20 — sổ sách giải thích được từng cent."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "Ba bảng gánh cả sổ cái. **Deferred constraint trigger** kiểm tra lúc `COMMIT` rằng tổng nợ của mỗi transaction bằng tổng có theo từng loại tiền, nên kể cả code ứng dụng bị bug cũng không ghi được một transaction lệch. Constraint `UNIQUE (source_type, source_id)` khiến việc ghi sổ **idempotent**: capture của `pay_123` chỉ được ghi một lần, bất kể retry, webhook trùng hay Kafka event phát lại đòi bao nhiêu lần. Câu lệnh `WITH … INSERT` duy nhất hoặc insert header cùng mọi bút toán, hoặc không gì cả; tra từng tài khoản bằng scalar subquery nghĩa là mã tài khoản không tồn tại sẽ lỗi `NOT NULL` thay vì lặng lẽ ghi một header không có bút toán nào. Phân quyền khiến các bảng chỉ ghi thêm được. `amount_minor` là `bigint` đơn vị nhỏ nhất (cent) có kiểm tra dương; cột direction mang dấu.",
+      "label": "Sổ cái bút toán kép: schema, bất biến, ghi sổ idempotent"
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 5 — Thiết kế tổng thể: luồng checkout và mọi thứ phía sau",
+      "content": "**Luồng checkout đồng bộ (giữ thật ngắn):**\n1. Trình duyệt nhập thông tin thẻ trong **hosted fields / iframe của PSP** (Stripe Elements, Adyen Drop-in) và nhận lại một token. Số thẻ không bao giờ tới server của ta.\n2. Trình duyệt gọi `POST /v1/payments` với token, số tiền và một `Idempotency-Key`.\n3. Payment service claim idempotency key, tạo một dòng `payments` ở trạng thái `created`, và gọi PSP với một **idempotency key dẫn xuất** (ví dụ `pay_123:authorize`).\n4. PSP trả lời `authorized`, `requires_action` (3-D Secure) hoặc `declined`. Service áp chuyển trạng thái, ghi một event **outbox**, và lưu response dưới idempotency key — tất cả trong một DB transaction.\n5. Trình duyệt nhận kết quả; với `requires_action`, nó hoàn tất 3-D Secure với PSP, và kết quả cuối cùng đến qua **webhook**.\n\n**Các luồng bất đồng bộ:**\n- **Webhook**: receiver xác thực chữ ký, lưu event thô (khử trùng theo event id), trả 2xx nhanh; một worker áp chuyển trạng thái.\n- **Capture** khi đơn được giao đi (hoặc ngay lập tức với hàng số) — trong thời hạn authorization: với thanh toán thẻ online thường là khoảng **7 ngày** (Visa rút authorization online do merchant khởi tạo xuống 5 ngày từ 2024); quá hạn thì khoản giữ tiền hết hiệu lực và payment phải authorize lại. Một số PSP có extended authorization lên tới 30 ngày cho thẻ đủ điều kiện.\n- **Ghi sổ cái** khi capture, hoàn tiền, thanh toán bù trừ và chi trả, idempotent theo `(source_type, source_id)`.\n- **Outbox relay** publish `payment.captured`, `payment.refunded` lên Kafka cho service đơn hàng, email và phân tích (consumer khử trùng theo event id). Xem chương Microservice Patterns về cơ chế outbox và saga.\n- **Job đối soát**: trong ngày (xử lý payment bị kẹt) và hằng ngày (sổ cái so với báo cáo PSP so với sao kê ngân hàng).\n\n**Vì sao chỉ một database quan hệ:** dòng payment, các bút toán, bản ghi idempotency và event outbox phải commit **một cách atomic**. Đó là một ACID transaction cục bộ trong Postgres/MySQL; rải chúng ra một NoSQL store và một queue sẽ biến từng bước thành một bài toán nhất quán phân tán."
+    },
+    {
+      "type": "diagram",
+      "caption": "Idempotency ở mọi chặng. Mỗi mũi tên có thể bị retry đều mang một key mà bên nhận dùng để khử trùng — nên retry ở đâu cũng chỉ sinh ra đúng một hiệu ứng."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 1 — Idempotency xuyên suốt, và kết quả \"unknown\"",
+      "content": "\"Exactly once\" trong thanh toán là một **hiệu ứng**, được xây từ at-least-once delivery cộng khử trùng ở mọi chặng:\n\n1. **Client → API của ta:** header `Idempotency-Key`. Được lưu kèm hash của request và response cuối cùng. Cùng key + cùng body → phát lại response. Cùng key + body khác → `422`. Cùng key trong lúc request đầu vẫn đang chạy → `409` (client retry sau).\n2. **Service của ta → PSP:** một key **dẫn xuất tất định** từ id của chính ta (`pay_123:authorize`, `pay_123:capture`, `refund_77`). Vì là dẫn xuất, lần retry sau crash hay timeout gửi *cùng* key và PSP trả kết quả cũ thay vì trừ tiền lần nữa. Ví dụ Stripe giữ idempotency key ít nhất 24 giờ và phát lại response đầu tiên cho cùng key.\n3. **PSP → webhook của ta:** khử trùng theo event id của provider.\n4. **Lần ghi DB của ta:** unique constraint — `payments.order_id`, `journal_transactions(source_type, source_id)`, `refunds.psp_refund_id` — nên hiệu ứng trùng sẽ thất bại ở database kể cả khi mọi lớp phía trên đều có bug.\n5. **Outbox → consumer:** mỗi event có id; consumer ghi lại các id đã xử lý (hoặc biến hiệu ứng thành upsert).\n\n**Tình huống interviewer nào cũng hỏi: lời gọi PSP bị timeout.** Thẻ có thể đã bị trừ hoặc chưa. Câu trả lời sai: \"đánh dấu failed và để user thử lại\" (user thử lại bằng một lần mới → **trừ tiền hai lần**), hoặc \"retry bằng key mới\" (kết quả y như vậy). Câu trả lời đúng:\n- Ghi payment ở trạng thái **`unknown`** (đôi khi gọi là `pending`/`processing`), không phải failed.\n- Retry bằng **cùng key dẫn xuất** — an toàn theo thiết kế — hoặc hỏi PSP về payment đó bằng mã tham chiếu của bạn.\n- Nếu không giải quyết nhanh được, báo user \"chúng tôi đang xác nhận thanh toán của bạn\", và để **webhook hoặc job đối soát trong ngày** chốt lại. Chặn payment mới cho cùng `order_id` khi đang có một payment `unknown`.\n\n**Bản ghi idempotency cũng cần cẩn thận:** lưu chúng cùng database với payment để \"đã lưu kết quả\" và \"đã cập nhật payment\" commit cùng nhau; cho dòng `in_progress` một lease (`locked_until`) để request bị crash không khóa key mãi mãi; cho key hết hạn sau một khoảng (24 giờ tới vài ngày) dài hơn mọi chính sách retry của client."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Lần gọi đầu tiên trừ tiền thẻ, nhưng response bị mất. Handler throw, key được nhả ra, và client retry với **cùng** key. Handler chạy lại, nhưng gửi cùng key dẫn xuất tới PSP, nên PSP trả về charge `ch_1` đã có thay vì trừ thêm: thẻ chỉ bị trừ một lần. Lần gọi thứ ba được trả lời từ store mà không chạm tới PSP. Dùng lại key với số tiền khác là bug của client và nhận `422`. Hai request đồng thời với một key: request đầu claim được dòng, request thứ hai nhận `409`. `Map` trong bộ nhớ đóng vai một bảng Postgres, nơi `INSERT … ON CONFLICT DO NOTHING RETURNING` là thao tác claim atomic. Một bản cài đặt thực còn lưu response trong cùng DB transaction với thay đổi trạng thái payment, và cho dòng `in_progress` một lease để crash không thể khóa key mãi mãi.",
+      "label": "Xử lý idempotency key với key dẫn xuất cho chặng sau"
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 2 — State machine của payment",
+      "content": "Hãy mô hình payment như một **state machine** tường minh và chỉ cho phép các chuyển trạng thái hợp lệ. Nó biến câu hỏi \"nếu event đến theo thứ tự lạ thì sao?\" thành việc tra một bảng.\n\nCác trạng thái (luồng thẻ điển hình): `created` → `requires_action` (3-D Secure) → `authorized` → `captured` → `partially_refunded` / `refunded`; các lối ra bên cạnh: `declined`, `voided` (nhả trước khi capture), `expired` (quá hạn authorization), và trạng thái nội bộ `unknown` (ta chưa biết câu trả lời của PSP). Tranh chấp/chargeback là một luồng con riêng trên payment đã capture.\n\n**Ép chuyển trạng thái ngay trong database, không chỉ trong code:**\n\n```sql\nUPDATE payments\nSET status = 'captured', captured_minor = $2, version = version + 1, updated_at = now()\nWHERE id = $1 AND status = 'authorized'\nRETURNING id;\n-- 0 rows: the payment was not 'authorized' (already captured, voided, expired...).\n-- Re-read it and decide; never blindly overwrite the status.\n```\n\n**Conditional update** này là atomic: hai lần capture đồng thời, hoặc một capture chạy đua với một void, không thể cùng thắng. Nó cũng khiến handler tự nhiên idempotent — lần \"capture\" thứ hai thấy payment đã `captured` và trả về kết quả có sẵn.\n\n**Những quy tắc giữ state machine trung thực:**\n- **Trạng thái kết thúc là kết thúc.** Một webhook `payment_failed` đến muộn không được ghi đè `captured`; nó được log lại và điều tra.\n- **Tiến triển đơn điệu.** Webhook đến sai thứ tự bị bỏ qua nếu nó đẩy payment lùi lại.\n- **Mỗi chuyển trạng thái ghi một event** (outbox) và, khi có tiền dịch chuyển, một **journal transaction** — trong cùng DB transaction với thay đổi trạng thái.\n- **Bất biến dưới dạng kiểm tra:** `refunded_minor ≤ captured_minor ≤ amount_minor`, được ép bằng `CHECK` constraint và conditional update (`… WHERE refunded_minor + $2 <= captured_minor`)."
+    },
+    {
+      "type": "diagram",
+      "caption": "State machine của một payment thẻ có authorize và capture tách rời. Unknown là trạng thái nội bộ cho \"PSP không trả lời\"; nó được giải quyết bằng retry với cùng key, bằng webhook hoặc bằng đối soát, không bao giờ bằng cách mặc định là thất bại."
+    },
+    {
+      "type": "explanation",
+      "title": "Tính bất biến và bút toán đảo",
+      "content": "Sổ cái là **append-only**. Bạn không bao giờ `UPDATE` một số tiền hay `DELETE` một bút toán, kể cả để sửa bug — kiểm toán, tài chính và chính bạn sau này cần thấy cái gì đã được ghi, khi nào, và đã được sửa ra sao.\n\n**Sửa sai bằng transaction mới:**\n- Một **bút toán đảo (reversal)** ghi lại đúng các bút toán đó nhưng đổi chiều nợ và có, liên kết với bản gốc qua `reverses_id`. Bản gốc cộng bản đảo bằng 0; sau đó ghi transaction đúng.\n- **Hoàn tiền (refund)** không phải là đảo capture: nó là một sự kiện nghiệp vụ riêng (khách được hoàn $25, khoản phải trả người bán giảm, có thể hoàn cả hoa hồng), với `source_id` riêng.\n- Một **bút toán điều chỉnh (adjustment)** (phát hiện qua đối soát) là transaction vào tài khoản treo hoặc tài khoản điều chỉnh, kèm lý do và người vận hành đã duyệt.\n\n```sql\n-- Reverse journal transaction 42: flip every entry, link it to the original.\nWITH rev AS (\n  INSERT INTO journal_transactions (source_type, source_id, description, reverses_id)\n  VALUES ('reversal', 'txn:42', 'Reverse capture posted twice by a bug', 42)\n  ON CONFLICT (source_type, source_id) DO NOTHING\n  RETURNING id\n)\nINSERT INTO journal_entries (transaction_id, account_id, direction, amount_minor, currency)\nSELECT rev.id, e.account_id,\n       CASE e.direction WHEN 'debit' THEN 'credit' ELSE 'debit' END,\n       e.amount_minor, e.currency\nFROM rev\nJOIN journal_entries e ON e.transaction_id = 42;\n```\n\n**Số dư mà không viết lại lịch sử.** Tính số dư bằng cách cộng mọi bút toán thì chính xác nhưng chậm dần khi lịch sử dài ra. Các cách phổ biến: **snapshot số dư** (một dòng định kỳ \"số dư của tài khoản X tính tới entry id N\", sau đó chỉ cộng các bút toán mới hơn), hoặc một **dòng `account_balances` được duy trì sẵn** và cập nhật trong cùng transaction với các bút toán. Cách thứ hai cần row lock trên tài khoản — ổn với ví của khách, nhưng là bottleneck nghiêm trọng cho các tài khoản \"nóng\" (xem phần Bottleneck)."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 3 — Webhook: xác thực, trùng lặp, thứ tự và phát lại",
+      "content": "PSP báo cho bạn các kết quả bất đồng bộ (đã xong 3-D Secure, payment thành công/thất bại, hoàn tiền đã xử lý, có tranh chấp) bằng cách gọi endpoint webhook của bạn. Hãy coi webhook là **không đáng tin, có thể trùng và không theo thứ tự**:\n\n1. **Xác thực chữ ký** trước khi parse. Provider ký body thô bằng một secret dùng chung (Stripe: HMAC-SHA256 trên `timestamp.rawBody`, gửi trong header `Stripe-Signature`). Xác thực trên **các byte thô** — body JSON đã được framework của bạn serialize lại sẽ không khớp — và dùng phép so sánh constant-time.\n2. **Từ chối timestamp cũ** (một ngưỡng như 5 phút, mặc định trong thư viện của Stripe) để request bị bắt được không thể bị **phát lại (replay)** về sau.\n3. **Lưu trước, xác nhận sau.** Insert event thô vào `webhook_events` theo event id (`ON CONFLICT DO NOTHING`), trả `2xx` thật nhanh. Việc thật làm trong worker. Handler chậm khiến provider timeout và retry; PSP retry các lần gửi thất bại trong thời gian dài (Stripe retry tới ba ngày ở live mode), nên bạn sẽ thấy event trùng.\n4. **Đừng tin thứ tự.** Provider không đảm bảo thứ tự gửi: `charge.refunded` có thể tới trước `payment_intent.succeeded`. Hoặc chỉ áp các chuyển trạng thái hợp lệ và đơn điệu, hoặc — cách chắc chắn nhất — coi webhook là một **thông báo** và **lấy lại object từ API của PSP** để biết trạng thái hiện tại.\n5. **Đừng chỉ dựa vào webhook.** Webhook có thể trễ hàng giờ hoặc mất (endpoint cấu hình sai, secret hết hạn). Đối soát và việc poll các payment `unknown` là lưới an toàn."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Chữ ký bao trùm cả timestamp và body thô, nên đổi một trong hai đều làm nó vô hiệu: body bị sửa và lần replay sau một giờ đều nhận `400`. `timingSafeEqual` tránh làm lộ có bao nhiêu byte đầu khớp; phải kiểm tra độ dài trước vì hàm này throw khi hai độ dài khác nhau. Chấp nhận nhiều giá trị `v1` giúp bạn xoay vòng signing secret mà không downtime. Lần gửi trùng vẫn nhận `200` (nếu không PSP sẽ retry mãi), nhưng chỉ được lưu một lần. Trong service thật, hãy dùng SDK của PSP (`stripe.webhooks.constructEvent(rawBody, signature, secret)` làm đúng những bước kiểm tra này) và đảm bảo framework đưa cho bạn body thô, ví dụ `express.raw({ type: 'application/json' })` trên route đó.",
+      "label": "Xác thực và khử trùng một webhook có chữ ký"
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 4 — Outbox, đối soát và giới hạn của \"exactly once\"",
+      "content": "**Bài toán dual-write.** Sau khi capture, payment service phải cập nhật DB của nó *và* báo cho service đơn hàng. Ghi DB rồi publish lên Kafka có thể hỏng ở giữa (đã publish nhưng chưa commit, hoặc đã commit nhưng không bao giờ publish). **Transactional outbox** giải quyết việc này: ghi event vào bảng `outbox` trong *cùng* transaction với thay đổi trạng thái và các bút toán; một relay (poll, hoặc CDC với Debezium) publish nó lên Kafka ít nhất một lần; consumer khử trùng theo event id. Chi tiết và code có trong chương Microservice Patterns; trong thiết kế này, nhắc tới nó rồi đi tiếp.\n\n**\"Exactly once\" là ảo giác bạn tự xây, không phải tính năng mua được.** Exactly-once semantics của Kafka bao trùm read-process-write *bên trong Kafka*. Nó không bao trùm một lời gọi HTTP tới Stripe, một email, hay một lần ghi Postgres nằm ngoài Kafka transaction. Thứ bạn xây được là **hiệu ứng exactly-once**: at-least-once delivery + bên nhận idempotent (dedupe key, unique constraint, conditional update). Hãy nói câu này trong interview.\n\n**Đối soát: tin, nhưng phải kiểm.** Kể cả với code hoàn hảo, hệ thống tiền vẫn bị lệch — webhook bị mất, PSP tự điều chỉnh, phí bạn chưa mô hình hóa, ngân hàng trả lại tiền, chênh lệch tỷ giá. Đối soát so sánh các nguồn ghi nhận độc lập và biến mỗi chênh lệch thành một \"break\" được theo dõi:\n- **Trong ngày:** tìm payment kẹt ở `unknown`, `requires_action` hoặc `processing` quá N phút; hỏi PSP; áp chuyển trạng thái.\n- **Hằng ngày (sổ cái so với PSP):** tải báo cáo settlement/balance transaction của PSP; khớp từng dòng với sổ cái theo id của PSP. Phân loại chênh lệch: *thiếu trong sổ cái* (ghi bổ sung), *thiếu ở PSP* (điều tra: bug hay đã đảo), *lệch số tiền/loại tiền* (phí, tỷ giá, capture một phần), *lệch thời điểm* (mai mới settle — kiểm lại trước khi báo).\n- **Ngân hàng so với payout của PSP:** xác nhận số tiền PSP nói đã chi trả thực sự đã về tài khoản ngân hàng.\n- **Bất biến nội bộ:** mọi journal transaction đều cân; tài khoản clearing tiến về 0 sau khi settle; tổng các khoản phải trả người bán khớp với số đang nợ.\nBreak được xử lý bằng **bút toán điều chỉnh mới** do người duyệt, không bao giờ bằng cách sửa lịch sử. Theo dõi số lượng và tuổi của các break đang mở — đó là chỉ số sức khỏe của một hệ thống thanh toán."
+    },
+    {
+      "type": "diagram",
+      "caption": "Đối soát ba chiều hằng ngày. Các nguồn độc lập được khớp theo mã tham chiếu; mọi dòng không khớp hoặc lệch trở thành một break, được xử lý bằng bút toán điều chỉnh, không bao giờ bằng cách sửa."
+    },
+    {
+      "type": "explanation",
+      "title": "Thu hẹp phạm vi PCI và bảo mật",
+      "content": "**PCI DSS** áp dụng cho bất kỳ ai lưu trữ, xử lý hoặc truyền dữ liệu chủ thẻ. Phiên bản hiện hành là **PCI DSS v4.0.1** (v4.0 hết hiệu lực cuối năm 2024, và các yêu cầu từng được hẹn ngày áp dụng đã trở thành bắt buộc từ 31/3/2025). Quyết định kiến trúc hiệu quả nhất là **giữ số thẻ ra khỏi hệ thống của bạn**:\n- Dùng **trang thanh toán do PSP host, redirect, hoặc các field dạng iframe** của PSP. Số thẻ đi thẳng từ trình duyệt tới PSP; bạn nhận về một token (`pm_…`). Merchant mà mọi thành phần trang thanh toán đều đến từ một provider tuân thủ PCI thường có thể tự đánh giá bằng bảng câu hỏi ngắn **SAQ A**; từ bản sửa đổi 2025, nó còn yêu cầu bạn xác nhận website không bị tấn công bằng script có thể ảnh hưởng tới trang thanh toán (nên hãy kiểm soát script bên thứ ba trên trang checkout). Nếu code trên trang của bạn có thể ảnh hưởng tới cách dữ liệu thẻ được thu thập, bạn rơi vào **SAQ A-EP** lớn hơn; tự lưu hay xử lý số thẻ nghĩa là phải đánh giá đầy đủ.\n- **Không bao giờ lưu CVV/CVC** sau authorization (bị cấm), không bao giờ log số thẻ (lọc log request, error tracker và analytics), chỉ lưu token, hãng thẻ, 4 số cuối và ngày hết hạn.\n- **Secret**: API key của PSP và webhook secret nằm trong secret manager, key giới hạn quyền cho từng service, xoay vòng không downtime.\n- **Phân quyền**: hoàn tiền và điều chỉnh thủ công là thao tác đặc quyền có audit log và, với số tiền lớn, cần người duyệt thứ hai.\n- **Gian lận và lạm dụng**: chấm điểm rủi ro của PSP, 3-D Secure (Strong Customer Authentication theo PSD2 ở châu Âu), giới hạn tần suất theo thẻ/user/IP, và cảnh báo khi hoàn tiền tăng đột biến."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 7 — Lựa chọn consistency, bottleneck và mở rộng",
+      "content": "**Consistency: chọn CP cho tiền.** Sổ cái và trạng thái payment nằm trên một primary quan hệ strongly consistent với **replica đồng bộ** (để failover không mất transaction đã commit, RPO ≈ 0). Khi primary hỏng, từ chối thanh toán trong một phút là chấp nhận được; nhận thanh toán mà không ghi được thì không. Read replica dùng tốt cho dashboard và báo cáo, **không** dùng cho \"ví này còn đủ tiền không?\".\n\n**Isolation level.** Hiếm khi bạn cần `SERIALIZABLE` ở mọi nơi. `READ COMMITTED` cộng **conditional update** (`WHERE status = 'authorized'`, `WHERE balance_minor >= $amount`), unique constraint, và row lock ở chỗ buộc phải đọc rồi mới ghi là đủ cho payment. Dùng `SERIALIZABLE` (kèm retry khi gặp serialization failure) cho các bất biến phức tạp trên nhiều dòng. Chương Transaction Isolation Levels giải thích các anomaly.\n\n**Bottleneck:**\n- **Tài khoản nóng (hot account).** Payment nào cũng chạm tới `platform_revenue` và `psp_clearing`. Nếu bạn duy trì một dòng số dư cho chúng, mọi payment phải xếp hàng trên row lock đó — một trần cứng cỡ vài trăm tới vài nghìn update mỗi giây. Cách sửa: không giữ số dư đồng bộ cho tài khoản nội bộ (tính từ bút toán + snapshot), **tách tài khoản nóng thành N tài khoản con** và cộng lại khi đọc, hoặc ghi bút toán của tài khoản nội bộ theo **lô**. Chỉ những tài khoản cần kiểm tra \"đủ tiền không?\" đồng bộ (ví của khách) mới giữ dòng số dư có khóa — và chúng không nóng.\n- **Latency và sự cố của PSP.** Giới hạn timeout, circuit breaker, và trạng thái `unknown` thay vì báo lỗi. Một số merchant lớn tích hợp hai PSP và định tuyến theo khu vực, chi phí hoặc độ sẵn sàng; \"failover\" chỉ áp dụng cho payment *mới* — authorization đã có thì nằm ở PSP đã tạo ra nó.\n- **Sổ cái phình to.** Partition theo tháng, snapshot cho số dư, lưu trữ partition cũ, và stream bút toán sang warehouse để làm báo cáo thay vì chạy query nặng trên primary.\n- **Scale out.** Khi một primary không đủ, shard theo **merchant/tài khoản**, giữ mỗi journal transaction trên một shard. Dịch chuyển tiền giữa các shard (tài khoản nền tảng ↔ người bán) thành hai transaction liên kết bằng transfer id qua một tài khoản clearing — hoặc dùng distributed SQL database (Spanner, CockroachDB) và trả giá bằng latency.\n- **Multi-region.** Thường là active-passive cho sổ cái; phục vụ checkout từ region gần nhất nhưng commit dịch chuyển tiền ở region chính.\n\n**Giám sát:** tỷ lệ authorization thành công theo PSP/hãng thẻ/quốc gia, p99 latency của PSP, số lượng và tuổi của payment `unknown`, độ trễ webhook và số lần chữ ký sai, break đối soát (số lượng, tuổi, số tiền), tỷ lệ hoàn tiền, và kết quả kiểm tra bất biến \"sổ cái cân\"."
+    },
+    {
+      "type": "explanation",
+      "title": "Câu hỏi này xuất hiện thế nào trong interview",
+      "content": "**Đề bài thường gặp:** \"Thiết kế hệ thống thanh toán cho một trang thương mại điện tử\", \"Thiết kế charge API của Stripe\" hoặc \"một ví điện tử\", \"Thiết kế sổ cái cho một marketplace có chi trả cho người bán\", \"Làm sao ngăn trừ tiền hai lần?\", \"Một request thanh toán bị timeout — giờ làm gì?\", \"Bạn đối soát với ngân hàng thế nào?\"\n\n**Khung của một câu trả lời mạnh:**\n1. *Requirements:* PSP (không phải các tổ chức thẻ), authorize/capture/refund, có phải marketplace không, sổ cái và chi trả, đúng đắn hơn availability.\n2. *Ước lượng:* ~100–1.000 TPS — nhỏ; tính đúng đắn, không phải quy mô, dẫn dắt thiết kế; ~7 TB/năm sổ cái → partition.\n3. *API:* tiền là số nguyên đơn vị nhỏ nhất + loại tiền, `Idempotency-Key` cho mọi thao tác ghi, `order_id` unique.\n4. *Data model:* payment + state machine, idempotency key, webhook event, outbox, sổ cái bút toán kép.\n5. *Thiết kế tổng thể:* hosted fields → token → payment service → PSP với key dẫn xuất; một DB transaction cho trạng thái + sổ cái + outbox; webhook; đối soát.\n6. *Deep dive:* xử lý timeout/unknown, xác thực và thứ tự webhook, bất biến sổ cái và bút toán đảo, tài khoản nóng.\n\n**Câu trả lời mid-level:** một bảng payments có cột status, gọi Stripe, xử lý webhook, dùng transaction, \"thêm idempotency\".\n\n**Câu trả lời senior bổ sung thêm:**\n- Idempotency ở *mọi* chặng, với key dẫn xuất cho chặng sau, và trạng thái `unknown` cho timeout mơ hồ.\n- Sổ cái bút toán kép, append-only, với bất biến cân bằng được database ép buộc; sửa sai bằng bút toán đảo; số dư tính bằng tổng + snapshot.\n- State machine được ép bằng conditional update; xử lý đơn điệu webhook sai thứ tự; lấy lại object từ PSP.\n- \"Hiệu ứng exactly-once = at-least-once + bên nhận idempotent\"; outbox cho event.\n- Đối soát là một thành phần hạng nhất với hàng đợi break và bút toán điều chỉnh.\n- Thu hẹp phạm vi PCI bằng kiến trúc (hosted fields → SAQ A), không phải bằng giấy tờ.\n- Hiểu về tài khoản nóng, thời hạn authorization, và vì sao CP là lựa chọn đúng ở đây.\n\n**Câu hỏi nối tiếp nên chuẩn bị:** \"Xử lý hoàn tiền một phần thế nào?\" (dòng refunds + kiểm tra `refunded ≤ captured` + journal transaction riêng). \"Chi trả cho người bán thế nào?\" (job payout theo lịch cộng số dư phải trả, tạo bản ghi payout có idempotency, ghi bút toán khi PSP/ngân hàng xác nhận). \"Hỗ trợ nhiều loại tiền thế nào?\" (tài khoản theo từng loại tiền, quy đổi là transaction riêng với tỷ giá được ghi lại). \"Nếu database sập thì sao?\" (từ chối payment mới; đừng xếp hàng những lần trừ tiền thẻ mà bạn không ghi lại được)."
+    },
+    {
+      "type": "callout",
+      "content": "**Đừng bao giờ biến \"tôi không biết\" thành \"thất bại\".** Khi PSP timeout, lần trừ tiền có thể đã thành công. Đánh dấu payment `unknown`, retry với cùng idempotency key dẫn xuất hoặc hỏi PSP, chặn payment mới cho cùng đơn tới khi có kết quả, và để webhook cùng đối soát chốt lại. Phần lớn các vụ trừ tiền hai lần ngoài đời đến từ việc coi một timeout mơ hồ là thất bại rồi để khách thử lại.\n\n**Những sai lầm thường gặp khác:**\n- **Dùng số thực cho tiền** (`DOUBLE`, JavaScript `0.1 + 0.2`), hoặc mặc định mọi loại tiền đều có 2 chữ số thập phân.\n- **Sinh idempotency key mới cho PSP mỗi lần retry** — nó phải được dẫn xuất từ các id ổn định của chính bạn.\n- **Cập nhật số dư tại chỗ** mà không có bút toán, hoặc xóa/sửa dòng sổ cái để \"chữa\" sai sót.\n- **Tin vào thứ tự hoặc việc tới nơi của webhook**, hoặc xử lý chúng đồng bộ trước khi xác nhận.\n- **Parse JSON trước khi xác thực chữ ký**, làm hỏng việc xác thực (hoặc bỏ luôn bước này).\n- **Publish event bên ngoài DB transaction** (dual write) thay vì dùng outbox.\n- **Tuyên bố Kafka exactly-once giải quyết được thanh toán.** Nó không bao trùm lời gọi tới PSP.\n- **Để dữ liệu thẻ chạm vào server hay log** trong khi hosted field/iframe đã có thể giữ bạn ở SAQ A.\n- **Thiết kế thừa cho quy mô** (shard từ ngày đầu, NoSQL cho sổ cái) với tải chỉ vài trăm TPS."
+    },
+    {
+      "type": "callout",
+      "content": "**Câu tóm tắt mà interviewer muốn nghe:** \"Mọi thao tác ghi đều idempotent với key dẫn xuất từ id của chính chúng tôi, payment là một state machine được ép bằng conditional update, mọi dịch chuyển tiền là một transaction bút toán kép cân bằng, append-only, được commit cùng một event outbox, và đối soát với PSP và ngân hàng bắt nốt những gì còn lọt.\""
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Thanh toán là bài toán đúng đắn, không phải bài toán quy mô**: ~100–1.000 TPS vừa với một primary quan hệ strongly consistent có replica đồng bộ; chọn CP cho tiền.",
+        "**Tiền = số nguyên đơn vị nhỏ nhất + mã tiền tệ ISO 4217** (`bigint`); các loại tiền có 0, 2 hoặc 3 chữ số thập phân; không bao giờ dùng số thực; làm tròn và phân bổ phần dư một cách tường minh.",
+        "**Idempotency ở mọi chặng**: `Idempotency-Key` của client (lưu kèm hash request và response; 422 khi lệch, 409 khi đang xử lý), key dẫn xuất tất định tới PSP, khử trùng webhook theo event id, unique constraint trong DB, khử trùng theo event id ở consumer.",
+        "**PSP timeout ⇒ `unknown`, không bao giờ `failed`**: retry với cùng key hoặc hỏi PSP; chặn payment mới cho đơn đó; webhook và đối soát chốt kết quả.",
+        "**State machine** (created → authorized → captured → refunded, cộng declined/voided/expired/unknown) được ép bằng conditional update (`WHERE status = 'authorized'`); trạng thái kết thúc giữ nguyên; event sai thứ tự không bao giờ đẩy payment lùi lại.",
+        "**Sổ cái bút toán kép**: journal transaction có ≥ 2 bút toán, nợ = có (ép lúc commit), append-only; sửa sai bằng bút toán đảo hoặc điều chỉnh; ghi sổ idempotent nhờ `UNIQUE (source_type, source_id)`.",
+        "**Webhook**: xác thực HMAC trên body thô kèm ngưỡng timestamp, lưu theo event id, xác nhận nhanh, xử lý bất đồng bộ, lấy lại trạng thái từ PSP; đừng dựa vào thứ tự hay việc chắc chắn tới nơi.",
+        "**Outbox** cho event trong cùng DB transaction; \"exactly-once\" = at-least-once delivery + hiệu ứng idempotent — Kafka EOS không bao trùm lời gọi PSP.",
+        "**Đối soát**: trong ngày cho payment bị kẹt, hằng ngày giữa sổ cái, PSP và ngân hàng; hàng đợi break; sửa bằng bút toán mới.",
+        "**PCI**: hosted fields/iframe giữ dữ liệu thẻ khỏi server của bạn (SAQ A theo PCI DSS v4.0.1); không bao giờ lưu CVV hay log số thẻ. **Tài khoản nóng**: tránh dòng số dư có khóa cho tài khoản nền tảng — tính ra, snapshot hoặc tách nhỏ."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Lời gọi tới PSP để authorize một payment bị timeout. Payment service nên làm gì?",
+      "options": [
+        "Đánh dấu payment thất bại và đề nghị khách thử lại",
+        "Retry ngay với idempotency key mới để PSP coi đó là một request mới",
+        "Đánh dấu payment unknown, retry với cùng idempotency key dẫn xuất hoặc hỏi PSP, và chặn payment mới cho đơn đó tới khi có kết quả",
+        "Void authorization rồi tạo payment mới"
+      ],
+      "explanation": "Timeout nghĩa là chưa biết kết quả: thẻ có thể đã được authorize. Đánh dấu thất bại là mời khách trả tiền lần nữa (trừ tiền hai lần), còn key mới thì vô hiệu hóa cơ chế khử trùng của PSP. Retry với cùng key tất định là an toàn vì PSP trả về kết quả cũ. Chưa có gì để void cho tới khi bạn biết authorization có tồn tại."
+    },
+    {
+      "id": "q2",
+      "question": "Vì sao idempotency key gửi tới PSP được dẫn xuất từ id của chính bạn (ví dụ \"pay_123:authorize\") thay vì sinh ngẫu nhiên cho mỗi lần gọi?",
+      "options": [
+        "Để lần retry sau crash hoặc timeout gửi cùng key, và PSP trả kết quả cũ thay vì trừ tiền lần nữa",
+        "Vì PSP từ chối UUID ngẫu nhiên làm idempotency key",
+        "Để key ngắn hơn và tiết kiệm băng thông",
+        "Để PSP sắp xếp được các request theo payment id"
+      ],
+      "explanation": "Idempotency chỉ hoạt động nếu lần retry mang cùng key với lần thử đầu tiên. Key sinh mỗi lần gọi sẽ mới ở mỗi lần retry, và nếu process của bạn đã crash thì key đó cũng mất luôn. Dẫn xuất từ id ổn định (payment id + thao tác) nghĩa là lần retry nào, từ instance nào, cũng tạo lại được đúng key đó."
+    },
+    {
+      "id": "q3",
+      "question": "Một client dùng lại idempotency key cho một request có số tiền khác. Server nên làm gì?",
+      "options": [
+        "Thực thi request mới, vì số tiền đã khác",
+        "Lặng lẽ trả về response đã lưu của request đầu tiên",
+        "Từ chối (ví dụ 422), vì key bị dùng lại với tham số khác",
+        "Ghi đè request đã lưu bằng tham số mới"
+      ],
+      "explanation": "Server lưu hash của request gốc cùng với key. Body khác dưới cùng một key là bug của client; thực thi nó có thể trừ sai số tiền, còn lặng lẽ phát lại response cũ thì che mất bug. Stripe và các API tương tự trả lỗi trong trường hợp này."
+    },
+    {
+      "id": "q4",
+      "question": "Trong sổ cái bút toán kép, bạn nên sửa một lần capture bị ghi hai lần do bug như thế nào?",
+      "options": [
+        "UPDATE các bút toán trùng thành số tiền 0",
+        "DELETE journal transaction trùng và các bút toán của nó",
+        "Sửa cột số dư tài khoản thành giá trị đúng",
+        "Ghi một transaction đảo với nợ và có đổi chiều, liên kết với bản trùng qua reverses_id"
+      ],
+      "explanation": "Sổ cái là append-only để lịch sử luôn kiểm toán được. Bút toán đảo đưa bản trùng về 0 mà vẫn giữ lại bằng chứng chuyện gì đã xảy ra và đã được sửa lúc nào. Update, delete và sửa số dư đều xóa dấu vết đó, trong khi kiểm toán và đối soát phụ thuộc vào nó."
+    },
+    {
+      "id": "q5",
+      "question": "Cơ chế nào đảm bảo ngay trong database rằng một journal transaction không bao giờ được commit khi nợ ≠ có?",
+      "options": [
+        "Một CHECK constraint trên journal_entries rằng amount_minor > 0",
+        "Một deferred constraint trigger cộng các bút toán theo transaction và loại tiền lúc COMMIT và báo lỗi nếu tổng không bằng 0",
+        "Một unique constraint trên (source_type, source_id)",
+        "Chạy kiểm tra cân bằng trong một job hằng đêm"
+      ],
+      "explanation": "Quy tắc này trải trên nhiều dòng, nên CHECK ở mức dòng không diễn đạt được, và nó phải chạy sau khi mọi bút toán đã được insert. Đó là lý do trigger được hoãn tới lúc commit. Unique constraint làm việc ghi sổ idempotent nhưng không nói gì về cân bằng. Job hằng đêm chỉ phát hiện vấn đề khi dữ liệu sai đã nằm trong đó."
+    },
+    {
+      "id": "q6",
+      "question": "Webhook đến sai thứ tự: charge.refunded được xử lý trước payment_intent.succeeded của cùng một payment. Cách xử lý chắc chắn nhất là gì?",
+      "options": [
+        "Xử lý webhook đúng theo thứ tự đến và ghi đè trạng thái mỗi lần",
+        "Từ chối webhook đến sai thứ tự để PSP gửi lại sau",
+        "Coi mỗi webhook là một thông báo: lấy lại object từ API của PSP (hoặc chỉ áp chuyển trạng thái hợp lệ và đơn điệu) để event đến muộn không đẩy payment lùi lại",
+        "Sắp xếp webhook theo timestamp trước khi xử lý"
+      ],
+      "explanation": "PSP không đảm bảo thứ tự gửi, và timestamp cũng không giải quyết trọn vẹn (event có thể trùng giây, còn lần retry thì đến muộn hơn nhiều). Ghi đè trạng thái cho phép một event cũ hủy trạng thái mới hơn. Lấy lại object cho bạn sự thật hiện tại từ PSP, còn chuyển trạng thái đơn điệu thì từ chối đi lùi. Từ chối event chỉ khiến PSP retry nhiều hơn."
+    },
+    {
+      "id": "q7",
+      "question": "Vì sao việc xác thực chữ ký webhook phải dùng body thô của request?",
+      "options": [
+        "Vì HMAC được tính trên đúng các byte đã gửi; parse rồi serialize lại JSON có thể đổi khoảng trắng hoặc thứ tự key và làm phép so sánh sai",
+        "Vì body thô nhỏ hơn và hash nhanh hơn",
+        "Vì route webhook không được phép parse JSON",
+        "Vì timestamp chỉ có trong body thô"
+      ],
+      "explanation": "HMAC được tính trên byte. JSON mà framework của bạn parse rồi stringify lại gần như không bao giờ giống từng byte với thứ PSP đã gửi, nên xác thực thất bại, rồi developer \"sửa\" bằng cách tắt luôn bước kiểm tra. Hãy cấu hình route giữ lại body thô (ví dụ express.raw)."
+    },
+    {
+      "id": "q8",
+      "question": "Tài khoản platform_revenue nhận một bút toán cho mỗi payment, và bạn giữ số dư của nó trong một dòng được cập nhật bằng SELECT … FOR UPDATE. Lúc cao điểm, payment chậm hẳn đi. Cách sửa tốt nhất là gì?",
+      "options": [
+        "Chuyển sổ cái sang database NoSQL",
+        "Chuyển cả database sang isolation SERIALIZABLE",
+        "Ngừng duy trì số dư có khóa đồng bộ cho tài khoản nội bộ nóng đó: tính từ bút toán cộng snapshot, tách thành tài khoản con, hoặc ghi bút toán theo lô",
+        "Bỏ quy tắc bút toán kép cho tài khoản nội bộ"
+      ],
+      "explanation": "Mọi payment chờ cùng một row lock, nên throughput bị chặn bởi thời gian giữ khóa. Tài khoản nội bộ không cần kiểm tra \"đủ tiền không?\" theo thời gian thực, nên số dư của chúng có thể tính ra hoặc chia nhỏ. SERIALIZABLE còn thêm abort chồng lên contention, còn NoSQL hay bỏ bút toán kép thì đánh đổi tính đúng đắn mà vẫn không hết điểm nóng."
+    },
+    {
+      "id": "q9",
+      "question": "Nhận định nào về \"exactly-once\" trong pipeline thanh toán là đúng?",
+      "options": [
+        "Exactly-once semantics của Kafka đảm bảo lần trừ tiền ở PSP diễn ra đúng một lần",
+        "Exactly-once là một hiệu ứng được xây từ at-least-once delivery cộng bên nhận idempotent như dedupe key, unique constraint và conditional update",
+        "Exactly-once delivery được đảm bảo nhờ dùng HTTPS giữa các service",
+        "Exactly-once đòi hỏi two-phase commit giữa database của bạn và PSP"
+      ],
+      "explanation": "Kafka transaction bao trùm việc đọc và ghi bên trong Kafka, không phải side effect bên ngoài như lời gọi HTTP tới PSP. PSP không tham gia two-phase commit. Cách làm thực tế là gửi ít nhất một lần và cho mọi bên nhận tự khử trùng, cho ra kết quả giống như exactly once."
+    },
+    {
+      "id": "q10",
+      "question": "Lựa chọn kiến trúc nào giảm phạm vi PCI DSS của bạn nhiều nhất?",
+      "options": [
+        "Mã hóa số thẻ trong database của bạn bằng AES-256",
+        "Chỉ lưu mã CVV trong bộ nhớ để mua lại nhanh hơn",
+        "Chỉ log số thẻ trên server nằm trong private subnet",
+        "Thu thập thông tin thẻ trong trang do PSP host hoặc field dạng iframe để số thẻ không bao giờ tới server của bạn, và chỉ lưu token"
+      ],
+      "explanation": "Nếu dữ liệu thẻ không bao giờ chạm hệ thống của bạn, phần lớn yêu cầu PCI không áp dụng cho chúng. Merchant dùng trang host hoàn toàn hoặc field iframe thường tự đánh giá được bằng SAQ A. Mã hóa số thẻ đã lưu vẫn giữ bạn nằm trọn trong phạm vi. Lưu CVV sau authorization bị cấm, và log số thẻ ở bất kỳ đâu là vi phạm nghiêm trọng."
+    }
+  ]
+}

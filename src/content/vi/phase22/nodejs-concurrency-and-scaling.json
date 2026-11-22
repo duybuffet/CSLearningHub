@@ -1,0 +1,237 @@
+{
+  "sourceHash": "a467ea089b42",
+  "title": "Concurrency và scaling trong Node.js",
+  "tagline": "Khi nào dùng worker_threads, child process, cluster hay thêm pod, cách giới hạn concurrency cho các lời gọi ra ngoài, và vì sao code single-threaded vẫn có race condition.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "\"Node là single-threaded, vậy nó scale thế nào?\" là một trong những câu hỏi interview Node phổ biến nhất, và các câu trả lời yếu thường dừng ở \"nhờ event loop\". Câu trả lời thật là cả một hộp đồ nghề, và một kỹ sư senior biết dụng cụ nào hợp với nút thắt nào:\n\n- **Việc I/O-bound** (phần lớn API: chờ database, gọi service khác) scale bằng async concurrency trong một process. Giới hạn nằm ở phía downstream, nên bạn cần **giới hạn concurrency** và **connection pool**, chứ không cần thêm thread.\n- **Việc CPU-bound** (xử lý ảnh, render PDF, hash, biến đổi JSON lớn) block event loop. Nó cần **`worker_threads`**, một **child process**, hoặc một service riêng.\n- **Throughput vượt quá một core** cần **thêm process**: module `cluster` hoặc PM2 trên một VM, hoặc phổ biến hơn hiện nay là thêm replica container sau một load balancer trong Kubernetes.\n\nVà vì mỗi `await` là một điểm mà request khác có thể chạy chen vào, Node single-threaded vẫn có **race condition**. Bug check-then-act, lost update và cache stampede là họ hàng async của các race giữa thread mà bạn đã gặp ở các chương hệ điều hành.\n\nChương này giả định bạn đã nắm mô hình runtime trong Node.js Runtime Internals (loop, threadpool, chuyện block loop) và xây các quyết định scaling lên trên đó."
+    },
+    {
+      "type": "analogy",
+      "title": "Một tổng đài",
+      "content": "Một **tổng đài viên** cực nhanh (event loop) xử lý mọi cuộc gọi. Phần lớn cuộc gọi là kiểu \"xin giữ máy để tôi hỏi kho\" (I/O). Tổng đài viên cho khách giữ máy, nhận cuộc gọi tiếp theo, rồi quay lại khi kho trả lời, nên một người có thể xoay xở với hàng trăm khách. Nhưng nếu kho chỉ có **10 đường dây** (DB connection pool), bắt 500 khách giữ máy cùng lúc không làm kho nhanh hơn. Nó chỉ tạo ra một hàng chờ dài. Vì vậy bạn **giới hạn số người được chuyển xuống kho cùng lúc**.\n\nCó những khách cần một phép tính kéo dài 20 phút (việc CPU-bound). Nếu tổng đài viên tự làm, mọi đường dây khác reo mà không ai bắt. Nên tổng đài có **các chuyên viên ở phòng sau** (`worker_threads`). Tổng đài viên luồn một tờ ghi chú qua khe cửa và tiếp tục nghe máy. Một số việc được giao cho **nhà thầu bên ngoài** có văn phòng riêng (một child process chạy ffmpeg).\n\nKhi một tổng đài viên không đủ, bạn **mở thêm tổng đài** (process hoặc pod) dùng chung một số điện thoại (load balancer). Các tổng đài không dùng chung cuốn sổ tay, nên mọi thứ họ cần thống nhất phải nằm trong một **sổ cái chung** (database hoặc Redis). Và hai tổng đài viên cùng sửa một dòng trong sổ cái thì cần có luật, nếu không cả hai sẽ cùng bán chiếc ghế cuối cùng."
+    },
+    {
+      "type": "explanation",
+      "title": "CPU-bound hay I/O-bound: tính toán trước đã",
+      "content": "Một request handler tiêu tốn thời gian theo hai cách: **chạy trên CPU** (JavaScript của bạn, serialize JSON, render template, GC) và **chờ** (DB, HTTP, disk). Chỉ thời gian chạy trên CPU mới chiếm event loop.\n\n- Nếu một request tốn **2 ms CPU** và 50 ms chờ, một process hoàn thành được tối đa khoảng **500 request/s** (1000 ms / 2 ms), bất kể nó giữ bao nhiêu request đang chạy. Lúc đó event loop utilization (ELU) gần bằng 1, và latency tăng theo hàng đợi.\n- Nếu nó tốn **0,2 ms CPU**, mức trần là khoảng 5.000 req/s mỗi process. Khi đó giới hạn thật nằm ở downstream: kích thước DB pool, rate limit của đối tác, mạng.\n\nCách nhận biết bạn đang ở trường hợp nào: **ELU gần 1 và một core chạy 100%** nghĩa là CPU-bound, nên hãy profile (`--cpu-prof`), tối ưu, chuyển việc ra ngoài, hoặc thêm process. **ELU thấp mà latency cao** nghĩa là I/O-bound, nên hãy xem thời gian chờ pool, query chậm và latency của downstream. Thêm process cho một service I/O-bound nhiều khi còn làm *tệ hơn*, vì mỗi process lại mang thêm một connection pool tới một database vốn đã quá tải.\n\nNhững việc nặng CPU thường gặp trong backend Node: xử lý ảnh và video, tạo PDF/Excel, hash password, nén, `JSON.parse`/`stringify` cỡ lớn, ký mật mã hàng loạt, server-side rendering, biến đổi dữ liệu trên 100k+ dòng, và ML inference."
+    },
+    {
+      "type": "diagram",
+      "caption": "Chọn công cụ concurrency theo nút thắt. Phần lớn việc của API nằm ở nhánh trái. Chỉ chuyển ra ngoài những việc CPU thật sự, và scale out bằng process hoặc pod khi một core đã bão hòa."
+    },
+    {
+      "type": "explanation",
+      "title": "worker_threads: thread thật, heap riêng",
+      "content": "`worker_threads` chạy JavaScript trên thêm các thread hệ điều hành **bên trong cùng một process**. Mỗi worker có **V8 isolate, heap và event loop riêng**. Các worker không thấy biến của nhau, nên không có state dùng chung ngoài ý muốn. Chúng dùng chung process: giới hạn bộ nhớ, file descriptor, environment và **threadpool của libuv**.\n\n**Chi phí**: tạo một worker mất cỡ **vài chục mili giây** và vài MB bộ nhớ (một isolate mới cộng với việc nạp lại các module của bạn). Vì vậy **đừng bao giờ tạo worker cho mỗi request. Hãy giữ một pool** có kích thước theo số core (`os.availableParallelism()`, thường trừ đi một cho main thread).\n\n**Giao tiếp** bằng message passing:\n- `postMessage(value)` dùng thuật toán **structured clone**: nó copy object thường, mảng, Map, Date, typed array và error. Không gửi được function, prototype của class, socket hay kết nối DB. Clone một object 50 MB tốn thời gian thật trên *cả hai* thread.\n- **`transferList`** chuyển một `ArrayBuffer` (hoặc một `MessagePort`) **mà không copy**. Bên gửi mất quyền truy cập vào nó. Dùng cách này cho byte của ảnh và các kết quả nhị phân lớn.\n- **`SharedArrayBuffer`** là vùng nhớ mà cả hai thread cùng thấy một lúc, được điều phối bằng `Atomics` (phần tiếp theo).\n\n**Lỗi**: một exception không được bắt trong worker sẽ kết thúc worker đó và emit `'error'` trên object `Worker` ở main thread. Nếu không có listener, lỗi đó cũng làm crash luôn main thread. Dùng `resourceLimits` (`maxOldGenerationSizeMb`) để một tác vụ chạy mất kiểm soát không nuốt hết bộ nhớ của process.\n\n**Khi worker không giúp được gì**: việc I/O-bound (worker cũng chỉ ngồi chờ), các tác vụ nhỏ mà chi phí clone lớn hơn cả việc cần làm, và các library vốn đã chạy ngoài main thread. `sharp` (libvips) và `bcrypt` đã dùng thread native, nên bọc chúng trong worker chỉ thêm overhead mà không thêm song song."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Phép so sánh cho thấy cả hai lợi ích. Main loop vẫn tick đều trong lúc pool tính toán, và bốn job độc lập chạy song song trên các core riêng. Trên main thread, cùng khối việc đó làm đứng mọi timer suốt 210 ms. Bản phác thảo này bao gồm phần cốt lõi mà interviewer hay yêu cầu bạn tự viết (danh sách worker rảnh, một hàng đợi FIFO, ghép response theo id). Với production, `piscina` bổ sung những gì bản phác thảo còn thiếu: thay worker bị crash, timeout và AbortSignal cho từng tác vụ, giới hạn `maxQueue` để cắt tải, và metric về mức sử dụng.",
+      "label": "Ví dụ"
+    },
+    {
+      "type": "explanation",
+      "title": "SharedArrayBuffer và Atomics",
+      "content": "Khi một `SharedArrayBuffer` được truyền cho các worker, nhiều thread cùng đọc và ghi **một vùng nhớ**. Điều này mang **data race** kinh điển quay trở lại: `counter++` gồm ba bước (đọc, cộng, ghi), và hai thread xen kẽ nhau sẽ làm mất cập nhật. JavaScript cung cấp các primitive giống hệt C cho việc này:\n- `Atomics.add`, `sub`, `and`, `or`, `exchange` và `compareExchange` thực hiện một thao tác read-modify-write không thể chia cắt. `compareExchange` là viên gạch cơ bản cho các cấu trúc lock-free và spin lock.\n- `Atomics.load`/`store` đảm bảo thứ tự (không đọc giá trị cũ hay giá trị bị ghi dở).\n- `Atomics.wait(arr, i, expected)` block thread cho tới khi một thread khác gọi `Atomics.notify(arr, i)`. Đây là primitive kiểu futex để xây mutex và semaphore. Trên trình duyệt, `wait` không được phép chạy ở main thread. Trong Node thì được, nhưng block main thread sẽ làm đứng event loop, nên ở đó hãy dùng `Atomics.waitAsync`.\n\nKhi nào shared memory đáng dùng? Dữ liệu số lớn mà nhiều worker cùng đọc (ma trận, buffer ảnh, tensor ML), ring buffer lock-free cho message tần suất cao, và các counter hay số liệu thống kê dùng chung. Với các job backend thông thường (\"render PDF này\", \"resize ảnh này\"), **message passing kèm transfer** đơn giản hơn và đủ an toàn. Shared memory là một bước tối ưu mà bạn phải chứng minh bằng số đo."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Bốn thread, mỗi thread tăng hai counter dùng chung một triệu lần. Phép `++` thường làm mất một phần lớn số lần cập nhật trên máy nhiều core (thường khoảng một nửa), và con số chính xác thay đổi sau mỗi lần chạy, đó là dấu hiệu đặc trưng của data race. `Atomics.add` thì luôn đúng 4.000.000. Đây chính là bài toán lost update giống như hai transaction database cùng làm read-modify-write, và cách sửa cũng vậy: biến read-modify-write thành một thao tác atomic duy nhất.",
+      "label": "Ví dụ"
+    },
+    {
+      "type": "explanation",
+      "title": "child_process: chương trình khác, cô lập hoàn toàn",
+      "content": "`child_process` khởi động một **process hệ điều hành** riêng. Dùng nó cho các công cụ không phải JS (ffmpeg, ImageMagick, LibreOffice, git, một script ML bằng Python), hoặc khi bạn muốn một lần crash hay memory leak trong đoạn code rủi ro được **cô lập** khỏi server.\n\n| API | Qua shell? | Output | Dùng cho |\n|---|---|---|---|\n| `spawn(cmd, args)` | không | **stream** (stdout/stderr) | công cụ chạy lâu hoặc output lớn như ffmpeg |\n| `execFile(file, args)` | không | gom vào buffer, `maxBuffer` (mặc định 1 MiB) | lệnh ngắn với output nhỏ |\n| `exec(cmdString)` | **có** | gom vào buffer | hiếm khi dùng: nó là rủi ro **command injection** với input của người dùng |\n| `fork(modulePath)` | không | kênh IPC + `process.send` | một child process Node trao đổi message |\n\nQuy tắc bảo mật: **đừng bao giờ chèn input của người dùng vào `exec`**. `` exec(`convert ${filename} out.png`) `` với `filename = \"a.png; rm -rf /\"` sẽ chạy cả hai lệnh. Hãy dùng `spawn`/`execFile` với một mảng tham số, cách này bỏ qua shell.\n\nQuy tắc vận hành: luôn xử lý `'error'` (thiếu file thực thi) và `'exit'`/`'close'` với mã khác 0, đặt timeout (option `timeout` hoặc một AbortSignal), giới hạn concurrency (10 process ffmpeg song song sẽ làm một máy 4 core quá tải), và stream output lớn thay vì gom vào buffer. Mỗi process tốn hơn nhiều so với một worker thread: một không gian địa chỉ riêng, và vài chục MB cho một child Node. Đổi lại bạn có **sự cô lập thật sự**: segfault hay OOM trong child không kéo sập server."
+    },
+    {
+      "type": "explanation",
+      "title": "Scale out: cluster, PM2, hay thêm pod",
+      "content": "Một process Node chạy JavaScript của bạn trên khoảng **một core** (cộng thêm chút trợ giúp từ GC và threadpool). Muốn dùng hết máy 8 core thì phải chạy nhiều process.\n\n**Module `cluster`**: một process primary fork ra N worker (`os.availableParallelism()`), và tất cả trông như cùng `listen()` trên một port. Primary nhận kết nối và chia cho các worker theo kiểu **round-robin** (mặc định trên mọi nền tảng trừ Windows). Nó cũng khởi động lại worker bị chết. **Cluster mode của PM2** được xây trên module này và bổ sung reload không downtime, quản lý log và monitoring.\n\nHệ quả của việc có nhiều process, dù bạn chạy theo cách nào:\n- **Không có bộ nhớ dùng chung.** Session trong bộ nhớ, counter rate limit, cache và room WebSocket trở thành của riêng từng process, nên hãy chuyển state dùng chung sang **Redis hoặc database**.\n- **Sticky session** là cần thiết cho các giao thức giữ state theo kết nối qua nhiều request (long-polling của Socket.IO), hoặc dùng một adapter dùng chung (Redis pub/sub) để process nào cũng tới được client nào.\n- Mỗi process có **DB pool riêng**, nên tổng số kết nối bị nhân lên (xem phần pooling bên dưới).\n\n**Trong Kubernetes, câu trả lời thông thường là mỗi container một process Node, và scale bằng replica.** Orchestrator đã cung cấp sẵn những gì `cluster` mang lại: restart, load balancing (Service/Ingress), health check, rolling deploy và autoscaling (HPA). Chạy `cluster` bên trong pod là thêm một supervisor thứ hai, che giấu crash khỏi probe, khiến giới hạn bộ nhớ và OOM kill đánh vào tất cả worker cùng lúc, và làm phức tạp giới hạn CPU. Hãy định cỡ pod cho một process: request khoảng **1 CPU**, đặt memory limit khớp với `--max-old-space-size` cộng headroom, và autoscale theo CPU hoặc ELU. Dùng cluster/PM2 ở nơi không có orchestrator: một VM, bare metal, hoặc một máy lớn duy nhất."
+    },
+    {
+      "type": "diagram",
+      "caption": "Hai cách chạy N process Node. Trên VM, cluster hoặc PM2 fork các worker sau một port. Trong Kubernetes, mỗi pod chạy một process và Service cân bằng tải giữa các pod. Cách nào thì state dùng chung cũng phải nằm trong Redis hoặc database."
+    },
+    {
+      "type": "explanation",
+      "title": "Giới hạn concurrency cho các lời gọi ra ngoài",
+      "content": "Cách dễ nhất để đánh sập API của đối tác, hoặc database của chính bạn, là `await Promise.all(items.map(callApi))` với 10.000 phần tử. Cả 10.000 request bắt đầu cùng lúc: bạn mở hàng nghìn socket, dính **rate limit 429**, làm cạn DB pool (request khi đó chờ trong hàng đợi của pool rồi timeout), và giữ mọi response trong bộ nhớ cùng một lúc.\n\nHãy giới hạn nó:\n- **Một bộ giới hạn concurrency** (`p-limit`, chỉ có ESM, hoặc hàm `limit()` nhỏ trong ví dụ) cho phép tối đa N tác vụ đang chạy. Chọn N theo khả năng của downstream: giới hạn mà đối tác công bố, hoặc kích thước DB pool của bạn.\n- **Một rate limiter** (`p-queue` với `intervalCap`/`interval`, hoặc token bucket, xem chương Rate Limiting) khi ràng buộc là số request *mỗi giây*, không phải số request đang chạy.\n- **Giới hạn của HTTP agent**: `http.Agent` của Node mặc định có `maxSockets: Infinity`, còn `fetch` (undici) pool kết nối theo từng origin. Dùng keep-alive để tái sử dụng kết nối, và giới hạn số socket cho mỗi host với các upstream mong manh.\n- **Gom batch**: một query `WHERE id = ANY($1)` thay vì 1.000 query một dòng, hoặc một endpoint bulk.\n- **Retry** với exponential backoff và **jitter**, chỉ cho các thao tác idempotent, và có retry budget để retry không nhân tải lên trong lúc sự cố.\n\nTrong một stream pipeline, ý tưởng tương tự là một stage có giới hạn concurrency (xem chương Streams). Trong một queue consumer, đó là setting `concurrency` của worker."
+    },
+    {
+      "type": "explanation",
+      "title": "Promise.all, allSettled, race, any: chọn combinator nào",
+      "content": "| Combinator | Settle khi | Cách dùng điển hình | Cái bẫy |\n|---|---|---|---|\n| `Promise.all` | tất cả fulfil, hoặc **lần reject đầu tiên** | các lời gọi độc lập mà cái nào cũng cần | **fail-fast không hủy các lời gọi khác**: chúng vẫn chạy và lỗi về sau của chúng bị nuốt mất |\n| `Promise.allSettled` | tất cả settle | job hàng loạt, kết quả từng phần, \"gửi thông báo tới 50 webhook\" | bạn phải tự kiểm tra từng `status` |\n| `Promise.race` | cái đầu tiên settle (thành công hay thất bại) | deadline: `race([work, timeout])` | bên thua vẫn chạy tiếp, nên timer và socket không được giải phóng |\n| `Promise.any` | **lần fulfil đầu tiên**, hoặc `AggregateError` nếu tất cả thất bại | hedged request tới các replica, nguồn dự phòng | bỏ qua lỗi cho tới khi tất cả đều thất bại |\n\nChi tiết ở mức senior:\n- **Hủy là chuyện riêng.** Muốn thật sự dừng các bên thua, hãy truyền một `AbortSignal` (`AbortSignal.timeout(ms)`, `AbortSignal.any([...])`) cho `fetch` và cho các driver hỗ trợ nó, rồi abort khi một tác vụ thất bại hoặc khi quá deadline.\n- **`await` tuần tự trong vòng lặp** là đúng khi thứ tự quan trọng hoặc downstream không chịu được tải song song. Nó sai với các lời gọi độc lập (latency là T1 + T2 + … thay vì max).\n- **Unhandled rejection**: một promise được tạo sớm và await muộn có thể reject ở giữa. Từ Node 15, một unhandled rejection làm crash process. Hãy bắt đầu việc và gắn handler (hoặc combinator) ngay lập tức."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Một lần fan-out 100 phần tử tới một đối tác chậm và hay lỗi. Với `limit(10)` cộng `allSettled`, không lúc nào có quá 10 lời gọi đang chạy, cả lượt mất khoảng 500 ms (10 đợt, mỗi đợt 50 ms), và 4 lỗi trả về dưới dạng dữ liệu thay vì làm hỏng cả batch. `Promise.all` không giới hạn dội 100 lời gọi cùng lúc vào đối tác và reject ở lỗi đầu tiên, trong khi 99 lời gọi kia vẫn chạy tới cùng. `race` cho một deadline mà không hủy gì cả. `any` trả về lần thành công đầu tiên.",
+      "label": "Ví dụ"
+    },
+    {
+      "type": "explanation",
+      "title": "Race condition trong code single-threaded",
+      "content": "Không có hai callback nào chạy cùng lúc, nên code **đồng bộ** giữa hai `await` là atomic. Nhưng **mỗi `await` là một điểm nhường**, và state dùng chung có thể bị thay đổi bất kỳ lúc nào trước khi hàm của bạn chạy tiếp. Các bug kinh điển:\n- **Check-then-act xuyên qua một await**: đọc số dư, `await`, ghi số dư − amount. Hai request đồng thời cùng thấy 100 và cùng rút 80. Cùng hình dạng đó gây ra đặt trùng một ghế, gửi email chào mừng hai lần, hay hai đơn \"đầu tiên\" cùng nhận một coupon.\n- **Lost update**: read-modify-write trên một cột JSON hoặc một object trong cache. Request nào ghi sau cùng sẽ âm thầm ghi đè request kia.\n- **Khởi tạo trùng lặp**: `if (!client) client = await connect()` bị 50 request đồng thời gọi lúc khởi động sẽ mở 50 kết nối. Cách sửa: memoize **promise**, không phải kết quả (`clientPromise ??= connect()`).\n- **Cache stampede**: một key nóng hết hạn, và 1.000 request đồng thời cùng miss rồi cùng query database. Cách sửa: **single-flight** (dùng chung một promise đang chạy cho mỗi key), stale-while-revalidate, hoặc một lock ngắn trong Redis.\n\n**Các cách sửa, từ cục bộ tới toàn cục:**\n1. **Trong một process**: một mutex bằng promise theo từng key, hoặc một map single-flight. Rẻ, nhưng **vô dụng khi bạn chạy từ 2 process hay pod trở lên**, vì mỗi cái có bộ nhớ riêng.\n2. **Trong database (cách sửa thật)**: một câu lệnh atomic (`UPDATE ... SET balance = balance - $1 WHERE id = $2 AND balance >= $1`, rồi kiểm tra số dòng bị ảnh hưởng), **unique constraint** (để DB từ chối bản ghi trùng), `SELECT ... FOR UPDATE` bên trong một transaction, hoặc **optimistic locking** với một cột `version`. Xem chương Transaction Isolation Levels.\n3. **Giữa các service**: **idempotency key** cho các request bị retry, và distributed lock (Redis `SET key value NX PX`) chỉ khi có fencing token và bạn hiểu rõ các kiểu thất bại của nó."
+    },
+    {
+      "type": "diagram",
+      "caption": "Check-then-act xuyên qua await. Cả hai request đều đọc số dư trước khi bên nào kịp ghi, nên cả hai đều qua được bước kiểm tra. Code giữa hai await là atomic, nhưng khoảng hở tại mỗi await thì không."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Phiên bản có race \"rút\" 160 từ số dư 100, và số dư lưu lại cuối cùng là 20, cũng sai luôn. Đó là lost update cộng với vi phạm bất biến cùng một lúc, mà không có thread nào cả. Mutex bằng chuỗi promise sửa được trong một process. Trong interview, hãy nói ngay rằng nó hỏng khi có hai pod. Câu update có điều kiện atomic sửa được ở mọi nơi, vì database tuần tự hóa việc kiểm tra và việc ghi. Đây là câu trả lời mà interviewer muốn nghe.",
+      "label": "Ví dụ"
+    },
+    {
+      "type": "explanation",
+      "title": "Connection pooling tới database",
+      "content": "Mở một kết nối Postgres tốn một lần bắt tay TCP, thường kèm TLS, xác thực, và một **backend process mới trên server** (mỗi cái vài MB RAM). Quá chậm và quá nặng để làm cho mỗi request. Một **pool** giữ sẵn N kết nối mở và cho mỗi query mượn một cái.\n\nNhững điều cần biết với `pg` (node-postgres), và tương tự với mysql2, Prisma và Knex:\n- `new Pool({ max: 10 })`: **10 là giá trị `max` mặc định**. `pool.query()` tự lấy một kết nối ra rồi tự trả lại. Với `pool.connect()` bạn **bắt buộc** phải gọi `client.release()` trong `finally`, nếu không pool sẽ rò rỉ cho tới khi mọi request đều treo.\n- **Một transaction phải chạy trên một client** (`BEGIN`, các query, `COMMIT` trên cùng một kết nối đã lấy ra). Chạy `BEGIN` qua `pool.query` sẽ gửi mỗi câu lệnh tới một kết nối ngẫu nhiên.\n- Đặt `connectionTimeoutMillis` (chờ kết nối rảnh tối đa bao lâu, để request thất bại nhanh thay vì treo), `idleTimeoutMillis`, và một `statement_timeout` phía server.\n\n**Việc định cỡ là phép tính ở mức cả fleet**: tổng số kết nối = số pod × số process mỗi pod × `max`. 30 pod × 10 = 300, nhưng `max_connections` mặc định của Postgres là 100, và mỗi kết nối tốn bộ nhớ server. Vì Node là single-threaded, pool **5–20** cho mỗi process thường là đủ. Pool lớn hơn chỉ dời hàng đợi vào trong database, nơi tranh chấp làm mọi thứ chậm hơn. Khi fleet lớn hoặc có autoscale, hãy đặt **PgBouncer** (transaction pooling) hoặc một proxy managed (RDS Proxy) ở phía trước, và theo dõi thời gian chờ pool cùng số kết nối đang được mượn.\n\nĐiều tương tự áp dụng cho HTTP đi ra: một connection pool keep-alive cho mỗi upstream (`Agent` của undici, `http.Agent({ keepAlive: true, maxSockets })`) tránh được một lần bắt tay TCP và TLS, cùng một lần `dns.lookup` trên threadpool, cho mỗi lời gọi."
+    },
+    {
+      "type": "diagram",
+      "caption": "Phép tính kết nối trên cả fleet. Mỗi process có pool riêng, nên database thấy số pod × số process × max. Một pooler như PgBouncer dồn nhiều kết nối client vào một số ít kết nối server."
+    },
+    {
+      "type": "explanation",
+      "title": "Cơ bản về graceful shutdown",
+      "content": "Scale out nghĩa là process được khởi động và dừng liên tục: deploy, autoscale, drain node. Mỗi lần dừng không được làm rơi các request đang chạy. Trong Kubernetes, pod nhận **SIGTERM**, rồi SIGKILL sau `terminationGracePeriodSeconds` (mặc định **30 s**). Handler tối thiểu:\n\n```js\nprocess.on('SIGTERM', async () => {\n  shuttingDown = true;                       // readiness probe now returns 503\n  const force = setTimeout(() => process.exit(1), 25_000).unref();\n  server.close(async () => {                 // stop accepting; runs after in-flight requests finish\n    await pool.end();                        // then close DB pools, queue consumers, etc.\n    clearTimeout(force);\n    process.exit(0);\n  });\n  server.closeIdleConnections();             // drop idle keep-alive sockets now (Node 18.2+)\n});\n```\n\nThứ tự rất quan trọng: ngừng nhận việc mới (readiness, `server.close`, tạm dừng queue consumer), làm xong việc đang chạy, giải phóng tài nguyên, rồi thoát trước khi bị kill cưỡng bức. Nhiều team còn thêm một lệnh sleep ngắn ở `preStop` để load balancer gỡ pod ra trước khi pod ngừng nhận kết nối. Muốn đi sâu hơn (drain kết nối sống lâu, background job, xử lý `uncaughtException`, thiết kế health check), xem chương Debugging Node.js in Production."
+    },
+    {
+      "type": "callout",
+      "content": "**Những lỗi concurrency lọt lên production:**\n- `Promise.all` không giới hạn trên mảng có kích thước do người dùng quyết định. Luôn giới hạn fan-out, và nhớ rằng `all` không hủy các bên thua.\n- Tạo một `Worker` cho mỗi request. Hãy pool các worker, và chỉ chuyển ra ngoài những việc CPU thật sự. Đừng bọc `sharp`/`bcrypt`, chúng vốn đã chạy ngoài main thread.\n- `exec()` với input của người dùng (command injection). Dùng `spawn`/`execFile` với mảng tham số.\n- Lock, session hay rate limit trong bộ nhớ ở một deployment nhiều pod.\n- Check-then-act xuyên qua `await` cho tiền, tồn kho hay tính duy nhất. Dùng SQL atomic, constraint hoặc optimistic locking.\n- Chọn `max` của pool cho từng process mà không nhân với kích thước fleet. Postgres hết kết nối đúng lúc deploy, khi pod cũ và pod mới chạy chồng lên nhau.\n- Mặc định chạy `cluster` bên trong pod Kubernetes. Hãy ưu tiên mỗi pod một process và scale replica."
+    },
+    {
+      "type": "explanation",
+      "title": "Chủ đề này xuất hiện trong interview thế nào",
+      "content": "**\"Node xử lý tác vụ nặng CPU thế nào?\"** Câu trả lời mức mid: \"Dùng worker threads.\" Câu trả lời mức senior: trước tiên xác nhận nó CPU-bound (ELU, profile), rồi chọn công cụ: một worker pool (piscina) cho việc CPU bằng JS, định cỡ theo số core, dùng transfer cho dữ liệu nhị phân và có giới hạn hàng đợi; một child process cho công cụ bên ngoài; một service riêng hoặc job queue khi việc đủ nặng hay đủ chậm để không nên nằm trên đường xử lý request. Nhắc rằng `sharp` và `bcrypt` vốn đã chạy ngoài main thread.\n\n**\"Worker threads, cluster hay child_process?\"** Worker là thread trong một process với heap riêng: message passing rẻ, có thể dùng shared memory, và song song hóa được việc CPU. Cluster chạy nhiều process dùng chung một port, tăng throughput và cô lập lỗi theo từng process. child_process chạy bất kỳ chương trình nào với sự cô lập hoàn toàn. Trong Kubernetes, ưu tiên replica hơn cluster.\n\n**\"Bạn cần gọi API của đối tác cho 50.000 user. Làm thế nào?\"** Giới hạn concurrency theo giới hạn của đối tác, thêm rate limiting, retry với backoff và jitter cho các lời gọi idempotent, xử lý thất bại từng phần kiểu `allSettled`, lưu checkpoint để có thể chạy tiếp, và tốt nhất là chạy nó thành một background job, không chạy trong request.\n\n**\"Node có race condition không? Nó single-threaded mà.\"** Có: tại mỗi `await`. Đưa ra ví dụ check-then-act, lost update hoặc cache stampede, rồi sửa trong process (mutex, single-flight), và giải thích vì sao như vậy chưa đủ khi có nhiều pod. Sau đó sửa ở mức DB (update atomic, unique constraint, `FOR UPDATE`, optimistic version).\n\n**\"Bạn định cỡ DB pool thế nào?\"** Dùng phép nhân ở mức fleet so với `max_connections`, pool nhỏ cho mỗi process, metric thời gian chờ pool, và PgBouncer cho fleet lớn.\n\n**\"Hãy mô tả cách deploy version mới mà không làm rơi request.\"** SIGTERM → readiness thất bại → `server.close` → drain → đóng pool → thoát trước khi hết grace period, kèm một khoảng delay ở preStop."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Chẩn đoán trước khi scale**: ELU ≈ 1 với một core chạy hết công suất nghĩa là CPU-bound (profile, chuyển việc ra ngoài, thêm process). ELU thấp mà latency cao nghĩa là I/O-bound (pool, query, giới hạn của downstream).",
+        "**Mức trần CPU mỗi process ≈ 1000 ms ÷ số ms CPU mỗi request.** Async concurrency không nâng được mức này, chỉ thêm core (process hoặc worker) mới nâng được.",
+        "**`worker_threads`**: mỗi thread có isolate, heap và loop riêng, trong cùng một process. Khởi động tốn vài chục ms, nên **hãy pool chúng** (piscina). Message passing dùng structured clone, `transferList` chuyển ArrayBuffer mà không copy, còn SharedArrayBuffer cần `Atomics`.",
+        "**`child_process`**: `spawn` cho công cụ bên ngoài có output dạng stream, `execFile` cho output nhỏ, `fork` cho Node kèm IPC. **Đừng bao giờ đưa input của người dùng vào `exec`**.",
+        "**Scale out bằng process**: `cluster`/PM2 trên VM (round-robin giữa các worker, tự restart). Trong Kubernetes, **mỗi pod một process** và dùng replica. State dùng chung đặt ở Redis hoặc DB.",
+        "**Giới hạn mọi lần fan-out** bằng một limiter định cỡ theo downstream. `Promise.all` fail-fast nhưng **không hủy**. `allSettled` cho kết quả từng phần, `race` đặt deadline, `any` lấy lần thành công đầu tiên. Dùng AbortSignal để hủy thật sự.",
+        "**Mỗi `await` là một điểm nhường**: check-then-act và read-modify-write có race ngay cả trên một thread. Mutex trong process hết tác dụng khi có hai pod. Cách sửa thật là SQL atomic, unique constraint, `FOR UPDATE` và optimistic version.",
+        "**DB pool**: `pg` mặc định max 10. Tổng = số pod × số process × max, và phải nằm dưới `max_connections` (Postgres mặc định 100). Dùng pool nhỏ cho mỗi process, luôn release client, và thêm PgBouncer cho fleet lớn.",
+        "**Graceful shutdown**: khi nhận SIGTERM, cho readiness thất bại, `server.close()`, drain, đóng pool, và thoát trước khi hết grace period mặc định 30 s."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Một API Node tốn 4 ms CPU và 80 ms chờ database cho mỗi request. Mức trần throughput của một process, bất kể concurrency, vào khoảng bao nhiêu?",
+      "options": [
+        "Khoảng 12 request/s",
+        "Khoảng 250 request/s",
+        "Khoảng 12.000 request/s",
+        "Không giới hạn, vì phần chờ là async"
+      ],
+      "explanation": "Chỉ thời gian chạy trên CPU mới chiếm event loop: 1000 ms / 4 ms ≈ 250 request/s. Thời gian chờ của các request chồng lên nhau được, còn thời gian CPU trên một thread thì không."
+    },
+    {
+      "id": "q2",
+      "question": "Workload nào được lợi nhiều nhất khi chuyển vào một worker_threads pool?",
+      "options": [
+        "Gọi song song ba microservice",
+        "Resize ảnh bằng sharp",
+        "Tạo các báo cáo PDF lớn bằng một library viết hoàn toàn bằng JavaScript",
+        "Đọc nhiều file nhỏ bằng fs.promises"
+      ],
+      "explanation": "Việc CPU bằng JS thuần block event loop, và worker chạy nó song song. Các lời gọi I/O không được lợi gì từ worker. sharp và fs vốn đã chạy ngoài main thread (thread của libvips và threadpool của libuv)."
+    },
+    {
+      "id": "q3",
+      "question": "Chuyện gì xảy ra khi bạn truyền một object thường cỡ lớn vào `worker.postMessage(obj)`?",
+      "options": [
+        "Worker nhận một tham chiếu tới chính object đó",
+        "Object được copy bằng thuật toán structured clone, tốn thời gian trên cả hai thread",
+        "Nó được chuyển đi và không dùng được ở bên gửi nữa, giống như transfer",
+        "Nó thất bại, vì chỉ gửi được chuỗi"
+      ],
+      "explanation": "postMessage structured-clone giá trị. Chỉ ArrayBuffer và MessagePort trong transferList mới được chuyển đi mà không copy, còn SharedArrayBuffer thì được dùng chung."
+    },
+    {
+      "id": "q4",
+      "question": "Bốn worker thread, mỗi thread chạy `shared[0]++` một triệu lần trên một SharedArrayBuffer. Vì sao giá trị cuối cùng nhỏ hơn 4.000.000?",
+      "options": [
+        "`++` là read-modify-write không atomic, nên các lần tăng đồng thời ghi đè lên nhau. Atomics.add sửa được",
+        "Worker không ghi được vào SharedArrayBuffer",
+        "Structured clone copy buffer cho từng worker",
+        "GC của V8 di chuyển buffer trong lúc vòng lặp chạy"
+      ],
+      "explanation": "Hai thread đọc cùng một giá trị cũ và cùng ghi giá trị cũ + 1, nên mất cập nhật. Atomics.add thực hiện read-modify-write như một thao tác không thể chia cắt."
+    },
+    {
+      "id": "q5",
+      "question": "Service của bạn chạy trên Kubernetes. Cách tốt nhất thường dùng để tận dụng thêm CPU cho một HTTP API là gì?",
+      "options": [
+        "Chạy module cluster với 8 worker bên trong mỗi pod",
+        "Tăng UV_THREADPOOL_SIZE lên 64",
+        "Tạo một worker thread cho mỗi request",
+        "Chạy mỗi pod một process Node và tăng số replica, với state dùng chung trong Redis hoặc DB"
+      ],
+      "explanation": "Kubernetes đã cung cấp restart, load balancing, health check và autoscaling. Cluster bên trong pod che giấu crash khỏi probe và làm giới hạn bộ nhớ lẫn CPU khó tính toán hơn. Kích thước threadpool không làm JavaScript của bạn chạy song song."
+    },
+    {
+      "id": "q6",
+      "question": "`await Promise.all(ids.map(callPartner))` reject ở lời gọi thứ ba. Các lời gọi còn lại thì sao?",
+      "options": [
+        "Chúng tự động bị hủy",
+        "Promise.all retry chúng",
+        "Chúng tạm dừng cho tới khi bạn gọi .then lần nữa",
+        "Chúng tiếp tục chạy, và kết quả hay lỗi của chúng bị bỏ qua"
+      ],
+      "explanation": "Promise không hủy được. Promise.all chỉ ngừng chờ. Hãy dùng AbortSignal để thật sự dừng chúng, và dùng một bộ giới hạn concurrency để không khởi động tất cả cùng lúc."
+    },
+    {
+      "id": "q7",
+      "question": "Một handler viết `const stock = await getStock(id); if (stock > 0) await setStock(id, stock - 1)`. Với một process Node duy nhất, hai request đồng thời có thể bán vượt món hàng cuối cùng không?",
+      "options": [
+        "Không, Node là single-threaded nên handler là atomic",
+        "Chỉ khi bật worker_threads",
+        "Có, vì cả hai request có thể đọc được stock = 1 trước khi bên nào kịp ghi, do mỗi await nhường cho request khác",
+        "Chỉ khi database được replicate"
+      ],
+      "explanation": "Code giữa các await là atomic, nhưng việc kiểm tra và việc ghi bị ngăn cách bởi một await. Sửa bằng một câu UPDATE có điều kiện atomic (WHERE stock > 0) hoặc một transaction có row lock. Mutex trong process chỉ hiệu quả với một process."
+    },
+    {
+      "id": "q8",
+      "question": "40 pod, mỗi pod chạy một process Node với pg Pool có max 10. Postgres có max_connections = 200. Chuyện gì xảy ra trong một lần rolling deploy?",
+      "options": [
+        "Rất dễ gặp lỗi kết nối: 400 kết nối tiềm năng vượt quá 200, và còn tệ hơn khi pod cũ và pod mới chạy chồng lên nhau",
+        "Không sao cả, vì pool mở kết nối kiểu lazy và không bao giờ chạm max",
+        "Driver pg tự động chia max cho số pod",
+        "Postgres xếp hàng các kết nối dư mà không báo lỗi"
+      ],
+      "explanation": "Tổng số kết nối = số pod × số process × max. Hãy thu nhỏ pool của từng process, đặt PgBouncer ở phía trước, hoặc cẩn thận nâng giới hạn của server, và cảnh báo theo thời gian chờ pool."
+    },
+    {
+      "id": "q9",
+      "question": "Vì sao `exec('ffmpeg -i ' + req.query.file + ' out.mp4')` nguy hiểm, và nên dùng gì thay thế?",
+      "options": [
+        "Nó chậm. Dùng fork()",
+        "Nó block event loop. Dùng execSync()",
+        "Nó gom output vào buffer. Dùng exec với maxBuffer lớn hơn",
+        "Nó chạy qua shell, nên input được dựng có chủ đích có thể chèn lệnh. Dùng spawn/execFile với mảng tham số"
+      ],
+      "explanation": "exec đưa chuỗi cho /bin/sh, nên các ký tự như ; hay $( ) trong input của người dùng sẽ chạy thêm lệnh. spawn và execFile truyền tham số trực tiếp, không qua shell, và spawn còn stream được output lớn."
+    },
+    {
+      "id": "q10",
+      "question": "Khi nhận SIGTERM, một HTTP server Node nên làm gì trước tiên?",
+      "options": [
+        "Gọi process.exit(0) ngay lập tức",
+        "Đóng database pool, rồi dừng server",
+        "Ngừng nhận việc mới (cho readiness thất bại, server.close()), để các request đang chạy hoàn thành, rồi đóng pool và thoát trước khi hết grace period",
+        "Bỏ qua nó, vì đằng nào Kubernetes cũng gửi SIGKILL"
+      ],
+      "explanation": "Drain trước khi giải phóng tài nguyên giúp không làm rơi request và tránh lỗi từ các query chạy trên một pool đã đóng. Một timer thoát cưỡng bức đặt thấp hơn terminationGracePeriodSeconds đảm bảo process thoát gọn gàng."
+    }
+  ]
+}

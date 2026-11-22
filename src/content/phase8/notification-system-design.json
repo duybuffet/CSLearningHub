@@ -1,0 +1,282 @@
+{
+  "id": "phase8_notification-system-design",
+  "title": "Design: Notification System",
+  "phase": 8,
+  "week": 63,
+  "icon": "architecture",
+  "tagline": "Push, SMS, email and in-app at a billion messages a day — fan-out, preferences, priority queues, provider retries and failover, dedup keys and delivery tracking.",
+  "readTime": "~25 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "\"Design a notification system\" sounds like plumbing: take an event, send a message. In an interview it is a test of whether you can build a pipeline that is **reliable without being annoying** — every important message arrives, no message arrives twice, nobody gets a marketing push at 3 a.m., and the system survives a 10-million-user campaign and a provider outage on the same day.\n\nThe hard parts are not the API calls to Apple or Twilio. They are:\n- **Fan-out** — one event (\"a match started\", \"a sale begins\") becomes millions of per-user, per-device, per-channel messages.\n- **Policy** — per-user preferences, opt-outs that are legal requirements, frequency caps, quiet hours in the user's own time zone.\n- **Priority** — a one-time password must never wait behind a marketing blast.\n- **Unreliable third parties** — APNs, FCM, SES and SMS aggregators throttle, time out and fail. You need retries with backoff, failover where it is possible, and honesty about where it is not.\n- **Delivery semantics** — queues are at-least-once, so duplicates are normal; you need idempotency and dedup keys, and you need to track what actually reached the user.\n\nThis chapter walks the interview scaffold from the System Design Interview Framework chapter — requirements, estimation, API, data model, high-level design, deep dives, bottlenecks — and ends with how the question is actually asked and what separates a mid-level answer from a senior one."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  P[\"Producers<br/>orders, auth, marketing\"] --> API[\"Notification API\"]\n  API --> Q1[(\"Event queue\")]\n  Q1 --> FO[\"Fan-out and policy<br/>prefs, quiet hours, caps\"]\n  FO --> QP[(\"Push queue\")]\n  FO --> QS[(\"SMS queue\")]\n  FO --> QE[(\"Email queue\")]\n  QP --> WP[\"Push workers\"] --> APNS[\"APNs / FCM\"]\n  QS --> WS[\"SMS workers\"] --> SMS[\"Twilio + backup\"]\n  QE --> WE[\"Email workers\"] --> SES[\"SES + backup\"]\n  APNS -.receipts.-> TR[\"Tracking service\"]\n  SMS -.status callbacks.-> TR\n  SES -.events.-> TR",
+      "caption": "The whole system on one page — producers publish events, the notification service applies policy once, per-channel queues isolate failures, and providers report delivery back."
+    },
+    {
+      "type": "analogy",
+      "title": "The Post Office Sorting Center",
+      "content": "Think of a big sorting center. Letters arrive from many senders (producers). Clerks check each address against a \"do not deliver\" list and the recipient's forwarding instructions (preferences and opt-outs). Registered mail and court summonses go on the express conveyor; advertising flyers go on a slow belt that only runs during the day (priority queues and quiet hours). Each delivery route — air mail, trucks, bicycle couriers — has its own loading dock, so a broken truck does not stop air mail (per-channel queues). When a courier company goes on strike, parcels are handed to another company — except for the one island only a single ferry reaches (APNs is the only way onto an iPhone). And every registered letter gets a tracking number so you can tell \"handed to the courier\" apart from \"signed for by the recipient\" (sent vs delivered)."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 1 — Requirements: Pin Down Channels, Types and Guarantees",
+      "content": "Start by asking questions; the answers change the design.\n\n**Clarifying questions worth asking:**\n- Which channels? Mobile push (iOS, Android), SMS, email, in-app inbox, web push?\n- What kinds of notifications? **Transactional** (OTP, password reset, order shipped), **alerts** (fraud, security), **marketing/campaigns** (one message to millions). They have different priorities, legal rules and tolerance for delay.\n- Is it a platform for many internal teams (multi-tenant), or one product?\n- Do we need scheduling (\"send at 9 a.m. user local time\"), user preferences, and analytics (delivered, opened, clicked)?\n- What is the latency target? An OTP is useless after a minute; a newsletter can take hours.\n\n**Functional requirements (a reasonable scope for 45 minutes):**\n1. Producers send a notification to a user (or a segment of users) by `template_id` + variables, choosing channels or letting user preferences decide.\n2. Support push, SMS, email and in-app.\n3. Respect per-user, per-category preferences, global opt-outs, quiet hours and frequency caps.\n4. Scheduled sends and campaigns to large audiences.\n5. Track status per message: queued, sent, delivered, failed, opened/clicked.\n\n**Non-functional requirements:**\n- **At-least-once delivery** with deduplication — losing a password-reset email is worse than a rare duplicate.\n- **Priority isolation**: critical messages (OTP, security) delivered in seconds even during a campaign.\n- **High availability** of the ingestion API (producers must not fail because SMS is down); the pipeline itself can lag.\n- **Scalable fan-out**: tens of millions of messages per campaign.\n- **Compliance**: honor opt-outs immediately, keep consent records, follow channel rules (SMS STOP, email one-click unsubscribe).\n\nOut of scope unless asked: building our own push transport (we use APNs/FCM), rich content authoring UI, ML-based send-time optimization."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 2 — Estimation: The Numbers That Drive the Design",
+      "content": "Pick numbers out loud and let them drive decisions.\n\n**Volume.** Assume 100M DAU and about **1 billion notifications/day**: ~800M push, ~150M email, ~10M SMS, plus in-app copies of most pushes.\n- Average: 1B / 86,400 ≈ **11,600 messages/s**.\n- Peak: campaigns and breaking events are bursty. A 20M-user campaign released over 10 minutes alone is 20M / 600 ≈ **33,000/s**; plan for **~50,000–100,000 sends/s** at peak.\n\n**Storage.** A notification log row (ids, channel, status timestamps, template version, provider message id) is ~500 bytes; keep the rendered body out of it or compress it.\n- 1B × 500 B ≈ **500 GB/day**; 90 days hot ≈ **45 TB** → a write-heavy, TTL-friendly wide-column store (Cassandra/ScyllaDB, DynamoDB) partitioned by `user_id`, not a single Postgres.\n- Device tokens: 100M users × ~2 devices × ~200 B ≈ **40 GB** — fits a relational DB or key-value store easily.\n- Preferences and settings: a few hundred bytes per user → tens of GB, very read-heavy → cache it.\n\n**Cost (a design input, not a footnote).** US SMS costs on the order of **one cent per segment** plus carrier fees, and far more in many countries. 10M SMS/day is roughly **$100K/day**. That is why SMS is reserved for OTPs and critical alerts, why message length matters (one segment is 160 GSM-7 characters, but a single emoji switches the whole message to UCS-2 and drops it to 70), and why you never retry SMS blindly. Push is effectively free; email is cheap (SES charges about $0.10 per 1,000 emails).\n\n**Provider limits.** Every provider throttles: APNs and FCM per project and per device, SES per account (a sending quota and a maximum send rate), Twilio per sender number. The pipeline must shape traffic per provider, not just scale workers.\n\n**What the numbers tell us:** ingestion and fan-out must be asynchronous (queue-backed), the log needs a horizontally scalable store, the hot read path (preferences, tokens) needs a cache, and per-provider rate limiting is mandatory."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 3 — API: A Small, Idempotent Contract",
+      "content": "Producers talk to one internal API. They should not know about APNs payload formats or SES configuration sets.\n\n```text\nPOST /v1/notifications\nIdempotency-Key: order-987-shipped\n{\n  \"user_id\": \"u_123\",\n  \"category\": \"order_updates\",\n  \"template_id\": \"order_shipped\",\n  \"variables\": { \"order_id\": \"987\", \"eta\": \"Nov 25\" },\n  \"channels\": [\"push\", \"email\"],          // optional; default = user preferences\n  \"priority\": \"transactional\",            // critical | transactional | marketing\n  \"send_at\": null                         // or an ISO time / \"09:00 local\"\n}\n→ 202 Accepted  { \"notification_id\": \"ntf_8f2c\", \"status\": \"queued\" }\n```\n\n- **202, not 200** — the API only validates and enqueues; delivery is asynchronous.\n- **`Idempotency-Key`** — a producer that retries after a timeout must not cause a second notification. The key (scoped per producer) becomes part of the dedup key downstream.\n- **Campaigns** are a separate resource: `POST /v1/campaigns` with a `segment_id`, template and schedule. Never let a producer loop over 10M users calling the single-send endpoint.\n- **Reads:** `GET /v1/notifications/{id}` (status timeline), `GET /v1/users/{id}/inbox?cursor=…` (in-app inbox, cursor-paginated), `PUT /v1/users/{id}/preferences`.\n- **Device registration:** `POST /v1/devices { token, platform, app_version }` — called by the app on every launch, because tokens rotate.\n- **Inbound webhooks** from providers: `POST /webhooks/twilio/status`, `/webhooks/ses` (via SNS) — verified by signature."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 4 — Data Model: Small Hot Tables and a Big Log",
+      "content": "Two very different kinds of data:\n\n**Small, read-heavy, relational:** device tokens, preferences, per-user settings (time zone, quiet hours), suppression lists, templates. A few tens of GB. Postgres (or DynamoDB) plus a cache; every send reads them, so cache preferences per user with a short TTL and invalidate on update.\n\n**Huge, write-heavy, append-mostly:** the notification log — one row per message per channel, updated a few times as status changes (queued → sent → delivered → opened). Partition by `user_id` and cluster by a time-sortable id, so the in-app inbox (\"my last 50 notifications\") is a single-partition read. Use the store's TTL to expire rows after 90 days and ship older data to the analytics warehouse.\n\nA Cassandra-style table shape for the log:\n- Partition key: `user_id`\n- Clustering key: `notification_id` (a time-sortable id such as a ULID or Snowflake id, descending)\n- Columns: `channel`, `category`, `template_id`, `template_version`, `status`, `provider`, `provider_message_id`, `created_at`, `sent_at`, `delivered_at`, `read_at`\n\nA second lookup table keyed by `provider_message_id` maps provider callbacks (\"message SM123 was delivered\") back to the user and notification without a scan."
+    },
+    {
+      "type": "code_example",
+      "language": "sql",
+      "label": "Relational side of the schema",
+      "code": "-- Device tokens: one user, many devices. Tokens die when the app is\n-- uninstalled (APNs answers 410 Unregistered, FCM returns UNREGISTERED).\nCREATE TABLE device_tokens (\n  token        text PRIMARY KEY,\n  user_id      bigint NOT NULL,\n  platform     text   NOT NULL CHECK (platform IN ('ios', 'android', 'web')),\n  app_version  text,\n  last_seen_at timestamptz NOT NULL DEFAULT now()\n);\nCREATE INDEX device_tokens_user_idx ON device_tokens (user_id);\n\n-- Preferences: no row = the category's default.\nCREATE TABLE notification_preferences (\n  user_id    bigint  NOT NULL,\n  category   text    NOT NULL,   -- 'security', 'order_updates', 'marketing', ...\n  channel    text    NOT NULL,   -- 'push', 'sms', 'email', 'in_app'\n  enabled    boolean NOT NULL,\n  updated_at timestamptz NOT NULL DEFAULT now(),\n  PRIMARY KEY (user_id, category, channel)\n);\n\nCREATE TABLE user_notification_settings (\n  user_id     bigint PRIMARY KEY,\n  time_zone   text NOT NULL DEFAULT 'UTC',  -- IANA name, e.g. 'Asia/Ho_Chi_Minh'\n  quiet_start time,                         -- e.g. 22:00 local\n  quiet_end   time                          -- e.g. 07:00 local\n);\n\n-- Suppressions: hard bounces, spam complaints, SMS STOP.\n-- Checked before EVERY send, whatever the preferences say.\nCREATE TABLE suppressions (\n  channel    text NOT NULL,\n  address    text NOT NULL,                 -- email, E.164 phone, device token\n  reason     text NOT NULL,                 -- 'hard_bounce', 'complaint', 'stop_keyword'\n  created_at timestamptz NOT NULL DEFAULT now(),\n  PRIMARY KEY (channel, address)\n);\n\n-- Templates are versioned and localized; the log records the version used.\nCREATE TABLE templates (\n  template_id text NOT NULL,\n  version     int  NOT NULL,\n  locale      text NOT NULL,                -- 'en', 'vi', ...\n  channel     text NOT NULL,\n  subject     text,                         -- email only\n  body        text NOT NULL,                -- 'Order {{order_id}} has shipped'\n  PRIMARY KEY (template_id, version, locale, channel)\n);",
+      "explanation": "Preferences are keyed by **category × channel**, not a single \"notifications on/off\" flag — users want order updates by push but marketing only by email. Suppressions are separate from preferences on purpose: a hard bounce or an SMS `STOP` is a fact about the address, and it must win even if a buggy preference screen says \"enabled\". Storing `time_zone` as an IANA name (not an offset like `+07:00`) keeps quiet hours correct across daylight-saving changes. The big notification log is deliberately not here — it lives in a wide-column store partitioned by user."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 5 — High-Level Design: Ingest, Decide, Deliver, Track",
+      "content": "Follow one notification through the system:\n\n1. **Ingest.** The Notification API authenticates the producer, validates the template and variables, records the idempotency key, writes the request to a durable queue (Kafka, or SQS/SNS) and returns `202`. The API does almost nothing else, so it stays fast and available even when providers are down.\n2. **Fan-out and policy (the \"brain\").** Consumers expand the request into per-user, per-channel jobs: look up the user's devices, preferences, suppressions, time zone and quiet hours, and frequency caps. Each job carries a **dedup key**. Jobs that must wait (scheduled, quiet hours) go to a scheduler/delay store instead of the send queues.\n3. **Per-channel, per-priority queues.** Push, SMS, email and in-app each get their own queues, split by priority (for example `push.critical`, `push.transactional`, `push.marketing`). Separate queues mean an SES outage backs up only email, and a 20M-message campaign cannot delay an OTP.\n4. **Channel workers.** Stateless workers render the template for the channel and locale, apply per-provider rate limits, call the provider with retries and backoff, fail over to a secondary provider where one exists, and write the result to the notification log.\n5. **Tracking.** Providers report back asynchronously: Twilio status callbacks, SES events via SNS, APNs/FCM error responses (and FCM delivery data in aggregate). App opens and email clicks come from your own tracking endpoints. A tracking service updates the log and emits analytics events.\n6. **In-app channel.** Writing to the inbox is just a log write plus a real-time nudge over an existing WebSocket/SSE connection if the user is online (see the chat case study for connection routing).\n\nWhere does each piece of state live? Queues: Kafka (partitioned by `user_id` so one user's messages stay ordered) or SQS. Preferences/tokens: Postgres + Redis cache. Dedup keys and rate-limit counters: Redis. Log: Cassandra/DynamoDB. Delayed jobs: a scheduler service backed by a DB table or Redis sorted set."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  C[\"Campaign: 20M users\"] --> S[\"Segment reader<br/>pages user ids\"]\n  S --> B[(\"Batch jobs<br/>1,000 users each\")]\n  B --> X[\"Expander<br/>devices, prefs, caps\"]\n  OTP[\"OTP request\"] --> X\n  X --> QC[(\"push.critical\")]\n  X --> QT[(\"push.transactional\")]\n  X --> QM[(\"push.marketing<br/>rate-shaped\")]\n  QC --> W1[\"Dedicated workers\"]\n  QT --> W2[\"Shared workers\"]\n  QM --> W3[\"Throttled workers\"]\n  W1 --> PR[\"APNs / FCM\"]\n  W2 --> PR\n  W3 --> PR",
+      "caption": "Fan-out and priority isolation. A campaign is expanded in batches; critical, transactional and marketing traffic flow through separate queues with separate worker pools, so a marketing burst never sits in front of an OTP."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 1 — Fan-out, Priority Queues and Rate Shaping",
+      "content": "**Fan-out in batches, not in one loop.** A campaign service reads the audience segment page by page (cursor over a user table or a precomputed segment in the warehouse) and emits **batch jobs of ~1,000 user ids**. Many expander workers process batches in parallel; each batch is a small, retryable unit. If a worker dies, only its batch is redelivered. Never load 20M ids into one process's memory, and never let one giant transaction \"send the campaign\".\n\n**Use the provider's own fan-out when the message is identical.** For \"breaking news to everyone subscribed to football\", FCM topics (and broadcast-style features on other platforms) let you send one request and let the provider fan out to devices. You give up per-user personalization, preferences checked on your side, and per-device tracking, so it fits only truly broadcast content.\n\n**Priority means separate queues and separate capacity.** A single queue with a \"priority\" field does not work: a FIFO queue cannot let a critical message jump 20M marketing messages, and priority-aware brokers still share consumers. Use separate topics/queues per priority with **dedicated worker pools** (critical workers never process marketing). Size critical capacity for its own peak; let marketing take whatever is left.\n\n**Rate shaping protects three things:**\n1. **Providers** — stay under APNs/FCM/SES/Twilio throughput limits; a token bucket per provider account (shared in Redis) in front of the workers. Exceeding limits returns 429s, which you then have to retry, which makes it worse.\n2. **Your own backend** — a push to 20M users makes a large share of them open the app within minutes. Sending everything in 30 seconds creates a self-inflicted traffic spike on your API. Spread campaigns over minutes (\"send over 15 minutes\").\n3. **Users** — per-user frequency caps (for example at most 3 marketing pushes a day, 1 per hour) are a sliding-window or token-bucket limit keyed by `user_id:channel:category`. Critical and transactional messages bypass marketing caps. The Rate Limiting chapter covers the algorithms; here the interesting part is choosing the keys.\n\n**Ordering.** Partitioning queues by `user_id` keeps one user's messages in order (\"order shipped\" before \"order delivered\") without global ordering. If order matters for correctness, include a sequence number and let the client discard stale updates; push transports themselves do not guarantee order."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 2 — Idempotency, Dedup Keys and At-Least-Once Delivery",
+      "content": "Every hop in this pipeline is at-least-once: producers retry, Kafka consumers can reprocess after a rebalance, workers crash after calling the provider but before committing. **Duplicates are normal; design for them.**\n\n**Dedup key = what makes a message \"the same message\".** A good key is `producer_event_id + user_id + channel` (plus device token for push). The producer's event id comes from the `Idempotency-Key` header or the business event (\"order-987-shipped\"), so two retries of the same business event collapse to one notification, while two genuinely different events with the same template do not.\n\n**Claim, then mark done.** Before sending, the worker does `SET dedup:{key} sending NX EX 300` in Redis — a short **lease**. If the key exists, another worker has this message (or already sent it) → skip. After the provider accepts the message, the worker extends the key to `sent` with a longer TTL (for example 7 days). On a retryable failure it deletes the key so the retry can run. If the worker crashes, the lease expires after 5 minutes and redelivery can try again.\n\n**Why \"exactly once to the phone\" is impossible.** If the worker crashes *after* APNs accepted the push but *before* marking `sent`, the lease expires and the message is sent again. No key scheme closes that window, because the provider call and your write are not one transaction. You choose: **at-least-once** (possible duplicate, never lost) for OTPs and alerts, or **at-most-once** (mark before sending, may lose) for low-value marketing. Then reduce the visible damage of duplicates:\n- **APNs `apns-collapse-id`** and **FCM `collapse_key`**: a second notification with the same id replaces the first on the device instead of showing twice. Use the dedup key (or a hash of it) as the collapse id.\n- **In-app inbox**: the log write is an upsert keyed by `notification_id`, so replays do not create two inbox rows.\n- **Email/SMS**: no collapse mechanism — the dedup lease plus a unique constraint in the log is all you have.\n\n**Timeouts are ambiguous.** When an SMS API call times out, the provider may or may not have accepted it. Retrying may double-send (and double-bill); not retrying may lose an OTP. For OTPs, prefer the duplicate. For marketing, prefer dropping. Say this trade-off out loud — it is a senior signal."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant Q as Queue\n  participant W as Worker\n  participant R as Redis\n  participant A as APNs\n  Q->>W: job with dedup key K\n  W->>R: SET K sending NX EX 300\n  R-->>W: OK, claimed\n  W->>A: push with apns-collapse-id K\n  A-->>W: 200 accepted\n  Note over W,R: a crash here means the lease expires and the job is sent again\n  W->>R: SET K sent EX 7 days\n  W->>Q: commit offset\n  Q->>W: same job redelivered after a rebalance\n  W->>R: SET K sending NX EX 300\n  R-->>W: nil, already sent, skip",
+      "caption": "The dedup lease in action. The key is claimed before the provider call and made permanent after it; a crash between the two lines is the duplicate window, and the shared collapse id hides that duplicate on the device."
+    },
+    {
+      "type": "code_concept",
+      "language": "typescript",
+      "label": "Send worker: order of checks",
+      "code": "type Channel = 'push' | 'sms' | 'email' | 'in_app';\ntype Priority = 'critical' | 'transactional' | 'marketing';\n\ninterface Job {\n  eventId: string;    // producer's idempotency key / business event id\n  userId: string;\n  channel: Channel;\n  priority: Priority;\n  templateId: string;\n  vars: Record<string, string>;\n}\n\ninterface Deps {\n  prefs: { allows(userId: string, ch: Channel, p: Priority): Promise<boolean> };\n  quietHours: { deferUntil(userId: string, p: Priority, now: Date): Promise<Date | null> };\n  dedup: {\n    claim(key: string, leaseSec: number): Promise<boolean>; // SET key sending NX EX lease\n    markDone(key: string): Promise<void>;                     // SET key sent EX 7 days\n    release(key: string): Promise<void>;                      // DEL key\n  };\n  caps: { tryTake(key: string): Promise<boolean> };          // per-user frequency cap\n  render(templateId: string, ch: Channel, vars: Record<string, string>): Promise<string>;\n  send(job: Job, body: string): Promise<string>;             // returns provider message id\n  log(key: string, status: string, providerId?: string): Promise<void>;\n  scheduleAt(job: Job, at: Date): Promise<void>;\n}\n\nasync function handle(job: Job, d: Deps, now = new Date()): Promise<string> {\n  const key = `${job.eventId}:${job.userId}:${job.channel}`;\n\n  // 1. Consent first: opt-outs and suppressions are legal requirements.\n  if (!(await d.prefs.allows(job.userId, job.channel, job.priority))) {\n    await d.log(key, 'suppressed');\n    return 'suppressed';\n  }\n  // 2. Quiet hours: defer non-critical messages, never drop them silently.\n  const later = await d.quietHours.deferUntil(job.userId, job.priority, now);\n  if (later) {\n    await d.scheduleAt(job, later);\n    return 'deferred';\n  }\n  // 3. Dedup lease: the queue is at-least-once, so duplicates WILL arrive.\n  if (!(await d.dedup.claim(key, 300))) return 'duplicate';\n\n  // 4. Frequency cap (critical messages such as OTPs bypass it).\n  if (job.priority !== 'critical' && !(await d.caps.tryTake(`${job.userId}:${job.channel}`))) {\n    await d.dedup.markDone(key);\n    await d.log(key, 'capped');\n    return 'capped';\n  }\n  try {\n    const body = await d.render(job.templateId, job.channel, job.vars);\n    const providerId = await d.send(job, body);\n    await d.dedup.markDone(key);   // crash before this line => possible resend\n    await d.log(key, 'sent', providerId);\n    return 'sent';\n  } catch (err) {\n    await d.dedup.release(key);    // let the queue's retry run this job again\n    throw err;\n  }\n}",
+      "explanation": "The order matters. Consent is checked before anything else. Quiet hours come **before** the dedup claim: if the claim came first, the deferred copy would arrive hours later, find its own key and be dropped as a \"duplicate\". The dedup key is a **lease** (5 minutes), not a permanent flag, so a crashed worker cannot strand a message forever; it becomes permanent only after the provider accepts. The comment on `markDone` marks the at-least-once window: a crash between the provider call and that line means a resend, which is why push uses collapse ids. Rendering happens at send time, so a template fix applies to queued messages too (record the version in the log)."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 3 — Providers: Retries, Backoff and Failover",
+      "content": "**Know the providers' shape.**\n- **APNs** (iOS): HTTP/2 to `api.push.apple.com`, one request per device token, many multiplexed streams per connection. Authenticate with a token (JWT signed by a `.p8` key) or a certificate. Keep connections open and reuse them. Payload limit 4 KB (5 KB for VoIP). Headers you will mention: `apns-priority` (10 = immediate, 5 = power-friendly), `apns-expiration` (how long APNs stores it if the device is offline), `apns-collapse-id`. A `410 Unregistered` means the token is dead: delete it.\n- **FCM** (Android, also iOS and web): the **HTTP v1 API** with short-lived OAuth2 tokens; the legacy APIs were shut down in 2024. One message per request (use HTTP/2 concurrency; the Admin SDK's `sendEach` does this for you), 4 KB payload, topics for broadcast. `UNREGISTERED` → delete the token; `QUOTA_EXCEEDED`/`UNAVAILABLE` → back off and retry.\n- **Email (SES, SendGrid, …):** per-account sending quota and max send rate; bounces and complaints come back as events. Keep bounce and complaint rates low (AWS reviews or pauses accounts with high rates) and put hard bounces on the suppression list immediately.\n- **SMS (Twilio and other aggregators):** priced per segment, throughput limited per sender number and by carrier registration rules; delivery status arrives via status callbacks (`queued`, `sent`, `delivered`, `undelivered`, `failed`).\n\n**Retry only what can succeed.** Retryable: timeouts, connection errors, `429`, `5xx`. Not retryable: `400` bad payload, invalid phone number, unregistered token — retrying wastes capacity and money. Honor `Retry-After` when the provider sends it.\n\n**Exponential backoff with jitter.** Delay = random between 0 and `min(cap, base × 2^attempt)` (\"full jitter\"). Without jitter, thousands of workers that failed together retry together and knock the provider over again.\n\n**Short retries in-process, long retries in the queue.** Retry a couple of times within ~1 second inside the worker. After that, re-publish the job to a **delay/retry queue** (for example `sms.retry.1m`, `sms.retry.10m`) instead of sleeping, so workers are not tied up. After N attempts, send to a **dead-letter queue** with the error, alert, and let operators replay it.\n\n**Failover — where it exists.** For SMS and email you can run two providers: a **circuit breaker** per provider (see Microservice Patterns) opens after repeated failures, and traffic shifts to the secondary until a probe succeeds. Some teams also route by cost and quality per country. For **push there is no failover**: APNs is the only way to reach an iPhone, and FCM the only way onto most Android phones. When APNs is degraded, the right move is to queue and retry with backoff, let `apns-expiration` drop stale messages, and for truly critical messages **fall back to another channel** (an OTP by SMS, a fraud alert by email). Saying \"failover to another channel, not another provider\" for push is a strong answer."
+    },
+    {
+      "type": "code_example",
+      "language": "typescript",
+      "label": "Retry with full jitter and provider failover",
+      "code": "class ProviderError extends Error {\n  status: number;\n  retryAfterMs?: number;\n  constructor(message: string, status: number, retryAfterMs?: number) {\n    super(message);\n    this.status = status;\n    this.retryAfterMs = retryAfterMs;\n  }\n}\n\ninterface SmsProvider {\n  name: string;\n  send(to: string, body: string): Promise<string>; // provider message id\n}\n\nconst RETRYABLE = new Set([408, 429, 500, 502, 503, 504]);\nconst sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));\n\n// Full jitter: random delay in [0, min(cap, base * 2^attempt)]\nfunction backoffMs(attempt: number, baseMs = 100, capMs = 5_000): number {\n  return Math.random() * Math.min(capMs, baseMs * 2 ** attempt);\n}\n\nclass CircuitBreaker {\n  private failures = 0;\n  private openUntil = 0;\n  private readonly threshold: number;\n  private readonly coolDownMs: number;\n  constructor(threshold: number, coolDownMs: number) {\n    this.threshold = threshold;\n    this.coolDownMs = coolDownMs;\n  }\n  isOpen(now = Date.now()) { return now < this.openUntil; }\n  success() { this.failures = 0; }\n  failure(now = Date.now()) {\n    if (++this.failures >= this.threshold) this.openUntil = now + this.coolDownMs;\n  }\n}\n\nasync function sendWithFailover(\n  providers: SmsProvider[],\n  breakers: Map<string, CircuitBreaker>,\n  to: string,\n  body: string,\n  attemptsPerProvider = 3,\n): Promise<{ provider: string; id: string }> {\n  let lastError: unknown;\n  for (const p of providers) {\n    const breaker = breakers.get(p.name)!;\n    if (breaker.isOpen()) continue; // skip a provider that is known to be down\n    for (let attempt = 0; attempt < attemptsPerProvider; attempt++) {\n      try {\n        const id = await p.send(to, body);\n        breaker.success();\n        return { provider: p.name, id };\n      } catch (err) {\n        lastError = err;\n        const status = err instanceof ProviderError ? err.status : 503; // network error\n        if (!RETRYABLE.has(status)) throw err; // e.g. invalid number: no provider will accept it\n        breaker.failure();\n        if (breaker.isOpen() || attempt === attemptsPerProvider - 1) break; // next provider\n        const wait = err instanceof ProviderError && err.retryAfterMs !== undefined\n          ? err.retryAfterMs\n          : backoffMs(attempt);\n        await sleep(wait);\n      }\n    }\n  }\n  throw new Error(`all providers failed: ${String(lastError)}`); // caller -> retry queue / DLQ\n}\n\n// Demo: primary is down (503), backup works\nconst primary: SmsProvider = {\n  name: 'primary',\n  send: async () => { throw new ProviderError('service unavailable', 503); },\n};\nconst backup: SmsProvider = { name: 'backup', send: async () => 'SM-42' };\nconst breakers = new Map([\n  ['primary', new CircuitBreaker(3, 30_000)],\n  ['backup', new CircuitBreaker(3, 30_000)],\n]);\n\nsendWithFailover([primary, backup], breakers, '+84901234567', 'Your code is 481920')\n  .then((r) => console.log(r, 'primary open:', breakers.get('primary')!.isOpen()));\n// { provider: 'backup', id: 'SM-42' } primary open: true",
+      "explanation": "The primary fails three times with 503 (with jittered backoff between attempts), its breaker opens, and the message goes out through the backup. The next messages skip the primary entirely until the cool-down ends, instead of each one paying three timeouts. A non-retryable error such as an invalid number is thrown immediately: failing over would just get the same rejection from the second provider and pay twice. In production, the breaker state is shared (Redis) or per-worker with a fast threshold, and anything that exhausts all providers goes to a delayed retry topic, then a DLQ. (Runs as-is on Node 23+, which strips TypeScript types.)"
+    },
+    {
+      "type": "diagram",
+      "mermaid": "stateDiagram-v2\n  [*] --> Queued\n  Queued --> Suppressed: opted out or capped\n  Queued --> Scheduled: quiet hours or send_at\n  Scheduled --> Queued: due time reached\n  Queued --> Sending: worker claims dedup lease\n  Sending --> Retrying: timeout, 429, 5xx\n  Retrying --> Sending: after backoff\n  Retrying --> Failed: attempts exhausted, DLQ\n  Sending --> Failed: invalid token or number\n  Sending --> Sent: provider accepted\n  Sent --> Delivered: receipt or callback\n  Sent --> Undelivered: bounce or carrier failure\n  Delivered --> Opened: app open or click\n  Suppressed --> [*]\n  Failed --> [*]\n  Undelivered --> [*]\n  Opened --> [*]",
+      "caption": "Lifecycle of one message. \"Sent\" only means the provider accepted it; \"delivered\" needs a receipt (SMS/email callbacks) or a client signal. Push via APNs gives acceptance, not delivery."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 4 — Delivery Tracking, Templates, Scheduling and Compliance",
+      "content": "**Delivery tracking: sent ≠ delivered.** Be precise about what each channel can tell you:\n- **SMS**: status callbacks to your webhook — `sent` (handed to the carrier), `delivered` (carrier receipt, not supported everywhere), `undelivered`/`failed` with an error code.\n- **Email**: SES/SendGrid events — delivery (accepted by the receiving mail server, not \"read\"), bounce (hard → suppress, soft → retry later), complaint (user clicked \"spam\" → suppress). Opens via tracking pixel are unreliable now that mail clients prefetch images; clicks via redirect links are better.\n- **Push**: APNs returns success when it *accepts* the notification, not when the device shows it. FCM offers aggregate delivery data. For real per-message delivery/open data, the app reports \"received\"/\"opened\" back to your tracking endpoint.\nCallbacks arrive out of order and more than once, so the tracking service applies **monotonic status updates** (never move `delivered` back to `sent`) keyed by `provider_message_id`.\n\n**Templates.** Store templates versioned and localized per channel (push title/body ≤ a few lines, SMS within one segment where possible, email subject + HTML + plain text). Render with a logic-less engine (Mustache/Handlebars-style), **HTML-escape variables in email** (user-supplied names are an injection vector), and validate variables at the API so a missing `order_id` fails fast at ingestion, not at 3 a.m. in a worker. Record `template_version` in the log so you can explain what a user actually received.\n\n**Scheduling and quiet hours.** Scheduled sends (\"9:00 user local time\") and quiet-hour deferrals go into a delay store: a table or Redis sorted set keyed by due time that a scheduler polls (`SELECT … FOR UPDATE SKIP LOCKED` in batches) and re-publishes to the send queues. \"9:00 local\" for a global campaign is really 24+ waves, one per time zone — which conveniently spreads load. Quiet hours (for example 22:00–07:00 in the user's IANA time zone) defer marketing and non-urgent messages; **critical messages bypass them** (an OTP the user just requested, a fraud alert).\n\n**Opt-out and compliance (not optional).**\n- **SMS**: honor `STOP` (and similar keywords) immediately; aggregators like Twilio handle standard opt-out keywords by default, and your system must mirror them into the suppression list. In the US, marketing texts need prior consent, and telemarketing calls and texts are restricted to 8 a.m.–9 p.m. recipient local time.\n- **Email**: since 2024 Gmail and Yahoo require bulk senders (roughly 5,000+ messages a day to their users) to authenticate mail (SPF, DKIM, DMARC), support **one-click unsubscribe** (`List-Unsubscribe` + `List-Unsubscribe-Post`, RFC 8058) on marketing mail, honor unsubscribes within 2 days, and keep spam complaint rates below 0.3%.\n- **Push**: the OS permission is the user's master switch; respect it and offer per-category controls in-app.\n- **Consent records**: store when and how consent was given (GDPR and similar laws), and treat transactional vs marketing as different legal categories."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 7 — Bottlenecks, Failure Modes and Scaling",
+      "content": "Walk through what breaks first as volume grows:\n\n- **Fan-out spikes.** A 20M-user campaign enqueues 20M+ jobs in minutes. Mitigation: batch expansion, separate marketing queues, rate-shaped release, autoscale workers on queue lag (consumer lag is the key metric).\n- **Hot preference/token reads.** Every job reads preferences, suppressions and tokens. Mitigation: cache per user in Redis; batch lookups per 1,000-user batch (`WHERE user_id = ANY(...)`), not one query per user.\n- **Provider throttling.** Mitigation: per-provider token buckets, connection reuse (HTTP/2 to APNs/FCM), backoff with jitter, and keeping provider-facing concurrency explicit rather than \"as many workers as possible\".\n- **Dead tokens.** Uninstalled apps leave tokens that fail forever. Delete tokens on `410`/`UNREGISTERED`, and expire tokens not refreshed for months. A clean token table directly reduces wasted sends.\n- **Log write volume.** ~500 GB/day of status updates. Mitigation: wide-column store partitioned by user, TTL, write status changes as small updates, push analytics to a warehouse via the event stream rather than querying the log.\n- **Retry storms.** A provider outage turns into millions of retries when it recovers. Mitigation: jitter, circuit breakers, retry queues with increasing delays, and dropping expired messages (an OTP from 20 minutes ago should be discarded, not delivered).\n- **The Redis dedup store.** If it is lost, you get duplicates, not losses — acceptable for a short incident; keep it replicated and size its memory (keys × ~100 bytes for 7 days of sends).\n- **Multi-region.** Run ingestion in every region with regional queues; preferences replicated; providers are global. Avoid sending the same campaign from two regions — campaign ownership belongs to one region.\n\n**Monitoring:** queue lag per priority, send success rate per provider and per error code, p99 time from ingest to provider acceptance (critical path SLO, e.g. 99% of OTPs sent within 5 s), bounce/complaint rates, opt-out rate per campaign (a spike means your content or targeting is wrong), and DLQ size."
+    },
+    {
+      "type": "explanation",
+      "title": "Common Mistakes",
+      "content": "- **One queue for everything.** OTPs stuck behind a marketing campaign is the classic failure. Separate by channel and priority, with separate consumers.\n- **Calling providers synchronously in the request path.** Producers then fail when Twilio is slow. Accept, enqueue, return 202.\n- **Claiming exactly-once delivery.** Explain at-least-once + dedup keys + collapse ids instead, and where duplicates can still slip through.\n- **Retrying everything.** Retrying a 400 or an invalid phone number wastes money; retrying without jitter causes retry storms; retrying SMS on an ambiguous timeout can double-bill.\n- **\"Failover\" for push.** There is no second APNs. Fail over to another *channel* for critical messages.\n- **Ignoring time zones.** Quiet hours in server time, or offsets instead of IANA names, wake people up twice a year.\n- **Treating opt-outs as a UI preference.** Suppression lists are legal requirements and must be checked on every send, including retries and scheduled jobs.\n- **Forgetting the app backend.** A push to millions of users drives millions of app opens — rate-shape the campaign."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "**Typical prompts:** \"Design a notification service for our app\", \"Design a system that sends 1 billion push notifications a day\", \"How would you make sure a user never gets the same notification twice?\", \"How do you prioritize OTPs over marketing?\", \"What happens when Twilio goes down?\"\n\n**Shape of a strong answer (45 minutes):**\n1. *Requirements (5 min):* channels, notification types (transactional vs marketing), scheduling, preferences, delivery guarantee (at-least-once), latency for critical messages.\n2. *Estimation (5 min):* ~1B/day → ~12K/s average, 50–100K/s peak; log storage ~500 GB/day → wide-column store; SMS cost as a constraint.\n3. *API + data model (5–8 min):* 202 + idempotency key; preferences by category × channel; suppressions; device tokens; log partitioned by user.\n4. *High-level design (10 min):* ingest → fan-out/policy → per-channel, per-priority queues → workers → providers → tracking.\n5. *Deep dives (10–15 min):* whichever the interviewer picks — dedup and at-least-once, provider retries/failover, fan-out for campaigns, quiet hours/scheduling.\n6. *Bottlenecks (5 min):* provider throttling, retry storms, dead tokens, hot reads.\n\n**Mid-level answer:** queue + workers + APNs/FCM/Twilio; retries; a preferences table; \"use Kafka for scale\".\n\n**What a senior answer adds:**\n- Priority isolation with separate queues *and* separate worker capacity, plus rate shaping to protect providers and the app backend.\n- A concrete dedup key, a lease-based claim, and an honest explanation of the duplicate window — mitigated with collapse ids for push.\n- Retry classification (what is retryable), full jitter, retry queues and DLQ; circuit-breaker failover for SMS/email; *channel* fallback for push.\n- \"Sent vs delivered\" precision per channel, monotonic status updates from out-of-order callbacks.\n- Compliance as architecture: suppression lists checked on every send, STOP handling, one-click unsubscribe, quiet hours in IANA time zones.\n- Cost awareness: SMS is the expensive channel; keep messages in one segment.\n\n**Follow-ups to expect:** \"How do you send at 9 a.m. local time for every user?\" (per-time-zone waves through the scheduler). \"A user has 5 devices — how many notifications?\" (one per device for push; collapse on the device side; in-app once). \"How would you build the unread badge count?\" (counter per user updated on log write and on read, or computed from the inbox partition). \"How do you test a campaign?\" (send to a seed list first, then a percentage rollout while watching opt-out and error rates)."
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "content": "**At-least-once has a cost you must name.** Any pipeline that calls an external provider and then records the result has a window where a crash causes a resend. Mitigate it (dedup lease, collapse ids, upserts in the inbox), choose per message type whether a duplicate or a loss is worse (OTP: duplicate; marketing: loss), and say so explicitly. Interviewers push on this precisely because \"we use Kafka exactly-once\" does not cover a call to Twilio."
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "content": "**A sentence that earns points:** \"Critical traffic gets its own queues and its own workers, marketing traffic is rate-shaped per provider and spread over minutes to protect our own API from the open-the-app spike, and for push there is no second provider — critical messages fall back to SMS or email instead.\""
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Scope first**: channels (push, SMS, email, in-app), types (transactional, alert, marketing), scheduling, preferences, and the guarantee — at-least-once with dedup, not exactly-once.",
+        "**Numbers**: ~1B/day ≈ 12K/s average, 50–100K/s peak during campaigns; log ≈ 500 GB/day → wide-column store partitioned by `user_id` with TTL; SMS ≈ a cent per segment, so it is reserved for critical messages.",
+        "**Architecture**: API returns 202 after enqueueing → fan-out/policy service (preferences, suppressions, quiet hours, caps) → per-channel, per-priority queues → stateless channel workers → providers → tracking service from callbacks.",
+        "**Priority isolation** means separate queues *and* separate worker pools; a priority field in one queue does not stop an OTP waiting behind 20M marketing messages.",
+        "**Dedup key** = producer event id + user + channel (+ device). Claim it as a short lease (`SET NX EX`), mark `sent` after provider acceptance, release on retryable failure; push duplicates are hidden with `apns-collapse-id` / FCM `collapse_key`.",
+        "**Retries**: only timeouts, 429 and 5xx; exponential backoff with full jitter; honor `Retry-After`; long retries via delay queues; DLQ after N attempts; drop expired messages.",
+        "**Failover**: circuit breakers across two SMS or email providers; push has no second provider — fall back to another channel for critical messages.",
+        "**Sent ≠ delivered**: APNs confirms acceptance; SMS/email have delivery callbacks; callbacks are out of order, so status updates must be monotonic.",
+        "**Compliance is architecture**: suppression list checked on every send, SMS STOP, email one-click unsubscribe (RFC 8058) for bulk senders, quiet hours in the user's IANA time zone, consent records.",
+        "**Senior signals**: rate-shape campaigns to protect providers and your own backend, delete dead tokens on 410/UNREGISTERED, monitor queue lag per priority and opt-out rate per campaign."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "An OTP push is delayed by 15 minutes because a 20M-user marketing campaign was enqueued just before it. What is the most effective fix?",
+      "type": "mcq",
+      "options": [
+        "Add a priority field to each message so the shared queue processes critical items first",
+        "Use separate queues per priority with dedicated worker pools, so critical traffic never shares capacity with marketing",
+        "Increase the number of workers on the shared queue until the campaign drains faster",
+        "Send OTPs through FCM topics instead of per-device messages"
+      ],
+      "correct": 1,
+      "explanation": "A FIFO queue cannot let one message jump millions of others, and even priority-aware brokers share consumers, so a marketing burst can still use up the capacity. Separate queues with dedicated workers give critical traffic guaranteed capacity. More workers on a shared queue help only until a provider rate limit is hit, and topics are for broadcast content, not personal OTPs."
+    },
+    {
+      "id": "q2",
+      "question": "Why does the send worker check quiet hours BEFORE claiming the dedup key?",
+      "type": "mcq",
+      "options": [
+        "Because quiet-hours lookups are cheaper than Redis calls",
+        "Because the dedup key must include the scheduled time",
+        "Because a deferred job comes back later with the same key; if the key was claimed first, the deferred copy would be dropped as a duplicate",
+        "Because quiet hours only apply to messages that have already been deduplicated"
+      ],
+      "correct": 2,
+      "explanation": "The dedup key identifies the message, not the attempt. If the worker claimed it and then deferred the job to 07:00, the deferred job would arrive, find its own key already set, and be discarded. Deferring first and claiming only when actually sending avoids that."
+    },
+    {
+      "id": "q3",
+      "question": "A worker calls APNs successfully, then crashes before recording that the message was sent. What happens with a lease-based dedup key (`SET NX EX 300`, extended on success)?",
+      "type": "mcq",
+      "options": [
+        "The message is lost, because the key stays set forever",
+        "The lease expires, the job is redelivered and the push is sent again; the duplicate is hidden on the device if both pushes use the same `apns-collapse-id`",
+        "APNs rejects the second push because it detects the duplicate",
+        "Kafka's exactly-once semantics prevent the job from being redelivered"
+      ],
+      "correct": 1,
+      "explanation": "The provider call and the bookkeeping write are not atomic, so this window always exists in an at-least-once design. APNs does not deduplicate for you, and Kafka transactions do not cover external HTTP calls. Using the same collapse id makes the second push replace the first instead of appearing twice."
+    },
+    {
+      "id": "q4",
+      "question": "Which provider response should NOT be retried?",
+      "type": "mcq",
+      "options": [
+        "HTTP 429 with a Retry-After header from FCM",
+        "A connection timeout to the SMS provider",
+        "HTTP 503 from SES",
+        "APNs 410 Unregistered for a device token"
+      ],
+      "correct": 3,
+      "explanation": "410 Unregistered means the token is no longer valid (for example the app was uninstalled); retrying can never succeed. The right action is to delete the token. 429, 503 and timeouts are transient and worth retrying with backoff."
+    },
+    {
+      "id": "q5",
+      "question": "Your primary SMS provider is down. What is the right design for push notifications when APNs itself is degraded?",
+      "type": "mcq",
+      "options": [
+        "Fail over to a secondary APNs-compatible provider",
+        "Switch iOS devices to FCM automatically",
+        "Retry with backoff and expiry, and for critical messages fall back to another channel such as SMS or email",
+        "Drop all iOS notifications until APNs recovers"
+      ],
+      "correct": 2,
+      "explanation": "There is no second APNs: it is the only path onto an iPhone. (FCM can deliver to iOS apps, but it hands the message to APNs.) Provider failover works for SMS and email, which have many interchangeable providers. For push, you queue with backoff, let stale messages expire, and use a different channel for messages that cannot wait."
+    },
+    {
+      "id": "q6",
+      "question": "What does \"full jitter\" exponential backoff do?",
+      "type": "mcq",
+      "options": [
+        "Waits a random time between 0 and min(cap, base × 2^attempt), so clients that failed together do not retry together",
+        "Doubles the delay after each attempt with no randomness, up to a cap",
+        "Adds a fixed random 0–100 ms to a constant delay",
+        "Retries immediately, then waits the full cap on every later attempt"
+      ],
+      "correct": 0,
+      "explanation": "Plain exponential backoff keeps failed clients synchronized: they all retry at 100 ms, 200 ms, 400 ms… and hit the recovering provider at the same moments. Choosing uniformly in [0, current ceiling] spreads the retries out, which is what lets a provider recover after an outage."
+    },
+    {
+      "id": "q7",
+      "question": "For a 9 a.m. \"local time\" campaign to users worldwide, which approach fits best?",
+      "type": "mcq",
+      "options": [
+        "Send at 9 a.m. server time and let devices delay display until 9 a.m. local",
+        "Store each user's UTC offset and add it at send time",
+        "Store IANA time zones and have the scheduler release the campaign in per-time-zone waves through a delay store",
+        "Send everything at once and rely on quiet hours to block early deliveries"
+      ],
+      "correct": 2,
+      "explanation": "Devices do not hold push notifications for later display on your behalf, and fixed UTC offsets break when daylight saving time changes. IANA zone names plus a scheduler that releases one wave per zone gives correct local times and spreads the load across the day as a bonus."
+    },
+    {
+      "id": "q8",
+      "question": "An SMS API call times out. The message is an OTP the user is waiting for. What is the most defensible choice?",
+      "type": "mcq",
+      "options": [
+        "Never retry, because a timeout means the provider rejected the message",
+        "Retry (or fail over), accepting a possible duplicate, because losing an OTP is worse than sending it twice",
+        "Retry only after confirming delivery through the provider's status callback",
+        "Switch the user to email permanently"
+      ],
+      "correct": 1,
+      "explanation": "A timeout is ambiguous: the provider may or may not have accepted the message. For an OTP, a duplicate costs a cent and is harmless, while a lost OTP blocks login, so at-least-once wins. For marketing SMS the trade-off reverses. Waiting for a delivery callback can take minutes, too long for an OTP."
+    },
+    {
+      "id": "q9",
+      "question": "Which statement about delivery tracking is correct?",
+      "type": "mcq",
+      "options": [
+        "An APNs 200 response means the notification was displayed on the device",
+        "Email \"delivery\" events mean the user opened the email",
+        "SMS status callbacks can report delivered or undelivered, and callbacks can arrive out of order, so status updates must never move a message backwards",
+        "Tracking pixels give reliable open rates for all modern mail clients"
+      ],
+      "correct": 2,
+      "explanation": "APNs success means accepted for delivery, and email delivery means the receiving mail server accepted it. Tracking pixels are unreliable because many clients prefetch images. Provider callbacks are retried and unordered, so the tracking service applies monotonic transitions keyed by provider message id."
+    },
+    {
+      "id": "q10",
+      "question": "Why should a 20M-user marketing push be spread over 10–15 minutes even if the providers could accept it faster?",
+      "type": "mcq",
+      "options": [
+        "APNs requires campaigns to be spread over at least 10 minutes",
+        "Spreading reduces the payload size of each notification",
+        "It is required by the RFC 8058 one-click unsubscribe standard",
+        "Many recipients open the app right after the push, so sending all at once creates a self-inflicted traffic spike on your own backend"
+      ],
+      "correct": 3,
+      "explanation": "Pushes cause app opens. Sending to millions at once makes a big share of them hit your API within the same minute. Rate-shaping the campaign protects your own services as well as the providers. RFC 8058 is about email unsubscribe, and APNs has no such rule."
+    }
+  ]
+}

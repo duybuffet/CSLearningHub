@@ -1,0 +1,290 @@
+{
+  "id": "phase23_activerecord-querying-and-n-plus-one",
+  "title": "ActiveRecord Querying & N+1",
+  "phase": 23,
+  "week": 66,
+  "icon": "code",
+  "tagline": "Know exactly which SQL every Active Record call sends, when it runs, and how to load only what the page needs.",
+  "readTime": "~25 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Most Rails performance problems are not Ruby problems. They are queries: too many of them (N+1), too much data per query (`SELECT *` of a million rows into Ruby objects), or the right query without the right index. Active Record makes every one of these easy to write by accident, because `post.author.name` looks like a method call and hides a round trip to the database.\n\nThe skill interviewers look for is being able to **read Active Record and see the SQL**: which line fires a query, how many, what shape, and what it will cost when the table is 100× bigger. This chapter builds that skill:\n- **lazy Relations**: building a query vs running it, and what loads and caches records,\n- **N+1**: how it happens, how to find it (Bullet, Prosopite, `strict_loading`, query-count tests),\n- **`includes` vs `preload` vs `eager_load` vs `joins`**: the SQL each one generates and when each wins,\n- loading less: `select`, `pluck`, `pick`, `ids`, and the `exists?` / `any?` / `present?` and `count` / `size` / `length` traps,\n- **batches** (`find_each`, `in_batches`), **counter caches**, **scopes**,\n- raw SQL and **Arel** without SQL injection, **indexes** for common Rails queries, and `.explain`.\n\nExamples use this schema on PostgreSQL: `Author has_many :posts`, `Post belongs_to :author` and `has_many :comments`, `Comment belongs_to :post`. SQL is shown as Rails logs it, with bind values written inline for readability. Rails 8.1 is current. Join algorithms, B-tree internals and `EXPLAIN ANALYZE` reading are covered in the phase 7 SQL and ACID & Indexes chapters, and this chapter links to them rather than repeating them."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  B[\"Post.where(published: true).order(:created_at)\"] --> R[\"ActiveRecord::Relation: no SQL yet\"]\n  R -->|\"chain .limit, .includes, scopes\"| R\n  R --> K{\"Something needs data?\"}\n  K -->|\"each, to_a, load, map, first, find\"| L[\"SELECT ... rows become models, cached in the relation\"]\n  K -->|\"count, sum, exists?, pluck, pick\"| Q[\"Separate SELECT, returns values, nothing cached\"]\n  L --> U[\"Later each or size: no new query\"]",
+      "caption": "Relations are lazy query builders. Chaining only builds the query. Iterating or calling a loader runs it once and caches the records in the relation. Calculation methods like count and pluck always run their own query."
+    },
+    {
+      "type": "analogy",
+      "title": "The Shopping List and the Trips to the Shop",
+      "content": "Building a Relation is writing a shopping list: adding `where` and `order` is cheap, nothing leaves the house. Calling `each` is driving to the shop. An **N+1** is reading the list, buying the bread, driving home, then noticing that each loaf needs butter and driving back once per loaf. Each trip is short, but the round trips are what kill you.\n\n`includes(:author)` is writing \"and butter for each loaf\" on the list before you leave: one extra stop, not fifty. `pluck(:title)` is photographing the price tags instead of buying the products. You get the information without carrying everything home. And `find_each` is making several trips with a car that only holds 1,000 items, instead of trying to fit the whole warehouse in the boot."
+    },
+    {
+      "type": "explanation",
+      "title": "Relations Are Lazy: When Queries Actually Fire",
+      "content": "`Post.where(published: true)` returns an `ActiveRecord::Relation`, a query description. Every `where`, `order`, `limit`, `joins`, `includes` or scope returns a **new** Relation, so you can build queries in pieces and pass them around. SQL runs only when something needs the data:\n\n- **Loading methods** run the query and cache the records in the relation: `each`, `map` and other Enumerable methods, `to_a`, `load`, `records`. After that, `relation.loaded?` is true and iterating again does not hit the database. `reload` or `reset` clears the cache.\n- **Finder methods** run their own limited query: `find(id)` and `find_by(...)` (`LIMIT 1`), `first` / `last` (ordered by primary key when there is no explicit order), `take` (no order).\n- **Calculations and plucks** always send their own query and do not populate the relation: `count`, `sum`, `average`, `pluck`, `pick`, `ids`, `exists?`.\n- **The console lies a little**: IRB calls `inspect`, which loads the relation, so a Relation \"runs immediately\" in `rails console` but not in your code.\n\nTwo caches are easy to confuse:\n- The **relation's own record cache**: a loaded Relation object keeps its records. A new Relation (another `where`) is a new query.\n- The **query cache**: within one request or job (the executor run), Rails caches the result of each identical read SQL string and clears it on any write. It hides repeated identical queries, but each still instantiates new objects, and it does nothing for N+1 because those queries differ by id.\n\nAssociations behave like Relations too: `author.posts` is an association proxy. Iterating it loads and caches `author.posts`. `author.posts.where(...)` is a new query every time."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "When SQL runs",
+      "code": "posts = Post.where(published: true).order(created_at: :desc)   # no SQL\nposts = posts.limit(20)                                           # still no SQL\nposts.loaded?                                                     # => false\n\nposts.each { |p| puts p.title }\n# SELECT \"posts\".* FROM \"posts\" WHERE \"posts\".\"published\" = TRUE\n#   ORDER BY \"posts\".\"created_at\" DESC LIMIT 20\nposts.map(&:id)          # no SQL: records are cached in this relation\nposts.size               # no SQL: loaded, so size = length of the cached array\nposts.count              # SELECT COUNT(*) FROM (SELECT 1 AS one FROM \"posts\" WHERE ... LIMIT 20) subquery_for_count\n                         #   count always queries, even on a loaded relation\n\nposts.where(author_id: 1).to_a   # new Relation => new query\n\nPost.find(42)            # SELECT \"posts\".* FROM \"posts\" WHERE \"posts\".\"id\" = 42 LIMIT 1\nPost.first               # SELECT \"posts\".* FROM \"posts\" ORDER BY \"posts\".\"id\" ASC LIMIT 1\nPost.take                # SELECT \"posts\".* FROM \"posts\" LIMIT 1\nPost.find_by(slug: \"x\")  # SELECT \"posts\".* FROM \"posts\" WHERE \"posts\".\"slug\" = 'x' LIMIT 1\n\nauthor = Author.find(1)\nauthor.posts.to_a        # SELECT \"posts\".* FROM \"posts\" WHERE \"posts\".\"author_id\" = 1\nauthor.posts.to_a        # no SQL: association is loaded and cached on author\nauthor.posts.where(published: true).to_a   # new query every time",
+      "explanation": "Counting a limited relation wraps it in a subquery, because `COUNT(*) ... LIMIT 20` would apply the limit to the single count row. The practical rules: chain freely, load once, and reuse the loaded relation or association instead of building new ones in a loop."
+    },
+    {
+      "type": "explanation",
+      "title": "N+1: How It Happens and How to Catch It",
+      "content": "```ruby\n@posts = Post.order(created_at: :desc).limit(50)\n# view:\n@posts.each { |post| post.author.name }\n```\n\nThat is 1 query for the posts and then one `SELECT \"authors\".* FROM \"authors\" WHERE \"authors\".\"id\" = ? LIMIT 1` per post: **51 queries**. Each takes maybe 0.3 ms in the database, but with about 0.5–1 ms of network round trip and Ruby overhead each, the page spends 50+ ms on queries that one extra query would replace. It grows with page size, so it passes code review with 3 rows of seed data and falls over with 500 real ones. It also hides in places nobody reads as queries: serializers, `to_param` using an association, view partials, `delegate :name, to: :author`, and authorization policies.\n\nHow to find it:\n- **Logs**: the same statement shape repeated with different ids. In development, the \"↳ app/views/posts/index.html.erb:3\" source line under each query tells you where it came from (`config.active_record.verbose_query_logs`).\n- **Bullet** gem: watches association loads during a request and warns (or raises in tests) about N+1s, **unused eager loading**, and missing counter caches.\n- **Prosopite**: detects N+1 by looking for repeated identical query fingerprints, with fewer false negatives than Bullet in some patterns.\n- **`strict_loading`** (built in): a record or relation marked strict raises `ActiveRecord::StrictLoadingViolationError` when an association is lazy-loaded.\n  - per query: `Post.strict_loading.limit(50)`,\n  - per association: `has_many :comments, strict_loading: true`,\n  - per model or app: `self.strict_loading_by_default = true` or `config.active_record.strict_loading_by_default = true`,\n  - `mode: :n_plus_one_only` (on `strict_loading!`) only raises for records loaded as part of a collection, which is exactly the N+1 case,\n  - in production, set `config.active_record.action_on_strict_loading_violation = :log` to log instead of raising.\n- **Tests**: Rails 7.2+ ships `assert_queries_count(3) { get posts_path }` and `assert_no_queries` in Active Record's test helpers. A query-count test on your key endpoints is the cheapest regression guard.\n- **APM** (Datadog, New Relic, Skylight, AppSignal) groups repeated queries per endpoint in production."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant App as Rails\n  participant DB as PostgreSQL\n  Note over App,DB: Lazy loading, 50 posts\n  App->>DB: SELECT posts LIMIT 50\n  App->>DB: SELECT author WHERE id = 3\n  App->>DB: SELECT author WHERE id = 8\n  App->>DB: ... 48 more, one per post\n  Note over App,DB: preload or includes\n  App->>DB: SELECT posts LIMIT 50\n  App->>DB: SELECT authors WHERE id IN 3, 8, 11 ...\n  Note right of App: authors matched to posts in Ruby by author_id",
+      "caption": "N+1 versus preloading. With lazy loading the number of queries grows with the number of rows. With preload it is fixed: one query per association level, whatever the page size."
+    },
+    {
+      "type": "explanation",
+      "title": "includes vs preload vs eager_load vs joins",
+      "content": "All four take association names, but they do different things:\n\n| Method | SQL | Loads the association? | Can filter on it? |\n|---|---|---|---|\n| `preload(:author)` | 2 queries: posts, then `authors WHERE id IN (...)` | Yes | No (the second query is not joined) |\n| `eager_load(:author)` | 1 query with `LEFT OUTER JOIN` and aliased columns | Yes | Yes |\n| `includes(:author)` | `preload` by default, switches to `eager_load` when the query references the association's table | Yes | Yes, when it switches |\n| `joins(:author)` | `INNER JOIN`, selects only `posts.*` | **No** | Yes |\n| `left_joins(:author)` | `LEFT OUTER JOIN`, selects only `posts.*` | **No** | Yes |\n\n**When `includes` switches to a JOIN**: when you pass a hash condition on the association table (`where(authors: { verified: true })`), order by it with a hash, or call `.references(:authors)`. A raw string condition (`where(\"authors.verified\")`) is not detected, so add `references`, or you get \"missing FROM-clause entry for table authors\".\n\n**When each wins**:\n- **`preload`** (or plain `includes`): the default for displaying associated data. Two simple queries, each using a primary-key or foreign-key index. No row duplication. Works with polymorphic associations, which `eager_load` cannot join.\n- **`eager_load`**: you need to filter or sort by the association *and* display it, or the association is small. Beware joining **two has_many** associations in one query: rows multiply (a post with 10 comments and 5 tags returns 50 rows), so the result set and Ruby work explode. Preload them instead.\n- **`joins`**: you only filter by the association and don't display it (`Post.joins(:author).where(authors: { verified: true })`). Cheapest. Joining a `has_many` duplicates the parent once per child, so add `.distinct` or use `where(id: subquery)` / `exists`.\n- **`where.missing(:author)`** (6.1+) and **`where.associated(:author)`** (7.0+) are readable shortcuts for the LEFT JOIN … IS NULL anti-join and the INNER JOIN … IS NOT NULL filter."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Generated SQL",
+      "code": "# preload: always separate queries\nPost.preload(:author).limit(3).each { |p| p.author.name }\n# SELECT \"posts\".* FROM \"posts\" LIMIT 3\n# SELECT \"authors\".* FROM \"authors\" WHERE \"authors\".\"id\" IN (4, 7, 9)\n\n# includes with no reference to authors => same as preload\nPost.includes(:author).limit(3).to_a\n\n# eager_load: one LEFT OUTER JOIN, columns aliased t0_r0.. t1_r0..\nPost.eager_load(:author).where(authors: { verified: true }).to_a\n# SELECT \"posts\".\"id\" AS t0_r0, \"posts\".\"title\" AS t0_r1, ...,\n#        \"authors\".\"id\" AS t1_r0, \"authors\".\"name\" AS t1_r1, ...\n# FROM \"posts\" LEFT OUTER JOIN \"authors\" ON \"authors\".\"id\" = \"posts\".\"author_id\"\n# WHERE \"authors\".\"verified\" = TRUE\n\n# includes + hash condition on authors => switches to eager_load (same SQL as above)\nPost.includes(:author).where(authors: { verified: true }).to_a\n# raw string needs .references, otherwise it stays two queries and the first one fails\nPost.includes(:author).where(\"authors.verified = TRUE\").references(:authors).to_a\n\n# joins: filter only, author NOT loaded (p.author would query again)\nPost.joins(:author).where(authors: { verified: true })\n# SELECT \"posts\".* FROM \"posts\" INNER JOIN \"authors\" ON \"authors\".\"id\" = \"posts\".\"author_id\"\n#   WHERE \"authors\".\"verified\" = TRUE\n\n# joins on has_many duplicates parents: one row per matching comment\nPost.joins(:comments).where(comments: { flagged: true }).distinct\n# SELECT DISTINCT \"posts\".* FROM \"posts\" INNER JOIN \"comments\" ON \"comments\".\"post_id\" = \"posts\".\"id\"\n#   WHERE \"comments\".\"flagged\" = TRUE\n\n# nested preloading: one query per level\nAuthor.includes(posts: :comments).limit(10)\n# SELECT \"authors\".* ... LIMIT 10\n# SELECT \"posts\".* FROM \"posts\" WHERE \"posts\".\"author_id\" IN (...)\n# SELECT \"comments\".* FROM \"comments\" WHERE \"comments\".\"post_id\" IN (...)\n\n# anti-join\nPost.where.missing(:author)\n# SELECT \"posts\".* FROM \"posts\" LEFT OUTER JOIN \"authors\" ON \"authors\".\"id\" = \"posts\".\"author_id\"\n#   WHERE \"authors\".\"id\" IS NULL",
+      "explanation": "The preload `IN` list holds the distinct foreign keys from the first query. With `eager_load` plus `limit` on a has_many, Rails cannot put `LIMIT` on the joined rows (that would cut a post's comments in half), so it first runs `SELECT DISTINCT posts.id ... LIMIT n` and then the join query with `WHERE posts.id IN (...)`. Two queries, even though you asked for one."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  S[\"Need data from an association\"] --> D{\"Will you display the associated records?\"}\n  D -->|No, only filter or sort| J[\"joins or where.associated / where.missing\"]\n  D -->|Yes| F{\"Also filter or sort by its columns?\"}\n  F -->|No| P[\"preload, or includes\"]\n  F -->|Yes| H{\"Two or more has_many in one query?\"}\n  H -->|No| E[\"eager_load, or includes + where hash\"]\n  H -->|Yes| SP[\"joins to filter + preload to display\"]\n  J --> DUP[\"has_many join: add distinct or use a subquery\"]",
+      "caption": "Choosing an association loading strategy. The combination in the last branch, joins for filtering plus preload for display, avoids the row explosion of eager-loading several has_many associations together."
+    },
+    {
+      "type": "explanation",
+      "title": "The Filtered Association Trap",
+      "content": "This looks like \"posts with their approved comments\":\n\n```ruby\nposts = Post.includes(:comments).where(comments: { approved: true })\nposts.first.comments   # only the approved comments!\n```\n\nBecause of the hash condition, `includes` becomes `eager_load`, a single LEFT OUTER JOIN with `WHERE comments.approved = TRUE`. Two consequences: posts with **no** approved comments disappear from the result (the WHERE removes their NULL-extended rows, which makes the LEFT JOIN behave like an INNER JOIN), and `post.comments` is marked as **loaded with only the approved rows**. Later code that calls `post.comments.size` or renders \"all comments\" silently shows the filtered set. This is a real production bug pattern.\n\nSay what you mean instead:\n- \"Posts that have an approved comment, with all their comments\": `Post.where(id: Comment.where(approved: true).select(:post_id)).preload(:comments)`.\n- \"Every post, with only approved comments\": define a scoped association, `has_many :approved_comments, -> { where(approved: true) }, class_name: \"Comment\"`, and `Post.preload(:approved_comments)`.\n\nThe same \"partial association\" problem appears with `select` on an eager-loaded query and with assigning a filtered array to an association. Keep loaded associations complete, and give filtered views their own names."
+    },
+    {
+      "type": "explanation",
+      "title": "Loading Less: select, pluck, pick, ids",
+      "content": "Instantiating an Active Record object is far more expensive than reading a row: type casting every column, allocating the attribute set, the dirty-tracking machinery. For a 30-column table, `Post.all.map(&:title)` builds full models just to throw them away. Load only what you need:\n\n- **`pluck(:id, :title)`** → `SELECT \"posts\".\"id\", \"posts\".\"title\" FROM \"posts\"`, returns arrays of values, no models. Ideal for exports, ids to enqueue, dropdowns. On an already loaded relation it reads from memory.\n- **`pick(:title)`** (6.0+) → same with `LIMIT 1`, returns a single value: `Post.where(slug: s).pick(:id)`.\n- **`ids`** → `pluck(primary_key)`.\n- **`select(:id, :title)`** → returns models with only those attributes. Accessing another attribute raises `ActiveModel::MissingAttributeError`. Use it when you still need model behaviour (methods, `to_param`) on a narrow row, or to add computed columns: `select(\"posts.*, COUNT(comments.id) AS comments_total\")`.\n- **`in_order_of(:status, %w[draft published])`** (7.0+) for a custom sort order in SQL, instead of sorting in Ruby.\n\nDo work in the database, not in Ruby, when it can: `Post.where(...).sum(:views)` instead of `.map(&:views).sum`, `group(:author_id).count` returns a Hash `{ author_id => count }` in one query, `update_all` / `delete_all` / `insert_all` / `upsert_all` change many rows in one statement (skipping callbacks and validations, which is the point and the danger).\n\nLarge text or JSON columns are a hidden cost: `SELECT *` drags a 50 KB `body` column through the network for a listing page that shows only titles. Select narrowly on hot list endpoints."
+    },
+    {
+      "type": "explanation",
+      "title": "exists? vs any? vs present?, and count vs size vs length",
+      "content": "These look interchangeable and send very different SQL:\n\n| Call on an **unloaded** relation | SQL | Loads records? |\n|---|---|---|\n| `exists?` | `SELECT 1 AS one FROM ... LIMIT 1` | No |\n| `any?` / `empty?` / `none?` (no block) | same as `exists?` | No |\n| `present?` / `blank?` | `SELECT * FROM ...` (everything) | **Yes, all rows** |\n| `count` | `SELECT COUNT(*) FROM ...` | No |\n| `size` | `COUNT(*)`, or no query if already loaded | No |\n| `length` | `SELECT * FROM ...`, then counts in Ruby | **Yes, all rows** |\n\nOn a **loaded** relation, `any?`, `empty?`, `size` and `length` use the cached array with no query, while `count` and `exists?` still query.\n\nRules of thumb:\n- Only need to know whether rows exist: `exists?` (or `any?`). Never `present?` on a relation in a condition: `if user.orders.present?` loads every order.\n- Going to render the rows anyway: load them once, then use `any?` / `size` on the loaded relation, so the check costs nothing. `if @posts.exists?` followed by `@posts.each` is two queries where `@posts.load` and `@posts.any?` would be one.\n- `size` is the \"do the right thing\" method: uses the counter cache column if the association has one, the loaded array if loaded, otherwise `COUNT(*)`.\n- `count` on a big table is not free: PostgreSQL `COUNT(*)` scans a table or index (MVCC means it can't just read a stored row count). For \"about 2.3M results\", use a counter cache, a cached value, or the planner estimate (`reltuples`), not a fresh `COUNT(*)` per page view."
+    },
+    {
+      "type": "code_concept",
+      "language": "ruby",
+      "label": "Cheat-sheet",
+      "code": "orders = user.orders                      # association, not loaded\n\norders.exists?    # SELECT 1 AS one FROM \"orders\" WHERE \"orders\".\"user_id\" = 1 LIMIT 1\norders.any?       # same as exists? (not loaded)\norders.present?   # SELECT \"orders\".* ... loads EVERY order, then checks the array\norders.count      # SELECT COUNT(*) FROM \"orders\" WHERE \"orders\".\"user_id\" = 1\norders.size       # COUNT(*) now, or no query if loaded / counter cache exists\norders.length     # loads every order, then Array#length\n\nOrder.pluck(:id, :total)               # SELECT \"orders\".\"id\", \"orders\".\"total\" FROM \"orders\"\nOrder.where(number: \"A-17\").pick(:id)  # ... WHERE \"orders\".\"number\" = 'A-17' LIMIT 1\nOrder.group(:status).count\n# SELECT COUNT(*) AS \"count_all\", \"orders\".\"status\" AS \"orders_status\" FROM \"orders\" GROUP BY \"orders\".\"status\"\n# => { \"paid\" => 120, \"pending\" => 8 }\n\nOrder.where(status: \"pending\").find_each(batch_size: 1000) { |o| o.remind! }\n# SELECT ... WHERE status = 'pending' ORDER BY \"orders\".\"id\" ASC LIMIT 1000\n# SELECT ... WHERE status = 'pending' AND \"orders\".\"id\" > 1000 ORDER BY \"orders\".\"id\" ASC LIMIT 1000  ...\n\nOrder.where(status: \"stale\").in_batches(of: 5000).update_all(status: \"expired\")\n# one UPDATE per batch of ids: short statements, short row locks",
+      "explanation": "Memorize this block: it is what \"Rails performance basics\" questions usually test. The `find_each` lines show keyset batching: each batch continues after the last id of the previous one (the actual id value), so batch 10,000 is as fast as batch 1."
+    },
+    {
+      "type": "explanation",
+      "title": "Batches: find_each, find_in_batches, in_batches",
+      "content": "`Order.all.each` loads the whole table into one array: a 5-million-row table can need several GB of RAM and get the process killed. Batch methods walk the table in chunks:\n\n- **`find_each(batch_size: 1000)`** yields records one at a time, loading 1,000 per query.\n- **`find_in_batches`** yields each batch as an Array.\n- **`in_batches(of: 1000)`** yields a **Relation** per batch, so you can run `update_all`, `delete_all` or `pluck` per batch without instantiating models: `in_batches.update_all(...)`.\n\nHow they work: they order by the **primary key** and use keyset pagination (`WHERE id > last_id ORDER BY id LIMIT n`), not `OFFSET`, so each batch uses the primary-key index and late batches are as fast as early ones. Consequences:\n- They **ignore your `order`** (Rails logs a warning, or raises if `config.active_record.error_on_ignored_order = true`). Since 6.1 you can pass `order: :desc`, and recent versions accept a custom `cursor:` (columns that must include a unique one, such as the primary key).\n- `limit` is respected as a total cap.\n- Records inserted during the run with a higher id will be visited; rows updated so that they stop matching the `where` are simply skipped.\n- Each batch is a separate query, so the run is **not** a consistent snapshot and is not one transaction (good: no hour-long transaction holding locks).\n\nFor user-facing pagination the same lesson applies: `OFFSET 100000` reads and discards 100,000 rows, so deep pages get slower linearly. Keyset (\"cursor\") pagination with `where(\"id < ?\", last_seen_id).order(id: :desc).limit(25)` stays constant-time on an index (gems: pagy's keyset mode, or a hand-written cursor).\n\nFor very large backfills, run batches from a background job, keep each batch's transaction short, and throttle (sleep between batches or limit concurrency) so replicas and other queries keep up. The zero-downtime migrations section in the transactions chapter covers this."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  A[\"find_each, batch_size 1000\"] --> Q1[\"SELECT ... ORDER BY id LIMIT 1000\"]\n  Q1 --> Y[\"Yield each record, then drop the batch\"]\n  Y --> C{\"Fewer than 1000 rows returned?\"}\n  C -->|No| N[\"SELECT ... WHERE id > last_id ORDER BY id LIMIT 1000\"]\n  N --> Y\n  C -->|Yes| D[\"Done: memory stayed at about 1000 models\"]",
+      "caption": "Keyset batching. Memory stays bounded by the batch size and every query is an index range scan on the primary key, unlike OFFSET pagination, whose cost grows with the page number."
+    },
+    {
+      "type": "explanation",
+      "title": "Counter Caches and Precomputed Aggregates",
+      "content": "A listing that shows \"12 comments\" per post either preloads all comments (wasteful), runs a `COUNT(*)` per post (N+1), or reads a **counter cache**:\n\n```ruby\nclass Comment < ApplicationRecord\n  belongs_to :post, counter_cache: true   # needs posts.comments_count integer, default 0, NOT NULL\nend\n```\n\nRails then runs `UPDATE \"posts\" SET \"comments_count\" = COALESCE(\"comments_count\", 0) + 1 WHERE \"posts\".\"id\" = $1` after a comment is created and `- 1` after it is destroyed, as an atomic SQL increment, so concurrent creates don't lose updates. `post.comments.size` reads the column with no query. (`post.comments.count` still runs `COUNT(*)`.)\n\nCaveats a senior engineer mentions:\n- **Bypassed by bulk operations**: `insert_all`, `delete_all`, `update_all` and raw SQL don't touch the counter. Fix drift with `Post.reset_counters(post.id, :comments)` or a periodic reconciliation job.\n- **Adding it to an existing table**: add the column, backfill in batches, and only then let reads use it. Rails 7.2+ supports `counter_cache: { active: false }` so the column is maintained but not read until the backfill is done.\n- **Hot rows**: every new comment updates the same `posts` row. For a viral post receiving hundreds of writes per second, that single row becomes a lock-contention point. Alternatives: batch the increments (Redis `INCR` flushed periodically), or count asynchronously.\n- For **conditional** counts (\"approved comments\") use `counter_culture` gem or a custom callback, because the built-in counter cache counts all rows.\n\nWithout a counter cache, one grouped query replaces N counts: `Comment.where(post_id: post_ids).group(:post_id).count` → `{ 1 => 12, 2 => 0, ... }`, or `Post.left_joins(:comments).group(:id).select(\"posts.*, COUNT(comments.id) AS comments_total\")`."
+    },
+    {
+      "type": "explanation",
+      "title": "Scopes and Composable Queries",
+      "content": "A **scope** is a named, chainable query fragment: `scope :published, -> { where(published: true) }`. Class methods returning relations work the same way. The differences are small but tested in interviews:\n- A scope whose body returns `nil` or `false` returns `all` instead, so it stays chainable: `scope :by_status, ->(s) { where(status: s) if s.present? }`. A class method returning `nil` breaks the chain.\n- Scopes are available on associations (`author.posts.published`) and can be combined across models with `merge`: `Post.joins(:author).merge(Author.verified)`.\n- Compose filters from params with a **query object** (`PostSearch.new(params).relation`) that applies only the filters present, instead of a controller full of `if params[:x]`.\n- `or`: `Post.published.or(Post.where(pinned: true))` (both sides must be structurally compatible: same joins). `where.not(status: \"draft\")` (beware: `NOT` with NULLs excludes NULL rows, see the NULL section of the SQL chapter).\n- Ranges become comparisons: `where(created_at: 1.week.ago..)` → `\"created_at\" >= ...`, `where(price: ..100)` → `\"price\" <= 100`.\n\n**`default_scope` is almost always a mistake.** It applies to every query, including associations, and to `new` / `create` (a `default_scope { where(deleted: false) }` makes new records default to `deleted: false`, and an ordering default scope adds `ORDER BY` to every count subquery). Removing it requires `unscoped`, which removes *everything*, including the association's foreign-key condition inside a block. Use an explicit scope (`Post.kept`) or a soft-delete gem that documents its trade-offs."
+    },
+    {
+      "type": "explanation",
+      "title": "Raw SQL, Arel and SQL Injection",
+      "content": "Active Record is safe by default **when you pass values as hashes or bind parameters**. It becomes unsafe the moment user input is interpolated into a SQL string. The SQL chapter explains injection itself; here is the Rails-specific map.\n\nSafe forms:\n- Hash conditions: `where(email: params[:email])`, `where(id: ids)` (→ `IN`), `where(created_at: range)`.\n- Placeholders: `where(\"price > ? AND status = ?\", min, status)`, or named: `where(\"price > :min\", min: min)`.\n- LIKE with escaping: `where(\"title ILIKE ?\", \"%#{Post.sanitize_sql_like(q)}%\")`, otherwise a user's `%` or `_` becomes a wildcard.\n- `find_by_sql([\"SELECT ... WHERE id = ?\", id])`, `sanitize_sql_array`, and `connection.select_all(sql, \"name\", binds)` for raw reads.\n\nUnsafe forms (input becomes SQL structure):\n- `where(\"email = '#{params[:email]}'\")`, `find_by(\"name = '#{name}'\")`, string `joins`, `group`, `having`, `select`, `from`, `lock`, `pluck` with a user-supplied string. Many Active Record methods accept raw SQL fragments: **rails-sqli.org** lists them.\n- `order(params[:sort])`: since Rails 6.0, `order` and `pluck` raise `ActiveRecord::UnknownAttributeReference` for arguments that don't look like column names, so `\"name; DROP TABLE users\"` is rejected. But a plain column name such as `password_digest` is still accepted and lets an attacker sort by secret columns. **Allowlist** sort keys: `SORTS = { \"newest\" => { created_at: :desc }, \"title\" => { title: :asc } }` and `order(SORTS.fetch(params[:sort], SORTS[\"newest\"]))`.\n- Wrapping user input in `Arel.sql(...)` defeats that protection. `Arel.sql` is for your own trusted literals only.\n\n**Arel** is the relational algebra library that Active Record builds SQL with. It is useful for conditions that hashes can't express while staying parameterized:\n\n```ruby\nt = Post.arel_table\nPost.where(t[:published_at].gt(1.week.ago).or(t[:pinned].eq(true)))\n# WHERE (\"posts\".\"published_at\" > '2026-11-15 ...' OR \"posts\".\"pinned\" = TRUE)\n```\n\nArel is a semi-private API (it changes between versions with little notice), so prefer hashes, ranges, `or` and `where.not` first, and keep any Arel in query objects or scopes, not spread across controllers."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Safe vs unsafe",
+      "code": "# UNSAFE: input changes the SQL structure\nPost.where(\"title = '#{params[:q]}'\")           # q = \"x' OR '1'='1\" returns every row\nPost.order(\"#{params[:sort]} #{params[:dir]}\")  # sort by any column the attacker names\nUser.where(\"email LIKE '%#{params[:q]}%'\")       # injection AND unescaped wildcards\n\n# SAFE\nPost.where(title: params[:q])\n# SELECT \"posts\".* FROM \"posts\" WHERE \"posts\".\"title\" = $1   [[\"title\", \"x' OR '1'='1\"]]\n\nPost.where(\"published_at > ? AND author_id = ?\", 1.week.ago, params[:author_id])\n\nUser.where(\"email ILIKE ?\", \"%#{User.sanitize_sql_like(params[:q].to_s)}%\")\n\nSORTS = {\n  \"newest\" => { created_at: :desc },\n  \"oldest\" => { created_at: :asc },\n  \"title\"  => { title: :asc },\n}.freeze\nPost.order(SORTS.fetch(params[:sort], SORTS[\"newest\"]))\n\n# Raw SQL for a report, still parameterized\nPost.find_by_sql([<<~SQL, author_id: params[:author_id], since: 30.days.ago])\n  SELECT posts.*, COUNT(c.id) AS comments_total\n  FROM posts\n  LEFT JOIN comments c ON c.post_id = posts.id\n  WHERE posts.author_id = :author_id AND posts.created_at >= :since\n  GROUP BY posts.id\nSQL",
+      "explanation": "Binds are sent separately from the SQL text, so the database never parses them as SQL. Interpolation inside a Ruby string that is then passed through a placeholder (`\"%#{escaped}%\"` as the bind value) is fine: what matters is that the user's value is the bind, not part of the SQL string. Brakeman flags the unsafe forms in CI."
+    },
+    {
+      "type": "explanation",
+      "title": "Indexes for Common Rails Queries, and .explain",
+      "content": "Every query shape your app runs at volume needs an index that matches it. B-tree internals and the leftmost-prefix rule are in the ACID & Indexes chapter. The Rails-specific checklist:\n\n- **Foreign keys**: `t.references :author, foreign_key: true` adds an index on `author_id` by default. Columns added by hand (`add_column :posts, :author_id, :bigint`) do not. Without it, every `author.posts` and every preload `WHERE author_id IN (...)` is a sequential scan.\n- **Composite index matching filter + sort**: `user.orders.where(status: \"paid\").order(created_at: :desc).limit(20)` wants `add_index :orders, [:user_id, :status, :created_at]`. Equality columns first, then the sort/range column, so the database reads 20 index entries in order and stops.\n- **Unique index** for every uniqueness rule (`add_index :users, :email, unique: true`). `validates :email, uniqueness: true` alone races, see the transactions chapter.\n- **Partial index** for a hot subset: `add_index :jobs, :run_at, where: \"finished_at IS NULL\"`. Small and fast for \"pending\" queries.\n- **Polymorphic**: `t.references :commentable, polymorphic: true` indexes `[commentable_type, commentable_id]` together.\n- Case-insensitive lookups need an expression index (`add_index :users, \"lower(email)\", unique: true`) or a `citext` column.\n- Every index slows writes and uses memory. Drop unused ones (`pg_stat_user_indexes.idx_scan = 0`) and duplicate prefixes (`[:user_id]` is redundant next to `[:user_id, :created_at]`).\n- Add indexes on large tables with `algorithm: :concurrently` (transactions chapter).\n\n**`.explain`** prints the plan for the query a relation would run: `user.orders.where(status: \"paid\").explain`. Since Rails 7.1 you can pass options: `.explain(:analyze, :buffers)` on PostgreSQL runs the query and reports actual rows and timing. Note that `explain` actually executes the relation to collect its queries (including preload queries), and with `:analyze` the database executes the plan itself, so be careful on production replicas and never with write queries. Read it as in the SQL chapter: look for `Seq Scan` on large tables, estimated vs actual row mismatches, and `Sort` nodes that an index could remove."
+    },
+    {
+      "type": "explanation",
+      "title": "Common Mistakes",
+      "content": "- **N+1 in serializers and views**, invisible in the controller. Add `strict_loading` or query-count tests to key endpoints.\n- **Eager loading everything \"just in case\"**: `includes(:a, :b, :c)` for data the page doesn't show. Bullet reports unused eager loading for a reason: it costs queries and memory.\n- **`eager_load` on several has_many associations**, multiplying rows. Preload them instead.\n- **`includes` + `where` on the association** returning filtered associations and silently dropping parents.\n- **`present?` / `length` / `.to_a.size` for checks and counts** on unloaded relations, loading every row.\n- **`Model.all.each` over a big table** in a rake task or job. Use `find_each` / `in_batches`.\n- **`map(&:attr)` instead of `pluck`**, or summing in Ruby instead of SQL.\n- **Missing foreign-key and composite indexes**, found only when the table grows.\n- **`default_scope`** for soft deletes or ordering.\n- **String interpolation into `where`, `order`, `pluck`, `group`**, or `Arel.sql(params[...])`.\n- **`OFFSET` pagination on large tables**: page 5,000 reads 125,000 rows.\n- **`count` on a huge table per page view** for a number nobody needs exactly."
+    },
+    {
+      "type": "callout",
+      "title": "Make N+1 fail loudly in development and CI",
+      "variant": "tip",
+      "content": "Turn on `config.active_record.strict_loading_by_default = true` (or per model) in a new app, or add Bullet with `Bullet.raise = true` in the test environment, plus `assert_queries_count` on your five busiest endpoints. Then an N+1 is a failing test in the pull request, not a latency graph a week later. In production, set `action_on_strict_loading_violation = :log` so a missed case logs instead of returning a 500."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "**\"What is an N+1 query and how do you fix it?\"**\n- Mid-level: one query for the list plus one per row for an association. Fix with `includes`.\n- Senior: explains *why* it hurts (round trips, grows with page size), how to **detect** it (Bullet/Prosopite, `strict_loading`, query-count tests, APM), and picks between `preload`, `eager_load` and `joins` with the SQL each generates. Mentions that N+1 hides in serializers and that counter caches solve the \"count per row\" variant.\n\n**\"Difference between `includes`, `preload`, `eager_load` and `joins`?\"** Draw the table: separate IN query vs LEFT JOIN vs automatic choice vs INNER JOIN without loading. Then the traps: `includes` switching on hash conditions, filtered associations, has_many row explosion, `joins` duplicates needing `distinct`.\n\n**\"This page is slow. How do you investigate?\"** Logs or APM for query count and time. Find the slowest query, `.explain(:analyze)`, check the index matches the WHERE + ORDER. Check for N+1, `SELECT *` of wide rows, counting huge tables, OFFSET pagination. Fix the biggest one, measure again.\n\n**\"`exists?` vs `present?`, `count` vs `size` vs `length`?\"** Give the SQL for each, and the rule: on unloaded relations `present?` and `length` load everything.\n\n**\"How do you process 10 million rows?\"** `find_each` / `in_batches` with keyset batching, `pluck` or `update_all` per batch to avoid instantiating models, run in a background job with throttling, short transactions, idempotent so it can resume.\n\n**\"Is this code vulnerable?\"** (a `where` with interpolation or `order(params[:sort])`). Point at the interpolation, rewrite with binds, allowlist the sort, mention Brakeman.\n\nThe senior signal throughout: you state the SQL, the row counts and the index, not just the Rails method name."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Relations are lazy:** chaining builds a query. `each`/`to_a`/`load` run it once and cache the records. `count`, `pluck`, `exists?` and `sum` always run their own query. A new `where` is a new query.",
+        "**N+1** = 1 query for the list + 1 per row for an association. It grows with page size and hides in views and serializers. Detect with Bullet or Prosopite, `strict_loading` (`n_plus_one_only` mode), `assert_queries_count` (7.2+) and APM.",
+        "**`preload`**: separate `WHERE id IN (...)` query per association. **`eager_load`**: one LEFT OUTER JOIN with aliased columns. **`includes`**: preload unless you reference the table (hash `where`, `references`). **`joins`**: INNER JOIN for filtering, loads nothing.",
+        "**Traps:** `includes(:comments).where(comments: {...})` loads only the matching comments and drops posts without matches. Eager-loading several has_many multiplies rows. `joins` on has_many duplicates parents, so add `distinct` or use a subquery.",
+        "**Load less:** `pluck` / `pick` / `ids` return values without models. `select` returns narrow models. Aggregate in SQL (`sum`, `group(...).count`). `update_all` / `insert_all` skip callbacks.",
+        "**Existence and counts:** `exists?`/`any?` → `SELECT 1 LIMIT 1`. `present?` and `length` load all rows. `count` always queries. `size` uses the counter cache, then the loaded array, then COUNT.",
+        "**Big tables:** `find_each` / `in_batches` use keyset batches on the primary key (ignore `order`, not a snapshot). Use keyset pagination instead of deep OFFSET.",
+        "**Counter caches** give free `size` via atomic `UPDATE ... + 1`, but bulk operations bypass them (`reset_counters`) and very hot parents become lock hot-spots.",
+        "**SQL safety:** hashes and `?`/named binds are safe. Interpolated strings in `where`/`order`/`pluck`/`group` are not. Allowlist sort columns, escape LIKE with `sanitize_sql_like`, never `Arel.sql(user_input)`. Avoid `default_scope`.",
+        "**Indexes:** index every foreign key, composite indexes as equality columns then sort column, unique indexes for uniqueness, partial indexes for hot subsets. Check with `.explain(:analyze)` (7.1+)."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "How many SQL queries does this code run? `posts = Post.where(published: true).limit(10); posts.each { |p| p.title }; posts.size; posts.map(&:id)`",
+      "type": "mcq",
+      "options": [
+        "3: one for each, one for size, one for map",
+        "0: Relations never run queries by themselves",
+        "1: each loads and caches the records, and size and map reuse the loaded array",
+        "2: each and size each query, map uses the cache"
+      ],
+      "correct": 2,
+      "explanation": "Building the relation sends nothing. `each` runs the SELECT and caches the 10 records in the relation. On a loaded relation, `size` returns the array length and `map` iterates the cached records, so neither queries. `count` would have queried again."
+    },
+    {
+      "id": "q2",
+      "question": "What SQL does `Post.includes(:author).limit(20).each { |p| p.author.name }` send, assuming no other conditions?",
+      "type": "mcq",
+      "options": [
+        "One SELECT on posts and one `SELECT \"authors\".* ... WHERE \"authors\".\"id\" IN (...)`",
+        "One query with a LEFT OUTER JOIN on authors",
+        "One query with an INNER JOIN on authors",
+        "21 queries, because includes only loads authors on first access"
+      ],
+      "correct": 0,
+      "explanation": "With no reference to the authors table, `includes` behaves like `preload`: one query for the posts, then one query for all their authors by id, matched up in Ruby. It switches to a single LEFT OUTER JOIN (`eager_load`) only when the query references the association's table."
+    },
+    {
+      "id": "q3",
+      "question": "You run `Post.joins(:author).where(authors: { verified: true }).each { |p| puts p.author.name }` on 50 posts. How many queries?",
+      "type": "mcq",
+      "options": [
+        "1, because the JOIN already brought the author columns",
+        "2, because joins preloads the authors in a second query",
+        "1, but `p.author` raises because the association was not loaded",
+        "51: the JOIN filters but loads no author objects, so each `p.author` queries"
+      ],
+      "correct": 3,
+      "explanation": "`joins` adds an INNER JOIN for filtering and selects only `posts.*`. No author objects are built, so `p.author` lazy-loads per post. To filter and display, combine `joins` (or a hash `where` with `includes`/`eager_load`) with preloading: `Post.joins(:author).where(authors: { verified: true }).preload(:author)`."
+    },
+    {
+      "id": "q4",
+      "question": "`posts = Post.includes(:comments).where(comments: { approved: true })`. What does `posts.first.comments` contain?",
+      "type": "mcq",
+      "options": [
+        "All comments of that post, loaded in a second query",
+        "Only that post's approved comments, because the eager-loaded association was filtered by the WHERE",
+        "Nothing until you call `.reload`",
+        "All comments, because `where` on an association never affects `includes`"
+      ],
+      "correct": 1,
+      "explanation": "The hash condition makes `includes` use `eager_load`: one LEFT OUTER JOIN filtered by `comments.approved = TRUE`. The association is marked loaded with only the matching rows, and posts with no approved comments are missing from the result. Use a subquery to filter posts and a separately named scoped association to show only approved comments."
+    },
+    {
+      "id": "q5",
+      "question": "`user.orders` has not been loaded. Which call loads every order row into memory?",
+      "type": "mcq",
+      "options": [
+        "`user.orders.exists?`",
+        "`user.orders.any?`",
+        "`user.orders.present?`",
+        "`user.orders.count`"
+      ],
+      "correct": 2,
+      "explanation": "`present?` is `!blank?`, and `Relation#blank?` loads the records to check the array. `exists?` and `any?` (without a block, on an unloaded relation) send `SELECT 1 AS one ... LIMIT 1`, and `count` sends `SELECT COUNT(*)`. None of those three instantiates orders."
+    },
+    {
+      "id": "q6",
+      "question": "Why do `find_each` and `in_batches` ignore an `order(:created_at)` on the relation?",
+      "type": "mcq",
+      "options": [
+        "They batch by primary key with `WHERE id > last_id ORDER BY id LIMIT n`, which needs the primary key ordering to work",
+        "`order` is applied in Ruby after loading, so Rails skips it for performance",
+        "PostgreSQL cannot combine ORDER BY with LIMIT",
+        "It is a bug fixed in Rails 8"
+      ],
+      "correct": 0,
+      "explanation": "Batching uses keyset pagination on the primary key so every batch is an index range scan, which only works when results are ordered by that key. Rails warns (or raises with `error_on_ignored_order`) when it drops your order. `order: :desc` (6.1+) or, in recent versions, a custom `cursor:` that includes a unique column are the supported variations."
+    },
+    {
+      "id": "q7",
+      "question": "`Comment belongs_to :post, counter_cache: true`. Which of these leaves `posts.comments_count` wrong?",
+      "type": "mcq",
+      "options": [
+        "`post.comments.create!(body: \"hi\")`",
+        "`comment.destroy`",
+        "Two users creating comments on the same post at the same moment",
+        "`Comment.where(spam: true).delete_all`"
+      ],
+      "correct": 3,
+      "explanation": "The counter cache is maintained by Active Record callbacks with an atomic `SET comments_count = COALESCE(comments_count, 0) + 1`, so `create!`, `destroy` and concurrent creates are fine. `delete_all` issues a single DELETE without instantiating records or running callbacks, so counters drift. Fix with `Post.reset_counters(id, :comments)` or update the counters yourself."
+    },
+    {
+      "id": "q8",
+      "question": "What is wrong with `Post.order(params[:sort])` in Rails 8?",
+      "type": "mcq",
+      "options": [
+        "Nothing, Rails escapes order arguments",
+        "It raises for every input because order only accepts symbols",
+        "Rails rejects inputs that are not column-like, but a valid column name such as `password_digest` is still accepted, so users can sort by any column. Map params through an allowlist",
+        "It always causes a full table scan"
+      ],
+      "correct": 2,
+      "explanation": "Since Rails 6.0, `order` and `pluck` raise `UnknownAttributeReference` for raw SQL that doesn't look like a column reference, blocking the classic injection. Column names still pass, which leaks information through sort order and can hit unindexed columns. An allowlist hash from param value to order clause is the fix. `Arel.sql(params[:sort])` would remove even the partial protection."
+    },
+    {
+      "id": "q9",
+      "question": "`user.orders.where(status: \"paid\").order(created_at: :desc).limit(20)` is slow on a 50M-row orders table. Which index fits it best?",
+      "type": "mcq",
+      "options": [
+        "Separate indexes on `user_id`, `status` and `created_at`",
+        "A composite index on `[:user_id, :status, :created_at]`",
+        "A composite index on `[:created_at, :status, :user_id]`",
+        "A unique index on `user_id`"
+      ],
+      "correct": 1,
+      "explanation": "Equality columns first (`user_id`, `status`), then the sort column (`created_at`): the database seeks to the user's paid orders and reads the newest 20 entries in index order, with no sort. With `created_at` first, the equality filters can't narrow the scan. Separate indexes force the planner to combine or pick one and then sort."
+    },
+    {
+      "id": "q10",
+      "question": "What is the main risk of `default_scope { where(deleted_at: nil) }`?",
+      "type": "mcq",
+      "options": [
+        "It applies to every query, association and `new`/`create`, and removing it with `unscoped` strips all other scoping too, which causes surprising bugs",
+        "It makes the table read-only",
+        "It disables the query cache",
+        "It only works with MySQL"
+      ],
+      "correct": 0,
+      "explanation": "A default scope silently changes every query on the model, including through associations, sets attributes on new records, and can only be removed with `unscoped`, which also drops conditions such as an association's foreign key inside its block. Explicit scopes like `Post.kept` keep the behaviour visible."
+    }
+  ]
+}

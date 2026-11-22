@@ -1,0 +1,272 @@
+{
+  "id": "phase23_rails-background-jobs-sidekiq",
+  "title": "Background Jobs & Sidekiq",
+  "phase": 23,
+  "week": 66,
+  "icon": "code",
+  "tagline": "Move slow work off the request path without losing jobs, running them twice by accident, or melting your database: Active Job, Sidekiq, Solid Queue and the habits that keep them safe.",
+  "readTime": "~26 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "A user signs up. Your controller has to create the account, send a welcome email, resize an avatar, push the user to your CRM and warm a recommendation cache. Do all of that inline and the sign-up page takes four seconds. It also fails whenever the email provider has a bad minute. Rails apps solve this the same way they have for fifteen years: **commit the essential write, enqueue the rest, return fast.** A separate process picks the work up a few milliseconds later.\n\nThat much is easy. Background jobs get interesting at senior level because of what goes wrong in production. A job runs **before the transaction that created its record has committed**. Retries **charge a card twice**. A 30-thread Sidekiq process **exhausts the database connection pool**. Someone enqueues a whole `ActiveRecord` object, the row changes before the job runs, and the job works on stale data. A queue quietly backs up for an hour because the dashboard only showed \"jobs processed\".\n\nThis chapter is the Rails-practice side of the Message Queues chapter (phase 8), which covers delivery guarantees and brokers in general. Here you will learn:\n- **Active Job** (the Rails abstraction) vs **native Sidekiq jobs**, and when each wins\n- How **Sidekiq** works inside: Redis lists, processes × threads, retries, the dead set\n- **Solid Queue**, the database-backed default since Rails 8, and its `FOR UPDATE SKIP LOCKED` design\n- Idempotency, passing IDs, enqueueing after commit, uniqueness, cron, queues and priorities\n- What to monitor (latency, not just depth) and how to keep workers from bloating\n\nVersions referenced: Rails 8.1 (current stable line in late 2026), Sidekiq 8.x, Solid Queue 1.x."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  U[\"Browser\"] -->|\"POST /signup\"| C[\"Rails controller<br/>Puma thread\"]\n  C -->|\"1. INSERT user, COMMIT\"| DB[(\"PostgreSQL\")]\n  C -->|\"2. enqueue WelcomeJob, user_id\"| Q[\"Job backend<br/>Redis list or queue table\"]\n  C -->|\"3. 201 in ~50 ms\"| U\n  Q -->|\"fetch\"| W[\"Worker process<br/>N threads\"]\n  W -->|\"Order.find id\"| DB\n  W -->|\"SMTP / HTTP\"| X[\"Email, CRM, S3\"]\n  W -->|\"error\"| R[\"Retry with backoff\"]\n  R -->|\"exhausted\"| D[\"Dead set / failed executions\"]",
+      "caption": "The basic shape. The request does the one write that must happen, enqueues a small message holding only IDs, and returns. A separate worker process loads fresh data and talks to slow external services. Failures retry with backoff and finally land in a dead set for a human to look at."
+    },
+    {
+      "type": "analogy",
+      "title": "The Dry-Cleaner Ticket",
+      "content": "You drop off a suit and get a numbered ticket. You don't wait at the counter while it is cleaned. The ticket is tiny: it says *which* garment, not a photo of it. If the cleaner spills something, they fetch the garment by number and start over. A careful shop writes \"already pressed\" on the tag, so a second pass doesn't press it twice.\n\nThat is a background job. The **ticket** is the job payload, and it should hold IDs, not copies of objects. The **back room** is the worker pool. **Redoing a garment safely** is idempotency. The **\"already pressed\" note** is the state check that makes a retry harmless. The **lost-ticket drawer** is the dead set. And if the shop hands out tickets before the garment is actually on the rack, a worker comes looking for a suit that isn't there yet. That is the enqueue-before-commit bug."
+    },
+    {
+      "type": "explanation",
+      "title": "Active Job vs Native Sidekiq Jobs",
+      "content": "**Active Job** is Rails' adapter layer. You write `class ReportJob < ApplicationJob` with `perform_later`, and a backend runs it: `:solid_queue`, `:sidekiq`, `:good_job`, `:async` (in-process, development only). **Native Sidekiq jobs** `include Sidekiq::Job` and talk to Redis directly through `perform_async`.\n\n| | Active Job | Native `Sidekiq::Job` |\n|---|---|---|\n| Portability | Swap backends via `config.active_job.queue_adapter` | Tied to Sidekiq |\n| Arguments | GlobalID: an AR record serializes as `gid://app/User/42` and is re-fetched at perform | JSON-native only: strings, numbers, booleans, nil, arrays, hashes with string keys. Sidekiq 7+ raises on anything else by default |\n| Retries | `retry_on` / `discard_on`, per exception class | `sidekiq_options retry: n`, `sidekiq_retry_in`, `sidekiq_retries_exhausted` |\n| Rails integration | `deliver_later` mailers, Active Storage, Turbo broadcasts, `after_discard`, Continuations (Rails 8.1) | Batches (Pro), unique jobs and periodic jobs (Enterprise), `perform_bulk`, `Sidekiq::IterableJob` |\n| Overhead | An extra serialization and wrapper layer | Lowest overhead per job |\n| Testing | `assert_enqueued_with`, RSpec `have_enqueued_job` | `Sidekiq.testing!(:fake)` and `MyJob.jobs` (Sidekiq 8.1+ API) |\n\n**Rule of thumb.** Use Active Job by default: it keeps Rails features (mailers, Active Storage) and lets you change backends later. Drop to native `Sidekiq::Job` for hot, high-volume jobs where per-job overhead matters, or when you need Sidekiq-only features like batches, `perform_bulk` or iterable jobs. Many mature apps mix both.\n\n**Gotcha: double retries.** With Active Job on Sidekiq, `retry_on` re-enqueues the job itself. Once its attempts run out, the exception is re-raised to Sidekiq, which then applies *its own* 25 retries, unless you pass a block to `retry_on` or set Sidekiq retries off for that job. Know which layer owns retries."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Active Job vs Sidekiq::Job",
+      "code": "# ── Active Job (backend-agnostic) ─────────────────────────────\nclass ReceiptJob < ApplicationJob\n  queue_as :mailers\n\n  # Active Job retry: re-enqueues with polynomial backoff (3s, 18s, 83s, ...)\n  retry_on Net::ReadTimeout, wait: :polynomially_longer, attempts: 5\n  # Record deleted before the job ran -> nothing to do, don't retry\n  discard_on ActiveRecord::RecordNotFound\n\n  def perform(order_id)\n    order = Order.find(order_id)          # fresh read at run time\n    OrderMailer.receipt(order).deliver_now\n  end\nend\n\nReceiptJob.perform_later(order.id)                              # now\nReceiptJob.set(wait: 10.minutes, queue: :low).perform_later(order.id)\nActiveJob.perform_all_later(orders.map { |o| ReceiptJob.new(o.id) })  # bulk, Rails 7.1+\n\n# ── Native Sidekiq (Redis directly, least overhead) ───────────\nclass ReceiptWorker\n  include Sidekiq::Job\n  sidekiq_options queue: \"mailers\", retry: 10      # default retry is 25\n\n  sidekiq_retry_in { |count, _exception| 30 * (count + 1) }  # linear backoff\n  sidekiq_retries_exhausted do |job, ex|\n    Rails.logger.error(\"receipt failed for #{job['args'].first}: #{ex.message}\")\n  end\n\n  def perform(order_id)                   # args must be JSON-native\n    OrderMailer.receipt(Order.find(order_id)).deliver_now\n  end\nend\n\nReceiptWorker.perform_async(order.id)\nReceiptWorker.perform_in(10.minutes, order.id)\nReceiptWorker.perform_bulk(order_ids.map { |id| [id] })   # one Redis round trip per 1,000",
+      "explanation": "Both jobs take an **ID**, not an object, and load the record inside `perform`, so they always see current data. Active Job's `:polynomially_longer` waits roughly `attempts**4 + 2` seconds plus jitter (it replaced `:exponentially_longer` in Rails 7.1). Sidekiq's default retry delay is `count**4 + 15` seconds plus random jitter, so its 25 retries span about 20 days. `perform_bulk` and `perform_all_later` turn 10,000 Redis round trips into a handful, which matters when you fan out from a cron job."
+    },
+    {
+      "type": "explanation",
+      "title": "Inside Sidekiq: Redis Lists, Processes and Threads",
+      "content": "Sidekiq is a **multi-threaded Ruby process** reading jobs from **Redis**. The pieces:\n\n- **Queues are Redis lists.** `perform_async` does `LPUSH queue:default <json>`. Each processor thread blocks on `BRPOP queue:critical queue:default ... 2` (2-second timeout), which pops the oldest job atomically. Only one thread anywhere gets each job.\n- **Scheduled jobs and retries are sorted sets** (`schedule`, `retry`), scored by run-at time. A poller in every process moves due entries back onto their queue lists, checking about every 5 seconds on average.\n- **Dead set** (`dead`): jobs that used up their retries. It keeps the newest 10,000 jobs for up to 6 months by default, and you can retry them by hand from the Web UI.\n- **Processes × threads.** One Sidekiq process runs `concurrency` threads (default **5** since Sidekiq 7). Sidekiq 7 added **capsules**: several thread pools in one process, each with its own queues and concurrency. You scale out by running more processes, on more containers or across cores.\n- **The GVL** (Global VM Lock) means one Ruby thread runs Ruby code at a time, per process. Threads help while a job waits on I/O (DB, HTTP, S3), and the GVL is released during that wait. Threads do nothing for CPU-bound work such as image math or big JSON. For that, add **processes**.\n\n**Reliability caveat.** Open-source Sidekiq uses `BRPOP`, so once a job is popped it lives only in that process's memory. On a graceful shutdown (`TERM`), Sidekiq stops fetching, waits up to `timeout` (default **25 s**), then pushes unfinished jobs back to Redis. A `kill -9`, an OOM kill or a hardware loss **drops in-flight jobs**. Sidekiq Pro's `super_fetch` moves each job atomically into a per-process \"working\" list and recovers it after a crash. If losing a job is unacceptable on OSS Sidekiq, make the job's effect detectable and add a reconciliation sweep (see the Solid Queue trade-offs below)."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  A[\"perform_async\"] -->|\"LPUSH\"| L[\"queue:default<br/>Redis list\"]\n  S[\"perform_in / perform_at\"] -->|\"ZADD\"| SS[\"schedule<br/>sorted set\"]\n  SS -->|\"poller: due\"| L\n  L -->|\"BRPOP\"| T[\"Processor thread<br/>one of concurrency N\"]\n  T -->|\"success\"| OK[\"Done, metrics++\"]\n  T -->|\"exception\"| RS[\"retry sorted set<br/>score = now + count^4 + 15s\"]\n  RS -->|\"poller: due\"| L\n  RS -->|\"retries exhausted\"| DS[\"dead sorted set<br/>10k jobs / 6 months\"]\n  DS -.->|\"manual retry\"| L",
+      "caption": "A job's life in Redis. Immediate jobs are a list. Scheduled jobs and retries are sorted sets that a poller drains back into the list when they come due. A job that exhausts its retries goes to the dead set and stays there until a human retries or deletes it."
+    },
+    {
+      "type": "explanation",
+      "title": "Concurrency, Threads and Connection-Pool Math",
+      "content": "Every thread that touches Active Record needs a database connection. The pool is **per process**, and in Rails 8.1 it is set by `max_connections:` in `database.yml` (older apps use `pool:`). The generated value is `ENV.fetch(\"RAILS_MAX_THREADS\") { 5 }`.\n\n**Classic production bug.** Puma runs with `RAILS_MAX_THREADS=3`. Sidekiq runs with `concurrency: 10`, but it reads the same `database.yml`, so its pool is 3. Seven threads queue for a connection and fail with `ActiveRecord::ConnectionTimeoutError: could not obtain a connection from the pool within 5.000 seconds`. Fix it by setting `RAILS_MAX_THREADS` to the Sidekiq concurrency in the Sidekiq container, or by making the pool at least concurrency + a few.\n\n**Count total connections against the database limit.** PostgreSQL defaults to `max_connections = 100`, and managed databases often allow fewer per GB of RAM:\n\n| Fleet | Formula | Connections |\n|---|---|---|\n| Web: 4 containers × 2 Puma workers × 3 threads | 4 × 2 × 3 | 24 |\n| Sidekiq: 3 processes × concurrency 10 | 3 × 10 | 30 |\n| Migrations, consoles, cron, monitoring | headroom | ~10 |\n| **Total** | | **~64** |\n\nDouble the fleet during a deploy, when old and new containers overlap, and you hit 100+. Past that point, put **PgBouncer** in transaction-pooling mode in front of Postgres, or cap concurrency.\n\n**Choosing concurrency.** I/O-heavy jobs (HTTP calls, email) do well at 10–25 threads per process. Mixed jobs do well around 5–10. CPU-heavy jobs want 1–3 threads and more processes. Rising latency together with high CPU means you need more processes, not more threads. Rising latency with idle CPU and connection timeouts means your pool or the database is the limit."
+    },
+    {
+      "type": "explanation",
+      "title": "Solid Queue: The Rails 8 Default",
+      "content": "Since Rails 8.0, new apps ship with **Solid Queue**, a database-backed Active Job backend. Jobs live in tables, in a separate `queue` database by default (`config.solid_queue.connects_to = { database: { writing: :queue } }`), so no Redis is required.\n\nHow it works:\n- **Enqueue** inserts into `solid_queue_jobs`, plus `solid_queue_ready_executions` if the job is due now, or `solid_queue_scheduled_executions` if it is due later.\n- **Workers** poll ready executions, every 0.1 s by default with 3 threads each. They claim rows with `SELECT ... FOR UPDATE SKIP LOCKED`: each worker locks the rows it takes and *skips* rows other workers have already locked, so many workers drain one table with no lock waits. Claimed rows move to `solid_queue_claimed_executions`.\n- **Dispatchers** move due scheduled jobs into the ready table in batches (default 500, polling every 1 s) and maintain concurrency controls.\n- **Scheduler** runs **recurring tasks** from `config/recurring.yml` (cron-like, parsed by Fugit).\n- **Supervisor** (`bin/jobs`) forks and monitors all of these and tracks heartbeats. Jobs claimed by a dead process are released, and failures land in `solid_queue_failed_executions`.\n- For small apps, `plugin :solid_queue` in `puma.rb` runs the supervisor inside Puma. The generated config enables it with `SOLID_QUEUE_IN_PUMA`.\n\nSolid Queue has **no retry logic of its own**. It uses Active Job's `retry_on` / `discard_on`. Concurrency limits are built in: `limits_concurrency to: 1, key: ->(account) { account }, duration: 5.minutes`. The web UI is **Mission Control – Jobs**. `SKIP LOCKED` needs PostgreSQL 9.5+ or MySQL 8+, and SQLite works for small apps."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  E[\"perform_later\"] --> J[(\"solid_queue_jobs\")]\n  J -->|\"due now\"| R[(\"ready_executions\")]\n  J -->|\"wait: 10.minutes\"| S[(\"scheduled_executions\")]\n  S -->|\"dispatcher, every 1s\"| R\n  R -->|\"worker: SELECT ... FOR UPDATE SKIP LOCKED\"| C[(\"claimed_executions\")]\n  C -->|\"success\"| F[\"finished_at set<br/>or row deleted\"]\n  C -->|\"exception, no retry left\"| X[(\"failed_executions\")]\n  C -->|\"process heartbeat lost\"| R2[\"released or failed by supervisor\"]",
+      "caption": "Solid Queue keeps each job state in its own table. Workers compete for ready rows with FOR UPDATE SKIP LOCKED, so two workers never claim the same job and never block each other. Retries are Active Job re-enqueues, not a Solid Queue feature."
+    },
+    {
+      "type": "explanation",
+      "title": "Sidekiq vs Solid Queue: Choosing in an Interview",
+      "content": "| Concern | Sidekiq (Redis) | Solid Queue (your SQL DB) |\n|---|---|---|\n| Infrastructure | Extra Redis to run, persist and fail over | None beyond the database you already run |\n| Throughput / latency | Sub-ms Redis ops. Thousands of jobs/s per process, very low pickup latency | Bounded by DB write capacity and polling (~0.1 s). Fine for hundreds to low thousands of jobs/s, and 37signals runs it at tens of millions of jobs per day |\n| Atomic with your data | No: Redis and Postgres can't share a transaction | **Yes, if the queue tables live in the same database** as your data: the job insert commits or rolls back with the order. The Rails 8 default separate `queue` DB gives this up |\n| Durability | Depends on Redis persistence (AOF). OSS drops in-flight jobs on a hard crash | Durable like any row. Claimed jobs survive a crash and get released |\n| Features | Mature ecosystem, Web UI, Pro/Enterprise batches, unique and periodic jobs, rate limiters | Recurring tasks, concurrency limits, priorities and pauses built in, free |\n| Load on primary DB | None | Adds write load and table churn, which is why a separate DB is the default |\n\n**Senior framing.** \"For a new Rails 8 app with moderate volume I'd start on Solid Queue: one less moving part, and the jobs are just rows I can query and back up. I'd move hot, high-volume queues to Sidekiq when DB write load or pickup latency becomes the bottleneck, or when we need batches and rate limiting. If we already run Redis well, Sidekiq is a fine default too.\" Avoid \"Redis is faster, so Sidekiq is better\". That ignores the operational cost and the transactional-enqueue advantage."
+    },
+    {
+      "type": "explanation",
+      "title": "Idempotency: Every Job Runs At Least Once",
+      "content": "Job systems give **at-least-once** delivery. A job can run twice when:\n- It did its side effect (charged the card), then crashed or timed out before reporting success. The retry repeats it.\n- The process was OOM-killed mid-job, and the job was recovered and re-run.\n- The same job was enqueued twice: a double-clicked button, an `after_save` that fires on every update, a cron overlapping its last run.\n\nSo design every job so that **running it twice gives the same result as running it once**. Tools, cheapest first:\n1. **State guard:** `return if order.paid_at?` at the top. This handles most duplicates.\n2. **Compare-and-set update:** `Order.where(id: id, paid_at: nil).update_all(paid_at: Time.current)` returns the number of rows changed. Only one run flips it.\n3. **Unique constraints / upserts:** `insert_all` / `upsert_all` with `unique_by:`, or a unique index on `(user_id, notification_key)`. The database rejects the second insert.\n4. **Idempotency keys for external APIs:** Stripe and most payment APIs accept an `Idempotency-Key`. A repeat with the same key returns the original result instead of charging again. Stripe keeps keys for at least 24 hours.\n5. **Row or advisory locks** (`with_lock`, `pg_try_advisory_lock`) when two copies must not even overlap. Don't hold a row lock across a slow HTTP call, because that pins a connection and blocks other writers.\n\n\"Exactly-once\" in an interview answer means **at-least-once delivery + idempotent processing**. The phase 8 chapter covers why true exactly-once delivery isn't on offer."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Idempotent payment job",
+      "code": "class ChargeOrderJob < ApplicationJob\n  queue_as :payments\n\n  # Transient network errors: retry with backoff\n  retry_on Stripe::APIConnectionError, wait: :polynomially_longer, attempts: 8\n  # Order deleted meanwhile: nothing to charge\n  discard_on ActiveRecord::RecordNotFound\n\n  def perform(order_id)\n    order = Order.find(order_id)\n    return if order.paid_at?                         # 1. cheap guard\n\n    intent = Stripe::PaymentIntent.create(\n      {\n        amount: order.total_cents,\n        currency: \"usd\",\n        customer: order.stripe_customer_id,\n        payment_method: order.stripe_payment_method_id,\n        confirm: true,\n        off_session: true\n      },\n      { idempotency_key: \"order-#{order.id}-charge-v1\" } # 2. Stripe dedupes repeats\n    )\n\n    # 3. compare-and-set: only the first successful run records the payment\n    updated = Order.where(id: order.id, paid_at: nil)\n                   .update_all(paid_at: Time.current, payment_intent_id: intent.id,\n                               updated_at: Time.current)\n    OrderMailer.paid(order.id).deliver_later if updated == 1  # side effect once\n  end\nend",
+      "explanation": "Three layers protect the customer. The guard skips the common duplicate cheaply. The idempotency key covers the dangerous window where Stripe charged the card but we crashed before writing `paid_at`: the retry sends the same key and gets the same PaymentIntent back. The conditional `update_all` makes sure only one run records the payment and sends the email. The key is derived from the order, not random, so every retry sends the same one, and the `-v1` suffix lets you start a new attempt on purpose. No row lock is held during the HTTP call."
+    },
+    {
+      "type": "explanation",
+      "title": "Pass IDs, Not Objects, and Enqueue After Commit",
+      "content": "**Pass IDs.** A job payload is a snapshot taken at enqueue time. If you serialize a whole object (or a hash of its attributes), the job acts on data that may have changed in the minutes or hours before it runs. Pass `order.id` and re-read the row. Active Job's GlobalID does this for you when you pass a record: `perform_later(order)` stores `gid://app/Order/42` and re-finds the row at perform. If the row is gone by then, it raises `ActiveJob::DeserializationError`, which is a good thing to `discard_on`. Keep payloads small too. Redis holds them in memory, and a 1 MB payload × 100,000 jobs is 100 GB.\n\n**Enqueue after commit.** This is the most common Rails job bug:\n```ruby\nActiveRecord::Base.transaction do\n  order = Order.create!(params)\n  ChargeOrderJob.perform_later(order.id)   # pushed to Redis NOW\n  order.line_items.create!(items)          # still inside the transaction\nend                                          # COMMIT happens here\n```\nSidekiq can pick the job up within a millisecond, before `COMMIT`. The worker's `Order.find` then raises `RecordNotFound`, because the row isn't visible to other connections yet. If the transaction rolls back, the job charges an order that never existed. Fixes:\n- Enqueue from `after_create_commit` / `after_commit` callbacks, or after the transaction block.\n- Active Job's `enqueue_after_transaction_commit` (added in Rails 7.2) defers the push until the surrounding transaction commits and drops it on rollback. In Rails 8.1 it is a per-job class setting, off by default (`self.enqueue_after_transaction_commit = true` in `ApplicationJob`). The upcoming Rails 8.2 defaults turn it on for new apps.\n- For native Sidekiq, `Sidekiq.transactional_push!` (needs the `after_commit_everywhere` gem) does the same.\n- With Solid Queue in the **same** database as your data, the job row commits atomically with the order, which is a built-in transactional outbox."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant C as Controller\n  participant DB as PostgreSQL\n  participant R as Redis\n  participant W as Sidekiq thread\n  C->>DB: BEGIN, INSERT orders id=42\n  C->>R: LPUSH ChargeOrderJob 42\n  R->>W: BRPOP returns job\n  W->>DB: SELECT orders WHERE id=42\n  DB-->>W: 0 rows, not committed yet\n  Note over W: RecordNotFound, retry or discard\n  C->>DB: COMMIT\n  Note over C,W: Fix: push only in after_commit",
+      "caption": "The enqueue-before-commit race. Redis has no idea a database transaction is open, so the worker can run before the row is visible. With enqueue_after_transaction_commit or an after_commit callback, the LPUSH moves after COMMIT and the race disappears."
+    },
+    {
+      "type": "explanation",
+      "title": "Uniqueness, Locks and Concurrency Limits",
+      "content": "\"Don't run two `SyncAccountJob`s for the same account at once\" and \"don't enqueue the same digest twice\" are different requirements:\n\n- **Unique while enqueued (dedupe):** Sidekiq Enterprise `sidekiq_options unique_for: 10.minutes` sets a Redis lock keyed on class + args when the job is pushed. The open-source `sidekiq-unique-jobs` gem offers several lock strategies (`until_executed`, `while_executing`, ...). Solid Queue's `limits_concurrency ... on_conflict: :discard` drops extra copies.\n- **Mutual exclusion while running:** Solid Queue `limits_concurrency to: 1, key: ->(account_id) { account_id }` blocks the second job until the first finishes or `duration` expires (default 3 minutes). With Sidekiq, use a lock inside `perform`: Redis `SET key NX PX` with a token, or `pg_try_advisory_lock(hash)`, and skip or re-schedule if the lock is taken.\n- **Rate limits** for an external API (100 req/min): Sidekiq Enterprise rate limiters, a token bucket in Redis, or a dedicated low-concurrency queue or capsule.\n\n**Senior caveat.** Uniqueness locks are *best-effort*. A lock with a TTL can expire while the job is still running, and Redis failover can lose a lock. Treat them as an optimization that cuts duplicate work. **Correctness still comes from idempotency and database constraints.** If a duplicate would corrupt data, the database must reject it."
+    },
+    {
+      "type": "explanation",
+      "title": "Scheduled Jobs, Cron, Queues and Priorities",
+      "content": "**Delayed jobs:** `set(wait: 1.hour).perform_later`, `set(wait_until: date)`, Sidekiq `perform_in` / `perform_at`. These go into a sorted set or scheduled table. They are not precise timers: expect seconds of drift, and Sidekiq's poller checks about every 5 seconds.\n\n**Recurring (cron) jobs:**\n- Solid Queue: `config/recurring.yml`, for example `nightly_cleanup: { class: CleanupJob, schedule: \"every day at 3am\" }`. Each run is recorded with a unique key, so several schedulers don't double-enqueue the same tick.\n- Sidekiq: Enterprise periodic jobs, or the `sidekiq-cron` / `sidekiq-scheduler` gems.\n- Avoid plain system `cron` on every app server. Five servers means the job runs five times.\n- Make cron jobs **fan out**: the 3 a.m. job selects IDs with `find_each` / `in_batches` and enqueues one small job per batch. Don't process a million rows in one job that can't survive a deploy.\n\n**Queues and priorities:**\n- Sidekiq **weighted** queues (`[critical, 6], [default, 3], [low, 1]`) pick a queue at random, with probability proportional to its weight, so `low` is never fully starved. **Strict** order (no weights) always drains `critical` first and *can* starve `low`.\n- A slow queue can still eat every thread. If `low` holds 5-minute report jobs and all 10 threads are busy on them, `critical` waits. Isolate latency-sensitive work in **its own processes or capsule** so it always has free threads.\n- Name queues by **latency target** (`within_30_seconds`, `within_5_minutes`, `within_1_day`) instead of by team or feature. Then alerting is simple: page when a queue's latency passes its name.\n- Solid Queue: in `config/queue.yml` a worker's `queues:` order is a strict priority between queues. Within a queue, `queue_with_priority` / `priority` (lower number = sooner) orders jobs."
+    },
+    {
+      "type": "code_concept",
+      "language": "ruby",
+      "label": "Production job setup",
+      "code": "# config/initializers/sidekiq.rb ──────────────────────────────\nSidekiq.configure_server do |config|\n  config.redis = { url: ENV.fetch(\"REDIS_URL\") }\n\n  # Default capsule: queues/concurrency from config/sidekiq.yml, e.g.\n  #   :concurrency: 10\n  #   :queues: [[within_30_seconds, 6], [within_5_minutes, 3], [within_1_day, 1]]\n\n  # Separate pool so a slow vendor API can never take all threads\n  config.capsule(\"vendor_api\") do |cap|\n    cap.concurrency = 2\n    cap.queues = %w[vendor_api]\n  end\nend\n# Sidekiq container: RAILS_MAX_THREADS >= 10 + 2 (pool is per process!)\n\n# app/jobs/application_job.rb ──────────────────────────────────\nclass ApplicationJob < ActiveJob::Base\n  self.enqueue_after_transaction_commit = true   # push only after COMMIT\n  discard_on ActiveJob::DeserializationError     # record deleted before run\n  retry_on ActiveRecord::Deadlocked, wait: 5.seconds, attempts: 3\nend\n\n# Solid Queue concurrency control (per account, one at a time)\nclass SyncAccountJob < ApplicationJob\n  limits_concurrency to: 1, key: ->(account_id) { account_id }, duration: 10.minutes\n\n  def perform(account_id)\n    Account.find(account_id).sync_from_crm!     # must be idempotent anyway\n  end\nend\n\n# Health checks you can graph or alert on (Sidekiq API)\nSidekiq::Queue.new(\"within_30_seconds\").latency  # seconds the oldest job has waited\nSidekiq::Queue.new(\"within_30_seconds\").size     # depth\nSidekiq::RetrySet.new.size                       # growing = something is failing\nSidekiq::DeadSet.new.size                        # growing = data needs a human",
+      "explanation": "One file's worth of production defaults: latency-named queues, a capsule that isolates a slow dependency, after-commit enqueueing and safe discards for every job, a concurrency limit for per-account syncs, and the four numbers worth putting on a dashboard. `limits_concurrency` is Solid Queue-specific. On Sidekiq you would use a lock inside `perform` or an Enterprise unique job."
+    },
+    {
+      "type": "explanation",
+      "title": "Operating Jobs in Production: Latency, Memory, Long Jobs",
+      "content": "**Monitor latency, not just depth.** Queue **latency**, the age of the oldest waiting job, is what users feel. A depth of 50,000 jobs is fine if they drain in 20 seconds. A depth of 30 is a fire if each takes 10 minutes. Alert per queue when latency passes its target. Also track: error rate per job class, retry-set size, dead-set growth, job duration percentiles (p95), and busy threads ÷ total threads (utilization). Autoscale workers on **latency**, not CPU. Tools: Sidekiq Web UI (metrics kept for 72 h in Sidekiq 8), Mission Control – Jobs, plus your APM (Datadog, New Relic, AppSignal, Scout).\n\n**Memory bloat.** Long-running multi-threaded Ruby processes grow. glibc malloc creates per-thread arenas and fragments, so a Sidekiq process can climb from 300 MB to 2 GB. Remedies:\n- Run with **jemalloc** (the Rails 8 Dockerfile already preloads it via `LD_PRELOAD`), or set `MALLOC_ARENA_MAX=2` if you can't use jemalloc.\n- Don't load big collections: `find_each` (batches of 1,000), `pluck` only the columns you need, stream CSVs to a file instead of building strings.\n- Put memory-heavy jobs (PDF, image, big exports) on their own queue and process with lower concurrency.\n- As a last resort, a memory watchdog restarts a process gracefully above a threshold (e.g. `sidekiq-worker-killer`). It hides leaks, so investigate too.\n\n**Long jobs vs deploys.** Every deploy sends `TERM`. A job that runs 2 hours either blocks the deploy or is killed after the 25 s timeout and restarted from scratch. Make long work **resumable**: break it into batches of small jobs, or use **`Sidekiq::IterableJob`** (Sidekiq 7.3+) or **Active Job Continuations** (Rails 8.1, `include ActiveJob::Continuable` with `step` blocks and a cursor). Both checkpoint progress and continue where they stopped after a restart."
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "title": "Common mistakes that show up in incident reviews",
+      "content": "- Enqueuing inside a transaction, so the job runs before `COMMIT` and sees no row.\n- Passing whole objects or big hashes, so the job works on stale data and Redis memory explodes.\n- Non-idempotent side effects (charges, emails, webhooks) combined with automatic retries.\n- Sidekiq `concurrency` above the DB `pool`, causing `ConnectionTimeoutError` under load.\n- One shared queue for 50 ms emails and 20-minute exports, so a backlog of exports delays every email.\n- Stacking Active Job `retry_on` on top of Sidekiq's 25 retries without meaning to, so a failure retries for weeks.\n- `cron` on every server, so the nightly job runs N times.\n- Alerting on \"jobs failed\" but never on queue latency or dead-set growth."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "**\"How would you send emails / process uploads without slowing the request?\"**\n- *Mid-level:* \"Use `deliver_later` / a Sidekiq job so the request returns fast.\"\n- *Senior adds:* pass IDs. Enqueue after commit. Make it idempotent because delivery is at-least-once. Put it on a queue with a latency target. Say how failures retry and where they end up.\n\n**\"A job sometimes raises RecordNotFound right after the record is created. Why?\"** It was enqueued inside the transaction, so the worker ran before `COMMIT`. Fix with `after_create_commit`, `enqueue_after_transaction_commit`, or `Sidekiq.transactional_push!`.\n\n**\"How do you make sure a customer isn't charged twice?\"** At-least-once delivery means duplicates *will* happen. Defend in layers: state guard, idempotency key to the payment provider derived from the order, compare-and-set update, unique DB constraint. Locks reduce duplicates. Idempotency is what makes them harmless.\n\n**\"Sidekiq or Solid Queue for a new app?\"** Give the trade-off table: Redis ops vs one less service, latency and throughput vs transactional enqueue in the same DB, ecosystem features vs free built-ins. Then say what would make you switch.\n\n**\"Our queue is backing up. What do you check?\"** Latency per queue. Busy vs total threads. Job duration p95 (did a dependency slow down?). Error and retry rates (retries add load). DB connection waits. CPU vs I/O-bound. The fix depends on which: more processes, more threads, isolate the slow queue, or fix the slow job.\n\n**\"How do you size Sidekiq concurrency?\"** By how much time jobs spend on I/O. Remember the GVL. Pool ≥ concurrency per process. Count total connections against Postgres `max_connections`, and use PgBouncer when the fleet grows."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "Jobs are **at-least-once**: every job must be idempotent (state guard, compare-and-set, unique index, provider idempotency key). Locks reduce duplicates. They don't make duplicates harmless.",
+        "**Pass IDs, not objects.** Re-read fresh data in `perform`, and keep payloads small and JSON-native (Sidekiq 7+ raises on anything else).",
+        "**Enqueue after commit**: use `after_commit`, Active Job `enqueue_after_transaction_commit` (Rails 7.2+, per-job and off by default in 8.1), or `Sidekiq.transactional_push!`. Otherwise the worker can run before the row exists.",
+        "Sidekiq = Redis lists + `BRPOP`, sorted sets for scheduled and retry jobs, 25 retries over ~20 days, then the dead set (10k / 6 months). Default concurrency is 5 threads. OSS loses in-flight jobs on a hard crash, and Pro `super_fetch` doesn't.",
+        "**Solid Queue** (Rails 8 default) = DB tables + `FOR UPDATE SKIP LOCKED`, recurring tasks, `limits_concurrency`, no Redis. Retries come from Active Job. It gives transactional enqueue only when it shares the app's database.",
+        "Per-process DB pool ≥ threads. Total connections = web workers × threads + job processes × concurrency + headroom, which must stay under Postgres `max_connections`. Add PgBouncer as you grow.",
+        "Threads help I/O-bound jobs. The GVL means CPU-bound jobs need more processes.",
+        "Name queues by latency target, isolate slow work in its own process or capsule, and **alert on queue latency** and dead-set growth, not just failures.",
+        "Fight memory bloat with jemalloc (or `MALLOC_ARENA_MAX=2`), `find_each`, and small fan-out jobs. Make long jobs resumable with IterableJob or Active Job Continuations."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "A controller creates an order inside `ActiveRecord::Base.transaction` and calls `ChargeOrderJob.perform_later(order.id)` inside the block. With Sidekiq, the job intermittently raises `RecordNotFound`. What is the most likely cause?",
+      "type": "mcq",
+      "options": [
+        "Sidekiq cannot deserialize integer IDs",
+        "The job is pushed to Redis before the transaction commits, so the worker's query can't see the row yet",
+        "The worker connects to a read replica by default",
+        "`perform_later` runs the job synchronously in development"
+      ],
+      "correct": 1,
+      "explanation": "Redis knows nothing about the open database transaction. The LPUSH happens immediately, and a worker can run `Order.find` before `COMMIT`, when the row is invisible to other connections. Enqueue in `after_commit`, use `enqueue_after_transaction_commit`, or `Sidekiq.transactional_push!`."
+    },
+    {
+      "id": "q2",
+      "question": "Puma uses `RAILS_MAX_THREADS=3`. Sidekiq runs with concurrency 15 from the same image and `database.yml` (pool from `RAILS_MAX_THREADS`). What happens under load?",
+      "type": "mcq",
+      "options": [
+        "Sidekiq automatically lowers concurrency to match the pool",
+        "Each Sidekiq thread opens its own unpooled connection",
+        "Threads beyond the 3 pooled connections wait and eventually raise `ActiveRecord::ConnectionTimeoutError`",
+        "PostgreSQL rejects the process because 15 exceeds its limit"
+      ],
+      "correct": 2,
+      "explanation": "The connection pool is per process and sized by `max_connections`/`pool`. With 15 threads competing for 3 connections, threads block for the checkout timeout (5 s by default) and then raise. Set the Sidekiq process's pool to at least its concurrency."
+    },
+    {
+      "id": "q3",
+      "question": "Why does Solid Queue use `SELECT ... FOR UPDATE SKIP LOCKED` when workers claim jobs?",
+      "type": "mcq",
+      "options": [
+        "It makes the queue table append-only",
+        "It lets several workers process the same job for redundancy",
+        "It avoids the need for indexes on the ready table",
+        "Each worker locks the rows it claims and skips rows another worker has locked, so workers never claim the same job and never wait on each other"
+      ],
+      "correct": 3,
+      "explanation": "`FOR UPDATE` locks the selected rows. `SKIP LOCKED` makes the query ignore rows already locked by another transaction instead of blocking, so many workers can poll the same table concurrently with no double-claiming and no lock waits."
+    },
+    {
+      "id": "q4",
+      "question": "Which statement about job idempotency is correct?",
+      "type": "mcq",
+      "options": [
+        "Because job systems deliver at least once, a job must produce the same outcome if it runs twice, for example via a state guard plus a provider idempotency key",
+        "A Sidekiq Enterprise unique job guarantees exactly-once execution, so idempotency is unnecessary",
+        "Idempotency only matters for jobs that are retried manually from the dead set",
+        "Wrapping the whole job in a database transaction makes external API calls idempotent"
+      ],
+      "correct": 0,
+      "explanation": "Crashes after a side effect, retries and double-enqueues all cause re-runs. Uniqueness locks are best-effort (TTL expiry, failover), and a DB transaction cannot roll back an HTTP call to Stripe. Idempotent design makes re-runs harmless."
+    },
+    {
+      "id": "q5",
+      "question": "An Active Job on the Sidekiq adapter declares `retry_on Net::ReadTimeout, attempts: 5` and keeps timing out. What happens after the 5th failed attempt by default?",
+      "type": "mcq",
+      "options": [
+        "The job is silently discarded",
+        "The job moves straight to the Sidekiq dead set",
+        "The exception is re-raised to Sidekiq, which then applies its own retry policy (25 retries by default)",
+        "Active Job switches the job to a slower queue"
+      ],
+      "correct": 2,
+      "explanation": "Without a block, `retry_on` re-raises once attempts are exhausted, and the backend's retry mechanism takes over. On Sidekiq that means up to 25 more retries over about 20 days. Decide which layer owns retries, for example with a block or Sidekiq `retry: false`."
+    },
+    {
+      "id": "q6",
+      "question": "In open-source Sidekiq, what happens to jobs that are executing when the process is killed with `kill -9` (or OOM-killed)?",
+      "type": "mcq",
+      "options": [
+        "They are automatically pushed back to their queue by Redis",
+        "They move to the retry set with their retry count incremented",
+        "They are written to the dead set",
+        "They are lost, because BRPOP already removed them from Redis and they existed only in process memory"
+      ],
+      "correct": 3,
+      "explanation": "Basic fetch pops the job off the list. Graceful `TERM` shutdown re-queues unfinished jobs after the timeout, but a hard kill gives Sidekiq no chance to do that. Sidekiq Pro's `super_fetch` keeps a per-process working list to recover them."
+    },
+    {
+      "id": "q7",
+      "question": "Your `low` queue holds 10-minute report jobs, and `critical` holds password-reset emails. Both are served by one Sidekiq process with weighted queues and concurrency 10. Resets are delayed several minutes during a reporting spike. What is the best fix?",
+      "type": "mcq",
+      "options": [
+        "Change the weights to strict ordering so `critical` is always checked first",
+        "Run `critical` (or `low`) in a separate process or capsule so slow jobs can't occupy every thread",
+        "Increase the Redis `maxmemory` setting",
+        "Convert the reset email to `deliver_now` inside the controller"
+      ],
+      "correct": 1,
+      "explanation": "Queue weights only decide which queue a *free* thread pulls from. When all 10 threads are busy for 10 minutes on reports, no thread is free to pick up `critical`, whatever its weight or ordering. Isolating thread pools (separate process or Sidekiq 7+ capsule) guarantees capacity for latency-sensitive work."
+    },
+    {
+      "id": "q8",
+      "question": "Which metric best tells you that users are feeling a job backlog?",
+      "type": "mcq",
+      "options": [
+        "Total jobs processed per day",
+        "Number of Sidekiq processes running",
+        "Queue latency: how long the oldest waiting job has been in the queue",
+        "Redis memory usage"
+      ],
+      "correct": 2,
+      "explanation": "Depth without duration is ambiguous: 50k fast jobs can drain in seconds. Latency, the age of the oldest job, maps directly to \"how late is the email\", so alert on it per queue against a target."
+    },
+    {
+      "id": "q9",
+      "question": "Why should a job take `order.id` rather than a hash of the order's attributes?",
+      "type": "mcq",
+      "options": [
+        "Hashes are not allowed as job arguments in any backend",
+        "IDs are encrypted automatically by Active Job",
+        "It lets the job skip loading the record entirely",
+        "The job re-reads current data at run time instead of acting on a stale snapshot, and the payload stays small"
+      ],
+      "correct": 3,
+      "explanation": "A payload is frozen at enqueue time, and the job may run minutes or hours later after the record changed. Passing the ID (or a GlobalID) and reloading avoids stale writes and keeps Redis memory and serialization costs low."
+    },
+    {
+      "id": "q10",
+      "question": "A Sidekiq process's memory grows from 400 MB to 2.5 GB over a day with no obvious leak. Which change is the standard first step?",
+      "type": "mcq",
+      "options": [
+        "Increase concurrency so jobs finish faster",
+        "Run Ruby with jemalloc (or set MALLOC_ARENA_MAX=2) and make heavy jobs batch with `find_each`",
+        "Switch every job from Active Job to native Sidekiq",
+        "Disable YJIT on the worker"
+      ],
+      "correct": 1,
+      "explanation": "Multi-threaded Ruby on glibc malloc fragments memory across per-thread arenas. jemalloc, preloaded by the Rails 8 Dockerfile, or limiting arenas cuts growth sharply. Loading huge collections at once is the other usual cause, and `find_each` processes in batches of 1,000."
+    }
+  ]
+}

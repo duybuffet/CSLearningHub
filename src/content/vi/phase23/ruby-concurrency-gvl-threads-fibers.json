@@ -1,0 +1,236 @@
+{
+  "sourceHash": "e64ad4860eae",
+  "title": "Concurrency trong Ruby: GVL, Thread & Fiber",
+  "tagline": "GVL thực sự tuần tự hóa điều gì, Puma, Fiber và Ractor đi vòng qua nó ra sao, và app Rails vẫn bị race ở đâu",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "\"Ruby có GIL nên không làm concurrency được\" là câu nửa đúng nửa sai phổ biến nhất trong các buổi interview backend. Phiên bản chính xác mới là thứ interviewer muốn nghe: **CRuby chỉ cho một thread thực thi Ruby code tại một thời điểm trên mỗi Ractor**, nhưng thread nhả lock đó mỗi khi bị block vì I/O — và một request Rails dành phần lớn thời gian để chờ Postgres, Redis và HTTP. Vì vậy một process Puma với 3 thread phục vụ được nhiều hơn hẳn 3 lần traffic của một process đơn luồng, và cũng vì vậy chính những thread đó vẫn có thể làm hỏng state dùng chung: **lock bảo vệ phần nội bộ của VM, không bảo vệ dữ liệu của bạn.**\n\nChương này đi từ bản thân cái lock tới các công cụ xây quanh nó: `Thread`, `Mutex`, `Queue` và `ConditionVariable`; thread safety có nghĩa gì với một app Rails (state ở mức class, memoization, connection pool); mô hình process × thread của Puma; Fiber và Fiber scheduler đứng sau `async` và Falcon; Ractor cho parallelism thật (vẫn experimental ở Ruby 4.0); JRuby và TruffleRuby, vốn không có lock toàn cục nào; và những thành phần runtime định hình latency — YJIT và garbage collector.\n\nLý thuyết concurrency chung (concurrency và parallelism, định luật Amdahl, event loop, actor) nằm trong các chương Concurrency vs Parallelism và Async & Event Loop, còn cách sizing và tuning một deployment Rails trên production nằm trong Rails Performance, Caching & Scaling. Ở đây ta tập trung vào runtime của Ruby. Thông tin tính đến tháng 11/2026: Ruby **4.0.x** là dòng stable hiện tại và **3.4.x** vẫn được maintain."
+    },
+    {
+      "type": "diagram",
+      "caption": "GVL tuần tự hóa việc thực thi Ruby, không tuần tự hóa việc chờ. Trong lúc Thread A chờ database, Thread B chạy. Khi dữ liệu của A về tới, A phải lấy lại lock — khoảng chờ đó là \"GVL contention\", và nó tăng theo số thread đang bận CPU."
+    },
+    {
+      "type": "analogy",
+      "title": "Một chiếc micro trong tổng đài",
+      "content": "Hãy hình dung một tổng đài có nhiều nhân viên (thread) nhưng chỉ có **một chiếc micro** (GVL). Chỉ người đang cầm micro mới được nói (chạy Ruby code). Khi một nhân viên bảo khách chờ máy để tra cứu ở hệ thống khác (blocking I/O), họ chuyển micro cho đồng nghiệp, nên nhiều cuộc gọi cùng tiến triển dù tại mỗi thời điểm chỉ một người nói. Nếu một nhân viên nói quá lâu, người giám sát (timer thread) vỗ vai họ sau khoảng 100 ms và micro được chuyển đi.\n\nLuật micro giúp các nhân viên không nói chồng lên nhau, nhưng chẳng làm gì cho **tấm bảng trắng dùng chung** giữa phòng. Nhân viên A đọc \"đơn hôm nay: 41\", bị ngắt, nhân viên B đọc 41 và ghi 42, rồi A quay lại và cũng ghi 42. Một đơn hàng biến mất. Muốn bảo vệ tấm bảng cần một cây bút riêng mà mỗi lúc chỉ một người cầm được — một `Mutex`.\n\nProcess là **những tổng đài riêng biệt**, mỗi nơi có micro riêng: parallelism thật, nhưng hoàn toàn không dùng chung được tấm bảng. Fiber là **một nhân viên tung hứng nhiều cuộc gọi** và chỉ chuyển cuộc khi một cuộc phải chờ máy. Ractor là **những phòng cách âm** trong cùng một tòa nhà, mỗi phòng có micro riêng, trao đổi bằng cách luồn giấy qua khe."
+    },
+    {
+      "type": "explanation",
+      "title": "GVL là gì — và nó bảo vệ cái gì",
+      "content": "**Global VM Lock** (GVL, trước đây gọi là GIL) là một lock bên trong CRuby (MRI, bản hiện thực tham chiếu) mà thread phải giữ thì mới được thực thi Ruby code hay chạm vào state của VM. Từ Ruby 3.0, mỗi **Ractor** có một lock như vậy; một app thông thường chỉ có một Ractor, nên thực tế là một lock cho mỗi process.\n\n**Vì sao nó tồn tại:** nó giữ cho phần nội bộ của interpreter — object heap, GC, method cache, phần bên trong của `Hash` và `Array`, các C extension được viết với giả định chỉ có một caller — luôn nhất quán mà không cần lock chi tiết ở khắp nơi, giúp code đơn luồng nhanh và C extension đơn giản.\n\n**Khi nào thread nhả nó ra:**\n- **Blocking I/O và các lần chờ**: đọc/ghi socket, `IO.select`, `sleep`, `Thread#join`, `Queue#pop`, `Mutex#lock`. Database driver như `pg` và `mysql2` nhả nó trong lúc chờ server; `Net::HTTP`, Redis client và file I/O cũng vậy.\n- **C extension chủ động nhả** bằng `rb_thread_call_without_gvl` quanh các công việc native dài (nén, mã hóa, xử lý ảnh trong một số gem).\n- **Hết time slice**: một timer thread đánh dấu thread đang chạy sau time slice mặc định khoảng 100 ms; thread đó nhường ở điểm an toàn kế tiếp (lời gọi method, cạnh quay lui của vòng lặp).\n\n**Thứ nó *không* bảo vệ:** dữ liệu của bạn. Ruby có thể chuyển thread giữa hai thao tác bất kỳ ở mức Ruby, nên **chuỗi read-modify-write không atomic**: `@count += 1` là một lần đọc, một phép cộng và một lần ghi; `@cache ||= build` là kiểm tra rồi ghi; `hash[key] ||= []` rồi `<< item` là hai thao tác. Mỗi lời gọi riêng lẻ vào một core method viết bằng C (`Array#push`, `Hash#[]=`) tình cờ chạy không bị ngắt trong CRuby, nhưng đó là **chi tiết hiện thực**, không phải bảo đảm, và nó sai trên JRuby và TruffleRuby.\n\n**Hệ quả:** concurrency cho I/O-bound bằng thread chạy tốt trên CRuby; Ruby code CPU-bound **không nhanh hơn** khi dùng thread (thời gian đo CPU bên dưới giống hệt nhau); và bạn vẫn cần đồng bộ hóa cho state mutable dùng chung. Muốn parallelism CPU trong CRuby, bạn dùng **process** (worker của Puma, process của Sidekiq, `fork`) hoặc, ở mức thử nghiệm, Ractor."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "Năm thread mỗi thread block 0.2 s xong trong khoảng 0.2 s vì `sleep` (giống như chờ DB hay HTTP) nhả GVL. Bốn thread tính `fib(30)` mất thời gian bằng chạy lần lượt từng cái: tại mỗi thời điểm chỉ một thread thực thi Ruby. Counter bị race mất update vì việc chuyển thread giữa lúc đọc `@count` và lúc ghi cho phép thread khác ghi đè giá trị; bọc chuỗi read-modify-write trong `Mutex#synchronize` cho kết quả chính xác. Đo trên CRuby: io ≈ 0.20 s, serial ≈ threaded ≈ 0.29 s, counter bị race đếm được 100–250 trên 1000, có lock thì 1000.",
+      "label": "GVL: I/O, CPU và data race"
+    },
+    {
+      "type": "diagram",
+      "caption": "Một lost update dưới GVL. Mỗi bước đều chạy khi đang giữ lock, nhưng việc chuyển thread xảy ra giữa các bước. Chỉ một Mutex bao quanh toàn bộ read-modify-write (hoặc một primitive atomic) mới ngăn được."
+    },
+    {
+      "type": "explanation",
+      "title": "Thread, Mutex, Queue, ConditionVariable",
+      "content": "**`Thread`** bọc một OS thread thật (thread của CRuby là OS thread thật, được OS lập lịch trong số những thread không đang chờ GVL). `Thread.new { }` khởi động nó; `join` chờ; `value` chờ và trả về kết quả của block; exception bên trong thread được raise lại ở nơi gọi `join`/`value`, và từ 2.5 `report_on_exception` (mặc định true) còn in nó ra khi thread chết. Ruby 3.3 thêm một **M:N scheduler** tùy chọn (`RUBY_MN_THREADS=1`) ánh xạ nhiều Ruby thread lên ít OS thread hơn; nó tắt mặc định với Ractor chính.\n\n**`Mutex`** cho mutual exclusion: `lock.synchronize { ... }`. Mutex của Ruby **không reentrant** — lock lại nó từ cùng một thread sẽ raise `ThreadError` (deadlock; recursive locking). Dùng `Monitor` (`MonitorMixin`) khi một method đã synchronized có thể gọi một method synchronized khác. Giữ critical section ngắn và đừng bao giờ làm I/O bên trong trừ khi bạn thật sự muốn tuần tự hóa I/O đó. Lấy nhiều lock theo một thứ tự nhất quán để tránh deadlock.\n\n**`Queue`** và **`SizedQueue`** là FIFO thread-safe và là cách idiomatic để phối hợp thread: producer `push`, consumer `pop` (block khi rỗng). `SizedQueue` block producer khi đầy, tạo ra **back-pressure**. `Queue#close` cho consumer xử lý hết rồi nhận `nil` — một tín hiệu shutdown sạch sẽ. Phần lớn worker pool bạn viết nên là một Queue cộng N thread, không phải array dùng chung và lock.\n\n**`ConditionVariable`** cho một thread chờ tới khi một điều kiện thành true: `cv.wait(mutex)` nhả mutex và ngủ một cách atomic; thread khác thay đổi state dưới mutex rồi gọi `signal` (đánh thức một) hoặc `broadcast` (đánh thức tất cả). Luôn kiểm tra lại điều kiện **trong một vòng lặp** (`cv.wait(m) until ready`) vì có thể bị đánh thức giả (spurious wake-up) hoặc state đã đổi lần nữa.\n\n**Thread-local storage, nói cho chính xác:** `Thread.current[:key]` thực ra là **fiber-local** — một Fiber mới thấy kho rỗng. `Thread.current.thread_variable_get/set` mới thật sự là thread-local. Rails trừu tượng hóa chuyện này bằng `ActiveSupport::IsolatedExecutionState` và `ActiveSupport::CurrentAttributes`, tôn trọng `config.active_support.isolation_level` (mặc định `:thread`, `:fiber` cho server chạy bằng fiber).\n\n**Dừng thread an toàn:** tránh `Thread#kill` và `Thread#raise` — và do đó cả `Timeout.timeout`, vốn xây trên `Thread#raise` — với bất cứ thứ gì đang giữ tài nguyên: exception có thể rơi vào giữa một block `ensure` hoặc giữa lúc checkout connection. Ưu tiên timeout của library (`Net::HTTP#read_timeout`, `statement_timeout` của Postgres, timeout của Redis client) và cờ shutdown hợp tác. Với atomic và collection concurrent, `concurrent-ruby` (vốn đã là dependency của Rails) cung cấp `Concurrent::AtomicFixnum`, `Concurrent::Map`, thread pool và promise."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Bốn worker lấy việc từ một `SizedQueue`; đóng queue khiến `pop` trả về `nil` sau job cuối cùng, nên các vòng `while` kết thúc và `join` trả về. Thread chờ trên ConditionVariable kiểm tra lại `until config` trong vòng lặp và mutex được nhả ra trong lúc chờ. `Registry.client` dùng pattern double-checked: đọc rẻ ở fast path và `||=` bên trong Mutex cho lần khởi tạo duy nhất, nên tám thread nhận cùng một object. Output đã kiểm tra với CRuby.",
+      "label": "Queue, ConditionVariable, lazy init an toàn"
+    },
+    {
+      "type": "explanation",
+      "title": "Thread safety trong app Rails",
+      "content": "Bản thân Rails đã thread-safe mặc định từ Rails 4, và Puma chạy nhiều request cùng lúc trong một process. Các object theo request — instance của controller, model bạn load, biến local — thuộc về một thread và an toàn. Vấn đề đến từ **state dùng chung giữa các request**, mà trong một process Rails nghĩa là:\n\n- **Instance variable ở mức class và memoization**: `def self.rates; @rates ||= fetch; end` bị race ở lần dùng đầu (thường chỉ là làm thừa việc, vô hại) và, tệ hơn, cache dữ liệu đáng lẽ thuộc về từng request hay từng tenant (locale của user, tenant id) cho mọi request sau đó.\n- **Class variable, `cattr_accessor`, `mattr_accessor`** — toàn cục trong process và mọi thread dùng chung.\n- **Constant mutable**: `ALLOWED = []` mà code `<<` vào; Hash option mặc định bị mutate bằng `merge!`. Hãy freeze constant.\n- **Global và singleton**: `$redis`, một client singleton tự viết mà bản thân không thread-safe. Dùng connection pool (gem `connection_pool`) cho client không thread-safe.\n- **`Thread.current` dùng làm kho theo request** mà không reset: giá trị gán trong một request rò sang request kế tiếp trên cùng thread. `ActiveSupport::CurrentAttributes` (`Current.user`) được Rails executor reset quanh mỗi request và job, nên đó là công cụ đúng.\n\n**Database connection**: mỗi thread chạy query cần một connection từ **connection pool** của ActiveRecord, mà kích thước pool (`pool:` trong `database.yml`) phải ít nhất bằng số thread có thể query cùng lúc — thread của Puma cộng với mọi background thread trong cùng process (ví dụ một job runner chạy in-process). Nếu không, thread phải chờ và cuối cùng raise `ActiveRecord::ConnectionTimeoutError`. Tổng số connection = số process × pool, và đó là thứ làm cạn `max_connections` của Postgres khi scale (PgBouncer là cách sửa thường dùng).\n\n**Lúc boot và lúc xử lý request**: trên production, `config.eager_load = true` load toàn bộ code trước khi Puma fork hay khởi động thread, tránh race khi autoload; reloading ở development được Rails executor và reloader bảo vệ. Background job (Sidekiq, Solid Queue) cũng chạy đa luồng, nên các quy tắc tương tự áp dụng cho code chạy trong job — xem chương Background Jobs."
+    },
+    {
+      "type": "explanation",
+      "title": "Puma: process × thread",
+      "content": "Puma là server mặc định của Rails. Nó có hai chiều:\n\n- **Worker** (process, `workers` / `WEB_CONCURRENCY`): ở *cluster mode*, một master process boot app rồi **fork** ra các worker. Mỗi worker có GVL, heap và DB pool riêng, nên worker cho **parallelism CPU thật** và cô lập khi crash. Với `preload_app!`, app được load một lần trước khi fork, và các worker dùng chung những trang bộ nhớ không đổi theo cơ chế copy-on-write. Quy tắc ngón tay cái: khoảng một worker cho mỗi CPU core mà container có.\n- **Thread** (`threads min, max` / `RAILS_MAX_THREADS`): mỗi worker chạy một thread pool phục vụ request đồng thời. Thread rẻ về bộ nhớ so với process và chồng lấp được các khoảng chờ I/O, nhưng dùng chung một GVL.\n\n**Vì sao mặc định của Rails là 3 thread:** `config/puma.rb` được generate dùng 3 thread mỗi process (Rails 7.2 giảm từ 5 xuống). Thêm thread chỉ tăng throughput khi request còn I/O-bound; một khi hai ba thread cùng có việc Ruby cần chạy, mỗi thread thêm vào chủ yếu cộng thêm **thời gian chờ GVL** vào latency của mọi request. App dành phần lớn thời gian chờ API ngoài chậm có thể lợi khi tăng thread; app nặng CPU (render nặng, serialize JSON) thì lợi khi ít thread và nhiều worker hơn. Đo, đừng đoán: so sánh thời gian request với thời gian chờ GVL (Ruby 3.2+ có các hook instrumentation cho GVL; công cụ như `gvltools` báo cáo được nó).\n\n**Bộ nhớ thường là giới hạn của số worker**: một worker Rails thường chiếm vài trăm MB RSS và còn phình thêm do phân mảnh, nên một container 2 GB có khi chỉ chứa được vài worker. Đó là trade-off kinh điển: process mua parallelism bằng bộ nhớ, thread mua concurrency với giá rẻ nhưng tranh nhau GVL. Single mode của Puma (không có worker, chỉ có thread) hợp với container nhỏ, khi bạn scale bằng cách thêm container."
+    },
+    {
+      "type": "diagram",
+      "caption": "Các worker chạy song song trên các core khác nhau; các thread trong một worker luân phiên trên một GVL và chồng lấp các khoảng chờ I/O. Chia sẻ copy-on-write sau `preload_app!` giảm chi phí bộ nhớ của việc fork."
+    },
+    {
+      "type": "explanation",
+      "title": "Fiber và Fiber scheduler",
+      "content": "**Fiber** là một đơn vị thực thi nhẹ, **lập lịch hợp tác (cooperative)** với stack riêng: nó chạy cho tới khi chủ động nhường (`Fiber.yield`) và được người khác tiếp tục (`resume`). Tạo fiber rẻ hơn rất nhiều so với thread, và chuyển giữa các fiber không cần context switch của OS. Ruby đã dùng fiber nội bộ nhiều năm — `Enumerator#next` được xây trên một fiber.\n\nTự bản thân fiber không giúp gì cho I/O: một fiber gọi đọc socket kiểu blocking sẽ block cả thread của nó. **Ruby 3.0 thêm interface Fiber scheduler** để giải quyết chuyện đó. Khi một thread đã cài scheduler (`Fiber.set_scheduler`), các fiber *non-blocking* gặp thao tác blocking — `IO#read`/`write`, `sleep`, `Queue#pop`, `Mutex#lock`, `Timeout`, phân giải DNS, `Process.wait` — sẽ gọi vào các hook của scheduler (`io_wait`, `kernel_sleep`, `block`/`unblock`, …) thay vì block. Scheduler tạm dừng fiber, chờ trên nhiều file descriptor cùng lúc bằng `epoll`/`kqueue`/`io_uring`, và tiếp tục các fiber khi I/O của chúng sẵn sàng. Kết quả là một event loop giống Node, nhưng bạn vẫn viết Ruby tuần tự bình thường; các library như `Net::HTTP` chạy mà không cần sửa.\n\nRuby chỉ cung cấp interface, không cung cấp hiện thực. Gem **`async`** (của Samuel Williams, người cũng thiết kế interface) cung cấp scheduler và structured concurrency (`Async do |task| task.async { } end`, `Sync`, barrier, semaphore); **Falcon** là web server xây trên nó, chạy mỗi request trong một fiber, hợp với các kết nối sống lâu — WebSocket, server-sent event, streaming response từ LLM — nơi hàng nghìn kết nối phần lớn nhàn rỗi sẽ cần hàng nghìn thread.\n\nNhững lưu ý đáng nêu:\n- **C extension block mà không đi qua lớp I/O của Ruby** sẽ làm đứng mọi fiber trên thread đó. Database driver cần có code path hiểu fiber; hãy kiểm tra trước khi giả định.\n- **Việc CPU-bound** vẫn block reactor; fiber là concurrency, không phải parallelism.\n- **Rails** chạy với server dùng fiber qua `config.active_support.isolation_level = :fiber` (Rails 7.0+), nên state của request và connection AR tính theo fiber — và khi đó connection pool phải đủ cho số fiber đồng thời, không phải số thread.\n- Puma vẫn là lựa chọn chủ đạo; server dùng fiber là công cụ chuyên biệt cho I/O concurrency cao."
+    },
+    {
+      "type": "diagram",
+      "caption": "Với Fiber scheduler, các lời gọi blocking bên trong fiber non-blocking trở thành hook của scheduler. Một thread multiplex được nhiều khoảng chờ I/O, rất giống event loop của Node, mà không cần callback hay `await`."
+    },
+    {
+      "type": "code_example",
+      "explanation": "`Fiber.yield` tạm dừng fiber và trả một giá trị về cho `resume`; lần `resume` sau truyền một giá trị ngược vào. `Thread.current[:request_id]` rỗng bên trong một fiber mới vì kho `[]` là fiber-local, còn `thread_variable_get` được mọi fiber của thread dùng chung — đây chính là khác biệt đằng sau `isolation_level` của Rails. Ví dụ `async` trong comment (không chạy ở đây; cần gem và Ruby 3.0+) gửi tất cả HTTP request đồng thời trên một thread. Output đã kiểm tra với CRuby; với Ruby dưới 3.1, `Fiber#alive?` cần `require \"fiber\"`.",
+      "label": "Fiber, fiber-local storage, async"
+    },
+    {
+      "type": "explanation",
+      "title": "Ractor: parallelism không có state mutable dùng chung",
+      "content": "**Ractor** (Ruby 3.0+) là câu trả lời kiểu actor của Ruby cho parallelism CPU trong một process. Mỗi Ractor có **GVL riêng**, nên các Ractor chạy Ruby code trên nhiều core cùng lúc. Để điều đó an toàn, Ractor **không dùng chung object mutable**: chỉ object *shareable* mới đi qua ranh giới tự do — giá trị immutable (Integer, Symbol, String/Array/Hash đã deep-freeze, `Ractor.make_shareable(obj)`), class và module — còn mọi thứ khác bị **copy** (deep copy) hoặc **move** (chuyển quyền sở hữu) khi gửi như một message.\n\n```ruby\n# Ruby 4.0 API (3.x used Ractor.yield / Ractor#take, removed in 4.0)\nr = Ractor.new(10_000) { |n| (1..n).sum { |i| i * i } }\nr.value   # => 333383335000\n```\n\n**Trạng thái ở Ruby 4.0** (tháng 12/2025): vẫn **experimental**. 4.0 làm lại cơ chế giao tiếp quanh **`Ractor::Port`** (`send`/`<<`, `receive`, `close`), thêm `Ractor#join`, `#value` và `#monitor`, và **bỏ `Ractor.yield` cùng `Ractor#take`**; core team cho biết họ đặt mục tiêu bỏ nhãn experimental trong năm tiếp theo. Nhiều lock nội bộ cũng được giảm bớt để Ractor nhanh hơn.\n\n**Vì sao chúng không có trong app Rails của bạn:** phần lớn code chạm vào một state mutable toàn cục nào đó — constant chứa Hash mutable, cache ở mức class, gem có cấu hình ở mức module — và truy cập một object không shareable từ một Ractor không phải Ractor chính sẽ raise `Ractor::IsolationError`. Rails và phần lớn gem không Ractor-safe. Ractor hợp với công việc CPU tự chứa (parse, hash, tính toán số) trong code bạn kiểm soát. Với parallelism trên production hiện nay, app Rails vẫn dùng **process**."
+    },
+    {
+      "type": "explanation",
+      "title": "Các Ruby khác: JRuby và TruffleRuby",
+      "content": "GVL là đặc điểm của **CRuby**, không phải của ngôn ngữ Ruby.\n\n- **JRuby** chạy trên JVM và ánh xạ Ruby thread sang JVM thread **không có lock toàn cục**, nên các thread chạy Ruby code song song trên mọi core. JRuby 10 (tháng 4/2025) nhắm tới tương thích **Ruby 3.4** và yêu cầu **Java 21**. Bạn có GC của JVM, profiler trưởng thành và parallelism thật bằng thread; đổi lại bạn mất C extension (JRuby dùng các bản thay thế viết bằng Java, ví dụ adapter JDBC thay cho `pg`), và khởi động chậm hơn.\n- **TruffleRuby** (Oracle, trên GraalVM) cũng **không có GVL**, và JIT của nó có thể làm Ruby code chạy lâu dài nhanh hơn nhiều. Giờ nó đánh số version theo Ruby mà nó nhắm tới — TruffleRuby 34 (2026) hướng tới tương thích Ruby 3.4. Nó hỗ trợ nhiều C extension thông qua giả lập, với tốc độ và mức tương thích khác nhau. Thời gian warm-up và lượng bộ nhớ là các trade-off thường gặp.\n\n**Hóa đơn thread safety đến hạn ở đây.** Code \"chạy được\" trên CRuby vì GVL tình cờ khiến `Array#<<` hay `Hash#[]=` không bị ngắt có thể làm hỏng dữ liệu hoặc raise `ConcurrencyError` trên JRuby. Ruby portable dùng `Mutex`, `Queue` và `concurrent-ruby` (`Concurrent::Map`, `Concurrent::Array`, `AtomicFixnum`) thay vì dựa vào lock. Đây cũng là lý lẽ tốt nhất để viết code thread-safe ngay trên CRuby: tính đúng đắn không nên phụ thuộc vào một chi tiết hiện thực."
+    },
+    {
+      "type": "explanation",
+      "title": "YJIT, ZJIT và garbage collector",
+      "content": "**YJIT** là JIT production của CRuby, do Shopify xây bằng Rust: giới thiệu ở Ruby **3.1**, được tuyên bố sẵn sàng cho production ở **3.2**, và **được Rails 7.2+ tự động bật khi chạy trên Ruby 3.3 trở lên** (thiết lập `config.yjit` được generate). Nó compile các code path nóng một cách lazy bằng \"basic block versioning\", chuyên biệt hóa machine code theo các kiểu thực tế quan sát được. Mức tăng tốc trên app Rails thật thường được báo cáo trong khoảng 15–30% thời gian request, đổi lại tốn thêm bộ nhớ cho code đã compile (tinh chỉnh được, ví dụ `--yjit-mem-size` ở các version gần đây). **Ruby 4.0 thêm ZJIT**, một JIT theo method ở mức experimental; release note của 4.0 nói nó nhanh hơn interpreter nhưng chưa nhanh bằng YJIT và khuyên chưa dùng trên production, với mục tiêu sẵn sàng production ở 4.1. JIT làm Ruby code nhanh hơn nhưng **không** gỡ bỏ GVL: thread CPU-bound vẫn không chạy song song.\n\n**Garbage collector** định hình tail latency vì trong CRuby, mark và sweep chạy khi đang giữ GVL — một lần GC pause dài làm đứng mọi thread trong process đó.\n- **Mark & sweep, không phải reference counting**: GC đánh dấu các object với tới được từ root (stack, global, constant) và quét phần còn lại.\n- **Generational (RGenGC, 2.1)**: phần lớn object chết trẻ, nên các lần GC *minor* thường xuyên chỉ quét object trẻ; object sống sót qua vài lần GC được đưa lên thế hệ già và chỉ được kiểm tra ở GC *major*. Write barrier theo dõi các reference từ già sang trẻ.\n- **Incremental marking (2.2)** chia phần marking của GC major thành nhiều bước để rút ngắn pause.\n- **Compaction**: `GC.compact` (2.7) và `GC.auto_compact = true` (3.0) di chuyển object để giảm phân mảnh và cải thiện chia sẻ copy-on-write ở các worker được fork (app có thể chạy `GC.compact` một lần trước khi fork).\n- **Variable Width Allocation (3.2)** lưu string và array nhỏ ngay trong các slot có kích thước khác nhau; ở 4.0 các heap với kích thước slot khác nhau tăng trưởng độc lập. **Modular GC (3.4, experimental)** cho phép load các hiện thực GC thay thế.\n\nNhững đòn bẩy thực tế: **cấp phát ít hơn** (frozen string literal, tránh array trung gian trong vòng lặp nóng, `find_each` thay vì load tất cả), theo dõi `GC.stat` và thời gian GC trong APM, và trên Linux, kiềm chế việc bộ nhớ phình to do nhiều thread bằng **jemalloc** hoặc `MALLOC_ARENA_MAX=2` (glibc tạo malloc arena theo từng thread, gây phân mảnh)."
+    },
+    {
+      "type": "diagram",
+      "caption": "Chọn công cụ theo workload: thread hoặc fiber để chồng lấp I/O, process cho parallelism CPU trong CRuby hiện nay, còn Ractor hay một Ruby không có GVL là các lựa chọn chuyên biệt."
+    },
+    {
+      "type": "explanation",
+      "title": "Những lỗi thường gặp",
+      "content": "- **\"GVL làm code của tôi thread-safe.\"** Nó chỉ làm từng thao tác ở mức C trong CRuby không bị ngắt; nó chưa bao giờ làm `+=`, `||=` hay chuỗi kiểm-tra-rồi-hành-động thành atomic, và nó không tồn tại trên JRuby/TruffleRuby.\n- **\"Thread vô dụng trong Ruby.\"** Với việc I/O-bound, thread là công cụ concurrency chính; chỉ Ruby code CPU-bound mới không nhanh hơn.\n- **Dữ liệu theo request đặt trong class variable, memoization ở mức class hay `Thread.current`** mà không reset — request kế tiếp trên thread đó sẽ thấy nó. Dùng `Current` attribute.\n- **Connection pool nhỏ hơn số thread** (hoặc quên tính thread của job), gây `ConnectionTimeoutError` khi tải cao; hoặc pool × số process vượt `max_connections` của Postgres.\n- **Tăng thread của Puma lên 16 để \"chịu thêm traffic\"** trên một app nặng CPU: throughput gần như không đổi còn p99 latency tăng vì GVL contention.\n- **`Timeout.timeout` bọc lời gọi database hay HTTP**: nó có thể ngắt giữa block `ensure` và để connection ở trạng thái hỏng. Dùng timeout của chính client.\n- **Lock lồng nhau với `Mutex`** (raise `ThreadError`); dùng `Monitor` khi cần.\n- **Exception của thread bị nuốt mất**: thread không bao giờ được join sẽ mất lỗi của nó (ngoài dòng log của `report_on_exception`).\n- **Kỳ vọng server dùng fiber làm nhanh endpoint nặng CPU**, hoặc dùng một C extension blocking dưới Fiber scheduler."
+    },
+    {
+      "type": "callout",
+      "content": "**Nắm rõ version:** interface Fiber scheduler từ **3.0**; Ractor từ **3.0** (vẫn experimental ở **4.0**, bản đã thay `Ractor.yield`/`take` bằng `Ractor::Port`); YJIT từ **3.1**, sẵn sàng production ở **3.2**, được Rails **7.2+** tự bật trên Ruby **3.3+**; M:N thread tùy chọn từ **3.3**; modular GC ở **3.4**; ZJIT experimental ở **4.0**. Số thread Puma mặc định của Rails là **3** (từ Rails 7.2). Nếu interviewer nói \"Rails dùng 5 thread\", đó là mặc định trước 7.2."
+    },
+    {
+      "type": "explanation",
+      "title": "Chủ đề này xuất hiện thế nào trong interview",
+      "content": "Các câu hỏi điển hình, kèm câu trả lời mức mid và phần câu trả lời senior bổ sung:\n\n**1. \"Ruby có GIL không? Vậy đa luồng là vô nghĩa à?\"**\nMid: có, mỗi lúc chỉ một thread chạy. Senior: GVL của CRuby tuần tự hóa việc thực thi Ruby theo từng Ractor nhưng được nhả khi blocking I/O, nên thread chồng lấp các khoảng chờ DB/HTTP; code CPU-bound cần process; JRuby/TruffleRuby không có GVL; GVL không bảo vệ dữ liệu của ứng dụng.\n\n**2. \"`@count += 1` có thread-safe trong Ruby không?\"** Không: đó là read-modify-write và có thể bị chuyển thread ở giữa. Đưa ra Mutex hoặc `Concurrent::AtomicFixnum`, và nhắc rằng một counter dùng chung giữa các process vốn nên nằm ở Redis (`INCR`) hoặc database.\n\n**3. \"Bạn sizing Puma thế nào cho một container 4 core, 4 GB RAM?\"** Bắt đầu với số worker ≈ số core (nếu bộ nhớ cho phép, đo RSS mỗi worker), mỗi worker 3 thread, pool ≥ số thread, kiểm tra tổng số DB connection; rồi tinh chỉnh bằng số đo latency và thời gian chờ GVL thật. Giải thích *vì sao* số thread bị giới hạn.\n\n**4. \"Điều gì khiến code không thread-safe trong app Rails?\"** State ở mức class, memoization ở mức class, constant mutable, global, `Thread.current` bị rò, client không thread-safe — cùng cách sửa (`Current`, freeze, connection pool, `Concurrent::Map`).\n\n**5. \"Thread, Fiber, Ractor và process khác nhau thế nào?\"** OS thread lập lịch preemptive dùng chung một GVL; fiber hợp tác với scheduler cho I/O concurrency khổng lồ; Ractor cô lập cho parallelism CPU (experimental); process cho cô lập và parallelism với cái giá là bộ nhớ.\n\n**6. \"Fiber scheduler là gì / Falcon khác Puma thế nào?\"** Các hook biến lời gọi blocking thành lần chờ trong event loop; mỗi request một fiber so với mỗi request một thread; khi nào điều đó quan trọng (WebSocket, streaming, upstream chậm).\n\n**7. \"GC của Ruby hoạt động thế nào và bạn đã giảm áp lực GC ra sao?\"** Generational, incremental, có compaction; rồi một câu chuyện cụ thể — giảm cấp phát, frozen literal, `find_each`, jemalloc, trade-off bộ nhớ của YJIT.\n\n**8. \"Process Sidekiq/Puma của bạn thỉnh thoảng gặp `ConnectionTimeoutError` — vì sao?\"** Pool nhỏ hơn mức concurrency, transaction dài giữ connection, hoặc connection bị rò bởi các thread bạn tự khởi động bên ngoài Rails executor.\n\nKhung trả lời: nêu quy tắc chính xác (lock theo từng Ractor, được nhả khi I/O), đưa ra hệ quả cho một hệ thống thật (sizing Puma, race), và kết thúc bằng cách bạn sẽ đo nó."
+    },
+    {
+      "type": "callout",
+      "content": "**Một câu nên thuộc lòng:** \"Trong CRuby, mỗi Ractor chỉ có một thread chạy Ruby code tại một thời điểm, nhưng lock được nhả khi blocking I/O — nên thread cho I/O concurrency, process cho parallelism CPU, và không cái nào bảo vệ state mutable dùng chung; việc đó vẫn cần Mutex, Queue hoặc không chia sẻ gì cả.\""
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**GVL (CRuby):** mỗi Ractor chỉ có một thread thực thi Ruby code tại một thời điểm. Nó được nhả khi blocking I/O (`pg`, `Net::HTTP`, Redis, `sleep`), bởi C extension chủ động nhả, và ở các time slice khoảng 100 ms. Thread chồng lấp I/O; Ruby CPU-bound không nhanh hơn nhờ thread.",
+        "**GVL không bảo vệ dữ liệu của bạn.** `+=`, `||=`, kiểm-tra-rồi-hành-động và cập nhật Hash nhiều bước có thể xen kẽ và mất update. Dùng `Mutex#synchronize`, `Queue`, hoặc atomic/map của `concurrent-ruby` — và đừng bao giờ dựa vào chi tiết hiện thực của CRuby.",
+        "**Primitive:** `Thread` (`join`/`value` raise lại lỗi), `Mutex` (không reentrant; `Monitor` thì có), `Queue`/`SizedQueue` (back-pressure, `close` để shutdown), `ConditionVariable` (luôn chờ trong vòng lặp). `Thread.current[:x]` là fiber-local; `thread_variable_get` là thread-local.",
+        "**Thread safety của Rails:** object theo request thì an toàn; instance variable ở mức class, `@@vars`, `cattr_accessor`, constant mutable, global và `Thread.current` không reset thì bị dùng chung. Dùng `Current` attribute, freeze constant, dùng pool cho client không thread-safe. Kích thước pool AR ≥ số thread đồng thời; số process × pool ≤ giới hạn connection của DB.",
+        "**Puma:** worker (process được fork, GVL riêng, parallelism thật, copy-on-write với `preload_app!`, cái giá: bộ nhớ) × thread (rẻ, chồng lấp I/O, dùng chung một GVL). Rails mặc định 3 thread từ 7.2 vì thêm thread chủ yếu cộng thêm thời gian chờ GVL; số worker ≈ số core, giới hạn bởi RAM.",
+        "**Fiber** hợp tác và rẻ. **Fiber scheduler (3.0)** biến blocking I/O trong fiber non-blocking thành lần chờ trong event loop; gem `async` và **Falcon** hiện thực nó cho I/O concurrency cao (WebSocket, streaming). Rails hỗ trợ bằng `isolation_level = :fiber`. C extension blocking và việc CPU vẫn làm đứng reactor.",
+        "**Ractor (3.0+)** mỗi cái có GVL riêng cho parallelism thật, nhưng chỉ dùng chung object immutable/shareable (còn lại bị copy hoặc move). Vẫn **experimental ở Ruby 4.0**, bản đã giới thiệu `Ractor::Port` và bỏ `Ractor.yield`/`take`. Rails và phần lớn gem không Ractor-safe.",
+        "**JRuby** (10.x, Ruby 3.4, Java 21) và **TruffleRuby** không có GVL: thread chạy song song thật, nên code không thread-safe vốn \"chạy được\" trên CRuby sẽ hỏng ở đó. Hỗ trợ C extension là trade-off chính.",
+        "**YJIT** (3.1, sẵn sàng production ở 3.2, được Rails 7.2+ tự bật trên Ruby 3.3+) tăng tốc Ruby code với cái giá là bộ nhớ; **ZJIT** là experimental ở 4.0. Không cái nào gỡ bỏ GVL.",
+        "**GC:** mark & sweep generational (2.1) + incremental (2.2), compaction (2.7/3.0), Variable Width Allocation (3.2), modular GC (3.4, experimental). GC chạy dưới GVL, nên lượng cấp phát quyết định tail latency: cấp phát ít hơn, đo `GC.stat`, dùng jemalloc hoặc `MALLOC_ARENA_MAX=2` cho bộ nhớ phình to do nhiều thread."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Một worker Puma chạy 3 thread. Mỗi request dành 80% thời gian chờ Postgres. GVL cho phép điều gì?",
+      "options": [
+        "Mỗi worker chỉ xử lý được một request tại một thời điểm",
+        "Cả ba thread thực thi Ruby code song song trên ba core",
+        "Khi một thread chờ Postgres, nó nhả GVL để các thread khác chạy Ruby code; các request chồng lấp nhau",
+        "GVL tự động bị tắt với các lời gọi database trong Rails"
+      ],
+      "explanation": "Blocking I/O nhả GVL. Các thread chồng lấp các khoảng chờ, nên concurrency là thật dù tại mỗi thời điểm chỉ một thread thực thi Ruby. Muốn chạy Ruby song song trong CRuby thì cần process riêng hoặc Ractor."
+    },
+    {
+      "id": "q2",
+      "question": "Mười thread, mỗi thread gọi `@count += 1` 100 lần trên một object dùng chung trong CRuby. Điều gì có thể xảy ra?",
+      "options": [
+        "Ít hơn 1000, vì việc chuyển thread có thể xảy ra giữa lúc đọc và lúc ghi `@count`",
+        "Luôn đúng 1000, vì GVL làm nó atomic",
+        "Raise `ThreadError` khi ghi đồng thời",
+        "Nhiều hơn 1000 do retry"
+      ],
+      "explanation": "`+=` là một lần đọc, một phép cộng và một lần ghi. GVL được giữ trong từng bước, nhưng thread có thể chuyển giữa các bước, gây lost update. Bảo vệ cả chuỗi bằng Mutex hoặc dùng atomic."
+    },
+    {
+      "id": "q3",
+      "question": "Vì sao Ruby code CPU-bound (ví dụ tính hash bằng Ruby thuần) không nhanh hơn khi thêm thread trong CRuby?",
+      "options": [
+        "Ruby thread là green thread chạy trên một OS thread duy nhất",
+        "OS giới hạn process Ruby chỉ dùng một core",
+        "YJIT tắt đa luồng cho code nóng",
+        "Mỗi Ractor chỉ có một thread được giữ GVL và thực thi Ruby code tại một thời điểm"
+      ],
+      "explanation": "Thread của CRuby là OS thread thật, nhưng thực thi Ruby cần GVL, nên việc CPU bằng Ruby thuần bị tuần tự hóa. Dùng process (hoặc Ractor ở mức thử nghiệm, hoặc JRuby/TruffleRuby) cho parallelism CPU."
+    },
+    {
+      "id": "q4",
+      "question": "Vì sao Rails 7.2 giảm số thread Puma mặc định từ 5 xuống 3?",
+      "options": [
+        "Puma 7 không chạy được quá 3 thread",
+        "Vì thread vượt quá mức cần để chồng lấp I/O chủ yếu cộng thêm thời gian chờ GVL vào latency của request",
+        "Để giảm số bảng database bị lock",
+        "Vì YJIT chỉ hỗ trợ 3 thread"
+      ],
+      "explanation": "Thread chỉ có ích khi request đang chờ I/O. Khi nhiều thread cùng có việc Ruby cần chạy, chúng xếp hàng chờ GVL, làm tăng latency mà không tăng nhiều throughput. Worker (process) mới là cách dùng thêm core."
+    },
+    {
+      "id": "q5",
+      "question": "Điều gì đúng về `Thread.current[:request_id]`?",
+      "options": [
+        "Nó được mọi thread trong process dùng chung",
+        "Nó tự động bị xóa khi mỗi request Rails kết thúc",
+        "Nó là fiber-local: một Fiber mới trong cùng thread thấy giá trị rỗng",
+        "Rails lưu nó trong Redis"
+      ],
+      "explanation": "Kho `Thread.current[]` tính theo fiber; `thread_variable_get/set` tính theo thread. Không cái nào tự reset giữa các request, đó là lý do Rails cung cấp `ActiveSupport::CurrentAttributes` được executor reset."
+    },
+    {
+      "id": "q6",
+      "question": "Interface Fiber scheduler được thêm ở Ruby 3.0 làm gì?",
+      "options": [
+        "Chạy các fiber song song trên nhiều core",
+        "Thay GVL bằng lock theo từng fiber",
+        "Tự động chuyển thread thành fiber",
+        "Cho phép các thao tác blocking bên trong fiber non-blocking (IO, sleep, Queue#pop) gọi hook của scheduler, để một thread multiplex được nhiều khoảng chờ I/O"
+      ],
+      "explanation": "Ruby định nghĩa các hook (io_wait, kernel_sleep, block/unblock…); một library như `async` hiện thực scheduler và event loop. Nó cho concurrency trên một thread, không phải parallelism."
+    },
+    {
+      "id": "q7",
+      "question": "Trạng thái của Ractor ở Ruby 4.0 là gì?",
+      "options": [
+        "Vẫn experimental; 4.0 giới thiệu `Ractor::Port` và bỏ `Ractor.yield` cùng `Ractor#take`",
+        "Stable và được Rails dùng để xử lý request",
+        "Bị loại khỏi ngôn ngữ",
+        "Bị thay thế bởi Fiber scheduler"
+      ],
+      "explanation": "Ruby 4.0 làm lại cơ chế message của Ractor quanh `Ractor::Port`, thêm `join`/`value`, và bỏ `Ractor.yield`/`take`; core team đặt mục tiêu bỏ nhãn experimental sau này. Phần lớn gem, kể cả Rails, không Ractor-safe."
+    },
+    {
+      "id": "q8",
+      "question": "Code append vào một Array dùng chung từ nhiều thread mà không có lock. Trên CRuby nó chưa từng lỗi. Chuyển sang JRuby, bạn nên chờ đợi điều gì?",
+      "options": [
+        "Hành vi y hệt, vì ngữ nghĩa Ruby bảo đảm Array thread-safe",
+        "Có thể hỏng dữ liệu hoặc `ConcurrencyError`, vì JRuby không có GVL và các thread chạy song song thật",
+        "JRuby tự động thêm GIL cho Array",
+        "Lỗi lúc compile"
+      ],
+      "explanation": "Trên CRuby, GVL tình cờ khiến từng lời gọi viết bằng C như `Array#<<` không bị ngắt — một chi tiết hiện thực. JRuby chạy thread song song, nên mutate không đồng bộ là race thật. Dùng Mutex hoặc `Concurrent::Array`."
+    },
+    {
+      "id": "q9",
+      "question": "Puma có 5 thread mỗi worker, và một job runner kiểu Sidekiq với 5 thread chạy trong cùng process. `database.yml` có `pool: 5`. Điều gì xảy ra khi tải cao?",
+      "options": [
+        "Không sao; Rails dùng chung một connection cho mọi thread",
+        "Postgres từ chối thread thứ sáu ngay lập tức",
+        "Rails tự động tăng pool lên 10",
+        "Các thread phải chờ connection và có thể raise `ActiveRecord::ConnectionTimeoutError`, vì tới 10 thread tranh nhau 5 connection"
+      ],
+      "explanation": "Mỗi thread chạy query cần connection riêng từ pool. Hãy đặt kích thước pool đủ cho mọi thread đồng thời trong process, và giữ số process × pool trong giới hạn connection của database."
+    },
+    {
+      "id": "q10",
+      "question": "Vì sao không nên dùng `Timeout.timeout` bọc một lời gọi database?",
+      "options": [
+        "Nó ngắt block bằng `Thread#raise` tại một điểm bất kỳ, có thể phá phần dọn dẹp trong `ensure` và để connection ở trạng thái hỏng",
+        "Nó chỉ chạy trên JRuby",
+        "Nó giữ GVL trong suốt thời gian timeout",
+        "Nó tắt YJIT cho block đó"
+      ],
+      "explanation": "`Timeout` raise vào thread đang chạy, bất kể nó đang ở đâu. Ưu tiên timeout của chính driver (`statement_timeout` của Postgres, `Net::HTTP#read_timeout`), vốn fail một cách sạch sẽ."
+    }
+  ]
+}

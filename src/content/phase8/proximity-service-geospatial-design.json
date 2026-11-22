@@ -1,0 +1,282 @@
+{
+  "id": "phase8_proximity-service-geospatial-design",
+  "title": "Design: Proximity Service (Geospatial)",
+  "phase": 8,
+  "week": 63,
+  "icon": "architecture",
+  "tagline": "Design \"find nearby\" for places and for moving drivers: geohash precision and neighbours, quadtrees, S2 and H3 cells, PostGIS and Redis GEO, a write-heavy location pipeline and ride matching.",
+  "readTime": "~27 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "\"Find coffee shops within 1 km\" and \"find the nearest available driver\" sound like the same query, and both start with the same insight: **a normal database index is one-dimensional, but location is two-dimensional**. A B-tree on latitude finds a thin horizontal strip of the planet, a B-tree on longitude finds a vertical strip, and their intersection is the small square you wanted — after scanning two enormous strips. Every geospatial design is a way to map 2-D space onto keys a database can range-scan, or onto a tree that can be searched spatially.\n\nBut the two products have opposite workloads, and the interview is really about noticing that:\n- **Nearby places** (Yelp, Google Maps search): hundreds of millions of places that rarely move, searched thousands of times per second. **Read-heavy, almost static.** The whole geo index fits in RAM — replicate and cache it.\n- **Nearby drivers** (Uber, Grab): a few million vehicles that report their position every few seconds. **Write-heavy and ephemeral.** The hard part is absorbing hundreds of thousands of location updates per second and matching a rider to a driver without assigning one driver twice.\n\nThis chapter walks the interview scaffold for both. The deep dives cover geohash (precision table, neighbours, the edge problem), quadtrees, Google's S2 and Uber's H3 cells, off-the-shelf options (PostGIS, Redis GEO, Elasticsearch), the driver location pipeline, matching, and caching."
+    },
+    {
+      "type": "analogy",
+      "title": "Postcodes and Delivery Rounds",
+      "content": "A postal service does not search the whole country to deliver a letter. It divides the land into regions, regions into districts, districts into streets — a postcode like `70000` → `70010` → `70010-123` is a path down that hierarchy, and **a shared prefix means \"near each other\"**. To find every shop near you, the post office looks up your district and the districts that touch it, then walks those few streets and measures exact distances.\n\nTwo catches. First, two houses facing each other across a district border have different postcodes, even though they are 20 metres apart — so you must always look at the **neighbouring districts** too. Second, some districts are packed with shops (the city centre) and others are empty fields; a fixed grid wastes effort on both, which is why some systems use districts that **split when they get crowded** (a quadtree).\n\nDelivery drivers are the other problem: the post office does not reprint the map every time a van moves. It keeps a live whiteboard of \"which van is in which district right now\" and wipes stale entries."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 1 — Requirements",
+      "content": "Clarify which product you are designing; many interviewers want both halves discussed.\n\n**Nearby places (functional):** search places by location + radius (or \"in this map viewport\"), with optional category filter and ranking (distance, rating, open now); view place details; owners add and update places.\n**Nearby drivers (functional):** drivers stream their location; riders see nearby cars on the map; a ride request is **matched** to a nearby available driver who accepts within a few seconds.\n\n**Non-functional:**\n- Places: search p99 latency under ~100–200 ms; high availability; updates to places may take minutes or even until the next day to appear (state this — it is a huge simplification).\n- Drivers: location freshness of a few seconds; matching within seconds; **a driver must never be assigned to two rides**; location data is sensitive, so retention and access are limited.\n- Scale globally; dense cities (Ho Chi Minh City at rush hour, Manhattan) must not overload single shards.\n\n**Out of scope:** map rendering, turn-by-turn routing, pricing — though matching depends on an ETA service, which you treat as a dependency."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 2 — Estimation",
+      "content": "**Places:**\n- 200M places worldwide; 100M DAU × 5 searches/day = 500M searches/day ≈ **5,800 QPS** average (÷ 86,400), ~**17k QPS** at peak.\n- Place records ~1 KB each → ~200 GB in the primary database.\n- The **geo index** needs only `(place_id, lat, lng, cell)` ≈ 32 bytes → 200M × 32 B ≈ **6.4 GB**. That fits in the RAM of one machine. **The index does not need sharding; it needs replication** for read throughput and availability. This one calculation changes the whole design and is a strong senior signal.\n- Writes: perhaps 100k place changes/day ≈ 1/s — negligible.\n\n**Drivers:**\n- 2M drivers online at peak worldwide, each sending a location every **4 s** → **500k location updates/s**.\n- Each update ~100 bytes → 50 MB/s, ~4.3 TB/day if you keep history (you will, for ETA models, disputes and safety — in a log, not a database).\n- Current state: 2M drivers × ~100–200 B ≈ under 1 GB. **Memory is not the problem; operations per second are.** At roughly 100k+ simple operations/s per Redis primary and 2–3 operations per update, you need on the order of 10–30 shards.\n- Rides: 30M/day ≈ 350 matches/s average — small compared with the location stream.\n\nRead/write ratio: places ~6,000 : 1; drivers' location store is the reverse, ~1,000 writes per match."
+    },
+    {
+      "type": "explanation",
+      "title": "Steps 3–4 — API and Data Model",
+      "content": "**Places API:**\n- `GET /v1/places/search?lat=10.7725&lng=106.698&radius_m=1000&category=cafe&limit=20&page_token=…` → `{ places: [{ id, name, lat, lng, distance_m, rating }], next_page_token }`. Cap the radius (e.g. 50 km) and the page size.\n- `GET /v1/places/{id}`; `POST/PATCH /v1/places` for owners (asynchronously indexed).\n\n**Driver API:**\n- Location updates over a persistent connection (WebSocket, gRPC stream or MQTT) rather than one HTTPS request every 4 seconds: `{ driver_id, lat, lng, heading, speed, accuracy_m, ts, seq }`. Clients batch when the network is poor; the server drops updates with an older `seq`.\n- `POST /v1/rides { pickup, dropoff }` → `202 { ride_id }`, then push updates (`driver_assigned`, `driver_location`) to the rider.\n\n**Data model — places:**\n- `places(id, name, category, lat, lng, geohash6, rating, hours, …)` in a relational DB, with an index on `geohash6` (or a PostGIS `geography` column with a GiST index).\n- Optionally a separate `geo_index(cell, place_id)` table or in-memory structure: one row per place per cell — cheap to rebuild nightly from the source of truth.\n\n**Data model — drivers:**\n- In-memory store (Redis), sharded by city/region: a geo set of **available** drivers per city (`drivers:{city}:available`), a hash per driver (`status, ride_id, last_seen`), and a sorted set of last-seen timestamps for evicting stale drivers.\n- An append-only log (Kafka) of every location update → stream processors (ETA, surge pricing, fraud) and cold storage.\n- Rides and assignments in a durable transactional database — that is where the \"one driver, one ride\" invariant is finally recorded."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  U[\"Rider / user app\"] --> GW[\"API gateway\"]\n  GW --> PS[\"Place search service\"]\n  PS --> PC[(\"Cell cache<br/>geohash → place ids\")]\n  PS --> GI[(\"Geo index replicas<br/>in-memory, 6 GB\")]\n  PS --> PDB[(\"Places DB<br/>source of truth\")]\n  D[\"Driver app\"] --> LG[\"Location gateway<br/>WebSocket / gRPC\"]\n  LG --> K[(\"Location log<br/>Kafka\")]\n  LG --> LS[\"Location service\"]\n  LS --> R[(\"Redis geo shards<br/>by city\")]\n  GW --> M[\"Matching service\"]\n  M --> R\n  M --> RDB[(\"Rides DB\")]",
+      "caption": "High-level design. The places path is read-only and cacheable; the drivers path is a high-rate stream into an in-memory geo store plus a log; matching joins the two worlds at ride time."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 5 — High-Level Design Walkthrough",
+      "content": "**Place search.** The search service converts `(lat, lng, radius)` into a set of cells (geohash, quadtree leaves or S2/H3 cells), fetches candidate place ids for those cells from a cache or the in-memory index, loads details for the candidates, filters by **exact** distance and category, ranks, and returns a page. Place edits go to the places DB; an indexer rebuilds or patches the geo index asynchronously (minutes to a day later is acceptable — agree this up front).\n\n**Driver location.** Driver apps hold a persistent connection to a location gateway. Each update is appended to Kafka (durable, replayable) and applied to the in-memory geo store for the driver's city: move the driver in the \"available\" geo set and refresh `last_seen`. A sweeper removes drivers not seen for ~30 seconds, so a phone that loses signal stops receiving offers.\n\n**Matching.** A ride request goes to the matching service for that city. It searches the available set around the pickup with an expanding radius, ranks candidates by **road-network ETA** (not straight-line distance), **atomically reserves** one driver, and sends that driver an offer with a timeout. On accept, the assignment is committed to the rides DB; on decline or timeout, the reservation is released and the next candidate is tried.\n\n**Showing nearby cars to riders** is the same radius query at a lower precision and frequency, served from the same store — and it can be slightly stale and approximate."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 1 — Geohash: Precision, Neighbours and the Edge Problem",
+      "content": "**How it works.** Halve the longitude range, record 1 bit (east or west half); halve the latitude range, record 1 bit; alternate. Interleaving the bits draws a Z-order (Morton) curve over the map. Every 5 bits become one base-32 character. The result is a string where **a longer shared prefix means a smaller shared cell**, so \"all places in cell `w3gv2`\" is the indexable prefix range `geohash LIKE 'w3gv2%'` — an ordinary B-tree range scan.\n\n**Precision table** (cell size at the equator; east–west width shrinks with latitude):\n\n| Length | Cell size (approx.) |\n|---|---|\n| 4 | 39.1 km × 19.5 km |\n| 5 | 4.89 km × 4.89 km |\n| 6 | 1.22 km × 0.61 km |\n| 7 | 153 m × 153 m |\n| 8 | 38.2 m × 19.1 m |\n| 9 | 4.77 m × 4.77 m |\n\n**Choosing a precision.** Pick the longest geohash whose cell is at least as large as the search radius, so the 3 × 3 block of cells around the user covers the whole circle: radius ≤ 0.5 km → length 6; up to ~4 km → length 5; up to ~19 km → length 4. Store several precisions per place (or just the longest and use prefixes).\n\n**The edge problem.** Two places 20 m apart can sit on either side of a cell boundary and share **no prefix at all** — at the prime meridian or the equator, the very first bit differs. So \"same prefix\" is not \"nearby\". The fix is always the same: search the user's cell **and its 8 neighbours**, then filter candidates by **exact distance** (haversine). A cell match is only a cheap pre-filter.\n\n**Not enough results?** Drop one character (each step makes the cell ~32× larger in area) and search again — or expand ring by ring. **Too many?** In dense areas a 1 km radius may contain 5,000 places; rank, cap and paginate rather than returning them all.\n\nGeohash's weakness is that its cells are fixed: the same precision is far too coarse in central Tokyo and wastefully fine in the Sahara. That motivates adaptive structures."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  Q[\"Query: lat, lng, radius\"] --> P[\"Pick cell precision<br/>cell size ≥ radius\"]\n  P --> C[\"User's cell + 8 neighbours\"]\n  C --> F[\"Fetch place ids per cell<br/>cache, then index\"]\n  F --> X[\"Exact haversine distance<br/>drop points outside radius\"]\n  X --> E{\"Enough results?\"}\n  E -->|\"no\"| W[\"Coarser precision<br/>or next ring of cells\"]\n  W --> C\n  E -->|\"yes\"| R[\"Rank, cap, paginate\"]",
+      "caption": "The search loop shared by geohash, S2 and H3: a cheap cell lookup produces candidates, an exact distance check removes false positives, and the radius widens only when there are too few results."
+    },
+    {
+      "type": "code_example",
+      "language": "typescript",
+      "label": "Geohash encode, neighbours and distance filter",
+      "code": "const BASE32 = '0123456789bcdefghjkmnpqrstuvwxyz';         // geohash alphabet (no a, i, l, o)\n\n// Encode: alternately halve the longitude and latitude ranges; each halving is one bit\nfunction encode(lat: number, lng: number, precision: number): string {\n  let latR = [-90, 90], lngR = [-180, 180], hash = '', bits = 0, ch = 0, evenBit = true;\n  while (hash.length < precision) {\n    const r = evenBit ? lngR : latR, v = evenBit ? lng : lat;\n    const mid = (r[0] + r[1]) / 2;\n    ch <<= 1;\n    if (v >= mid) { ch |= 1; r[0] = mid; } else r[1] = mid;\n    evenBit = !evenBit;\n    if (++bits === 5) { hash += BASE32[ch]; bits = 0; ch = 0; } // 5 bits per character\n  }\n  return hash;\n}\n\n// Decode to the cell's bounding box\nfunction bounds(hash: string) {\n  let latR = [-90, 90], lngR = [-180, 180], evenBit = true;\n  for (const c of hash) {\n    const n = BASE32.indexOf(c);\n    for (let b = 4; b >= 0; b--) {\n      const r = evenBit ? lngR : latR, mid = (r[0] + r[1]) / 2;\n      if ((n >> b) & 1) r[0] = mid; else r[1] = mid;\n      evenBit = !evenBit;\n    }\n  }\n  return { latR, lngR };\n}\n\n// The 8 neighbours: step one cell width/height from the centre and re-encode\nfunction neighbours(hash: string): string[] {\n  const { latR, lngR } = bounds(hash);\n  const dLat = latR[1] - latR[0], dLng = lngR[1] - lngR[0];\n  const cLat = (latR[0] + latR[1]) / 2, cLng = (lngR[0] + lngR[1]) / 2;\n  const out: string[] = [];\n  for (const dy of [1, 0, -1]) for (const dx of [-1, 0, 1]) {\n    if (!dx && !dy) continue;\n    const lat = cLat + dy * dLat;\n    if (lat > 90 || lat < -90) continue;                     // no neighbour past the poles\n    const lng = ((cLng + dx * dLng + 540) % 360) - 180;      // wrap around the antimeridian\n    out.push(encode(lat, lng, hash.length));\n  }\n  return out;\n}\n\n// Great-circle distance in metres (haversine)\nfunction haversine(lat1: number, lng1: number, lat2: number, lng2: number): number {\n  const R = 6_371_000, rad = Math.PI / 180;\n  const a = Math.sin(((lat2 - lat1) * rad) / 2) ** 2 +\n    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(((lng2 - lng1) * rad) / 2) ** 2;\n  return 2 * R * Math.asin(Math.sqrt(a));\n}\n\nconsole.log(encode(57.64911, 10.40744, 11));                 // u4pruydqqvj (well-known test vector)\n\n// Edge problem: two cafés ~20 m apart on either side of the prime meridian\nconst a = { lat: 51.4779, lng: -0.0001 }, b = { lat: 51.4779, lng: 0.0002 };\nconsole.log(encode(a.lat, a.lng, 6), encode(b.lat, b.lng, 6),\n  Math.round(haversine(a.lat, a.lng, b.lat, b.lng)) + ' m');  // gcpuzg u10hb5 21 m\n\n// Search: query cell + 8 neighbours, then filter by exact distance\nconst me = encode(a.lat, a.lng, 6);\nconst cells = [me, ...neighbours(me)];\nconsole.log(cells.includes(encode(b.lat, b.lng, 6)));        // true: neighbours fix the edge case",
+      "explanation": "Runs with Node 23+ (`node geohash.ts`). The encoder reproduces the standard test vector `u4pruydqqvj`. The demo puts two points 21 m apart on either side of the Greenwich meridian: their 6-character geohashes (`gcpuzg` and `u10hb5`) share not even the first character, so a prefix search alone would never find one from the other. Including the 8 neighbouring cells finds it; the haversine check then removes candidates in the corners of the 3 × 3 block that are outside the real radius."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 2 — Quadtree: Cells That Adapt to Density",
+      "content": "A **quadtree** recursively splits a square region into four children whenever it holds more than some capacity (say 100 places). Dense downtown areas end up as many tiny leaves; oceans stay as one huge leaf. A radius query walks down the tree, visiting only the nodes whose box intersects the search circle, then filters points by exact distance. A **k-nearest** query (\"the 20 closest, however far\") is natural too: explore nodes in order of their distance to the user with a priority queue.\n\n**Sizing it** (a classic follow-up): 200M places ÷ 100 per leaf ≈ 2M leaves, plus ~0.7M internal nodes. At ~64 bytes per node and 8 bytes per place id, that is roughly 0.2 GB of nodes plus 1.6 GB of ids ≈ **2 GB of RAM** — easily held on every search server.\n\n**Operational trade-offs:**\n- The tree lives **in memory** and is rebuilt from the database at startup, which can take minutes for 200M points. Deploy with rolling restarts and keep enough replicas serving while others warm up.\n- Incremental updates (insert, delete, move) need locking or copy-on-write. For places that change rarely, rebuilding nightly and swapping the whole tree atomically is simpler.\n- A quadtree is a great fit for places. It is a poor fit for 2M drivers each moving every 4 seconds — 500k structural updates per second on a shared tree — which is why driver tracking uses fixed cells (geohash, S2, H3) instead.\n\n**Geohash vs quadtree in one line:** geohash is *stateless* (any server computes the key, it lives in any database index) but has fixed cell sizes; a quadtree *adapts* to density but is an in-memory structure you have to build, replicate and update."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 3 — S2 and H3: Production Cell Systems",
+      "content": "**S2 (Google).** Projects the sphere onto the six faces of a cube and orders each face with a **Hilbert curve**, which preserves locality better than geohash's Z-order curve (fewer big jumps between consecutive cells). Cells form a 31-level hierarchy (levels 0–30; a level-30 cell is about a square centimetre), each identified by a 64-bit integer, so a cell and all its descendants are a **contiguous integer range** — perfect for a B-tree or key-value store. S2 can compute a **region covering**: the small set of cells, mixed across levels, that covers an arbitrary circle or polygon, which beats \"3 × 3 cells at one precision\". Google Maps uses it, and MongoDB's `2dsphere` index is built on S2.\n\n**H3 (Uber, open source since 2018).** Tiles the globe with **hexagons** at 16 resolutions (0–15); for example resolution 7 cells average ~5.2 km², resolution 8 ~0.74 km² and resolution 9 ~0.1 km². A hexagon's six neighbours are all the **same distance** from its centre (a square grid has 4 edge neighbours and 4 farther corner neighbours), which makes \"rings\" of cells (`gridDisk(cell, k)`, called `kRing` in H3 v3) a good approximation of a circle and makes hexagons ideal for **aggregation** — demand and supply per cell, surge pricing, heat maps. Two caveats: hexagons cannot perfectly nest, so a child cell is only approximately inside its parent; and each resolution contains exactly 12 pentagons, which code must handle.\n\n| | Geohash | Quadtree | S2 | H3 |\n|---|---|---|---|---|\n| Cell shape | Rectangle | Square, adaptive | Quadrilateral on a cube face | Hexagon |\n| Key | Base-32 string | Tree path / in memory | 64-bit int | 64-bit int |\n| Adapts to density | No | Yes | Via mixed-level coverings | No |\n| Best for | Simple DB-indexed search | In-memory place search | Region coverings, precise hierarchy | Aggregation, rings, ride-hailing |\n\nIn an interview, geohash is the easiest to explain on a whiteboard. Mention S2/H3 as what large companies use in production and why."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 4 — Off-the-Shelf: PostGIS, Redis GEO, Elasticsearch",
+      "content": "You rarely implement any of this yourself. Know what to reach for:\n\n**PostGIS** (PostgreSQL extension). Store a `geography(Point, 4326)` column, index it with **GiST** (an R-tree-like index), and query with `ST_DWithin(location, point, metres)`, which uses the index. The `<->` operator gives index-assisted **k-nearest-neighbour** ordering. With 200M rows, read replicas handle the search QPS; the primary handles the trickle of place updates. For many companies this is the entire answer for the places side.\n\n**Redis GEO.** `GEOADD` stores each member in a **sorted set** whose score is a 52-bit geohash; `GEOSEARCH` (Redis 6.2+, replacing the deprecated `GEORADIUS`) finds members by radius or box and can sort by distance. Updating a driver is just `GEOADD` with the same member — it moves. Members do not expire individually, so keep a second sorted set of last-seen timestamps and sweep stale drivers:\n\n```bash\n# Places, one key per city (lng first, then lat)\nGEOADD places:hcmc 106.6980 10.7725 place:1001 106.7009 10.7769 place:1002\nGEOSEARCH places:hcmc FROMLONLAT 106.6990 10.7740 BYRADIUS 1 km ASC COUNT 20 WITHDIST\n\n# Drivers: same member = move; track liveness separately\nGEOADD drivers:hcmc:available 106.6950 10.7800 driver:77\nZADD   drivers:hcmc:last_seen 1795400000 driver:77\n# sweeper: drivers silent for 30 s leave the available set\nZRANGE drivers:hcmc:last_seen -inf 1795399970 BYSCORE   # then ZREM from both sets\n```\n\n**Elasticsearch / OpenSearch.** `geo_point` fields with `geo_distance` queries, combined with full-text search, filters and ranking in one query — a good fit when \"nearby\" is one clause in a richer search (\"vegan ramen near me, open now, 4+ stars\").\n\nChoosing: PostGIS for a relational source of truth with spatial queries; Redis GEO for fast-changing, in-memory positions; Elasticsearch when geo is part of a search-relevance problem."
+    },
+    {
+      "type": "code_example",
+      "language": "sql",
+      "label": "PostGIS radius and k-nearest queries",
+      "code": "CREATE EXTENSION IF NOT EXISTS postgis;\n\nCREATE TABLE places (\n  id        bigint PRIMARY KEY,\n  name      text   NOT NULL,\n  category  text   NOT NULL,\n  rating    numeric(2,1),\n  location  geography(Point, 4326) NOT NULL   -- WGS84 lng/lat; distances in metres\n);\nCREATE INDEX places_location_gix ON places USING GIST (location);\n\n-- Radius search: cafés within 1 km of the user, nearest first\nSELECT id, name, rating,\n       round(ST_Distance(location, me.pt)) AS distance_m\n  FROM places,\n       (SELECT ST_SetSRID(ST_MakePoint(106.6990, 10.7740), 4326)::geography AS pt) AS me\n WHERE category = 'cafe'\n   AND ST_DWithin(location, me.pt, 1000)       -- index-assisted pre-filter + exact check\n ORDER BY distance_m\n LIMIT 20;\n\n-- k-nearest without a radius: the <-> operator walks the GiST index in distance order\nSELECT id, name\n  FROM places\n ORDER BY location <-> ST_SetSRID(ST_MakePoint(106.6990, 10.7740), 4326)::geography\n LIMIT 10;",
+      "explanation": "`ST_MakePoint` takes **longitude first**, then latitude — the most common bug in geo code. Casting to `geography` makes distances spherical and in metres; with plain `geometry` in SRID 4326 the units would be degrees. `ST_DWithin` is the right radius predicate because it can use the GiST index; writing `WHERE ST_Distance(...) < 1000` instead computes the distance for every row. The `<->` form answers \"nearest N\" when you do not know a sensible radius (rural areas). Pair a category filter with the spatial index carefully: if most places are cafés, the spatial index alone is selective enough; if cafés are rare, a partial index per popular category can help."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 5 — The Driver Location Pipeline (Write-Heavy)",
+      "content": "500k updates per second changes every decision:\n- **Never write each ping to the relational database.** A row update per ping would be hundreds of thousands of transactional writes per second for data that is stale four seconds later. Current positions live **in memory**; history goes to an **append-only log**.\n- **Persistent connections.** Drivers keep a WebSocket, gRPC stream or MQTT connection to a stateless location gateway; this avoids a TLS handshake per update and lets the server push ride offers on the same channel.\n- **Kafka as the backbone**, partitioned by `driver_id` (so each driver's updates stay ordered). Consumers: the location service (updates Redis), ETA and traffic models, surge pricing (aggregates supply per H3 cell), trip recording, fraud detection, and cold storage.\n- **Shard the live store by geography** — by city, or by a coarse H3/S2 cell for big cities — so a radius query touches one shard. Drivers near a shard boundary are written to both (or the query fans out to adjacent shards); keep boundaries out of dense centres where possible.\n- **Order and staleness**: phones send out-of-order or delayed points; keep the update only if its `seq`/timestamp is newer, and treat a driver as unavailable when `last_seen` is older than ~30 s.\n- **Adaptive update rate**: less often when the driver is parked or offline-for-rides, more often during a trip; this saves battery, data and a large fraction of the write load.\n- **Map matching and smoothing** (snapping GPS noise to roads) runs on the stream, not on the hot path of every update.\n\nIf one in-memory shard dies, rebuild it within seconds: drivers send fresh positions every few seconds anyway, so the live store is **soft state** — a small, deliberate durability trade-off."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  A[\"Driver app<br/>update every 4 s\"] --> G[\"Location gateway<br/>persistent connections\"]\n  G --> K[(\"Kafka topic<br/>partitioned by driver_id\")]\n  K --> L[\"Location service\"]\n  L --> R[(\"Redis shard for the city<br/>available geo set + last_seen\")]\n  K --> E[\"ETA and traffic models\"]\n  K --> S[\"Surge pricing<br/>supply per H3 cell\"]\n  K --> C[(\"Cold storage<br/>trip history\")]\n  SW[\"Stale-driver sweeper<br/>last_seen older than 30 s\"] --> R",
+      "caption": "The write path for driver locations. Every update is logged once and fanned out to consumers; only the location service touches the live geo store, and it only moves the driver within the right city shard."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep Dive 6 — Matching and Caching",
+      "content": "**Matching steps:**\n1. Search the pickup's neighbourhood for available drivers — an H3 ring or a Redis `GEOSEARCH` — starting small (e.g. 1 km) and expanding until there are enough candidates.\n2. **Rank by ETA**, not straight-line distance: a driver 300 m away on the other side of a river or a one-way system may be 10 minutes out. Call the routing/ETA service for the top N candidates.\n3. **Reserve atomically**: the same driver may be the best candidate for several rides at once. Claim the driver with a compare-and-set (Redis `SET driver:77:lock ride:123 NX PX 15000`, or a conditional update of the driver's status in the database) before sending the offer.\n4. **Offer with a timeout** (around 10–15 s). On accept, commit the assignment in the rides DB — the durable record of \"one driver, one ride\" — and remove the driver from the available set. On decline or timeout, release the reservation (only if it still holds your ride id) and try the next candidate.\n5. At very high density, **batch matching** — collect requests for a second or two and solve an assignment problem across all riders and drivers in an area — gives better global outcomes than greedy one-by-one matching.\n\n**Caching for places:**\n- Cache **cell → place ids** (e.g. `geohash6 → [ids]`): all users in the same cell share the entry, so the hit rate is high even though every user's exact location is unique. Do *not* cache by raw `(lat, lng, radius)` — nearly every key would be unique.\n- Cache **place details** separately by id, so a place edit invalidates one key, not every cell.\n- Long TTLs are fine because places change slowly; precompute hot cells for big cities.\n\n**Caching for drivers** is the opposite: there is nothing to cache, because the data is only valid for seconds. The in-memory store is the cache and the source of truth for current position."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant R as Rider app\n  participant M as Matching service\n  participant G as Redis geo shard\n  participant E as ETA service\n  participant D as Driver app\n  R->>M: request ride at pickup\n  M->>G: GEOSEARCH available drivers within 1 km\n  G-->>M: 12 candidates\n  M->>E: road ETA for top candidates\n  E-->>M: ranked list\n  M->>G: SET lock for driver 77 NX PX 15000\n  G-->>M: OK, reserved\n  M->>D: offer ride, 10 s to accept\n  D-->>M: accept\n  M->>M: commit assignment in rides DB\n  M-->>R: driver 77 assigned, ETA 4 min",
+      "caption": "Matching one ride. The reservation is what guarantees a driver is never offered to two riders at once; the durable assignment is written only after the driver accepts."
+    },
+    {
+      "type": "code_concept",
+      "language": "typescript",
+      "label": "Matching with an atomic reservation (concept)",
+      "code": "// Expanding search → ETA ranking → atomic reservation → offer with timeout\nasync function matchRide(ride: Ride): Promise<Driver | null> {\n  for (const radiusKm of [1, 2, 4, 8]) {\n    const nearby = await geo.searchAvailable(ride.city, ride.pickup, radiusKm, 30); // GEOSEARCH\n    if (nearby.length === 0) continue;\n    const ranked = await eta.rank(ride.pickup, nearby);    // road-network ETA, not straight line\n\n    for (const driver of ranked.slice(0, 5)) {\n      // Only one ride may hold a driver: SET key value NX PX 15000\n      const reserved = await kv.setIfAbsent(`driver:${driver.id}:lock`, ride.id, 15_000);\n      if (!reserved) continue;                             // someone else is offering this driver\n\n      const accepted = await offers.send(driver.id, ride, 10_000);\n      if (accepted) {\n        await ridesDb.assign(ride.id, driver.id);          // durable: unique active ride per driver\n        await geo.markBusy(ride.city, driver.id);\n        return driver;\n      }\n      await kv.deleteIfValue(`driver:${driver.id}:lock`, ride.id); // release only our own lock\n    }\n  }\n  return null;                                             // no driver: tell the rider, retry later\n}",
+      "explanation": "The loop widens the search only when the small radius is empty, ranks by real travel time, and never sends the same driver two offers at once because the reservation is a single atomic `SET … NX` with an expiry (the expiry frees the driver if the matcher crashes mid-offer). Releasing with \"delete only if the value is still my ride id\" (a small Lua script in Redis) prevents one matcher from deleting another's newer reservation. The rides DB still enforces the invariant durably, for example with a unique index on the driver's active ride. `geo`, `kv`, `eta`, `offers` and `ridesDb` stand for thin wrappers over Redis, the ETA service, the push channel and the database."
+    },
+    {
+      "type": "explanation",
+      "title": "Step 7 — Bottlenecks, Failure Modes and Common Mistakes",
+      "content": "- **Hot spots**: a stadium emptying or New Year's Eve puts tens of thousands of riders and drivers into a few cells. Shard big cities by finer cells, rate-limit nearby-car refreshes, and degrade gracefully (show approximate car positions).\n- **Shard boundaries**: a radius query near the edge of a city shard must include the neighbouring shard. Keep shard boundaries in low-density areas and fan out when the search circle crosses one.\n- **Dense vs sparse areas**: fixed precision returns thousands of results downtown and none in the countryside — use adaptive expansion, caps and k-nearest queries.\n- **Stale or spoofed locations**: expire silent drivers, reject impossible jumps (a driver moving at 900 km/h), and verify on-trip positions server-side.\n- **Index rebuilds** for places: build the new index offline and swap atomically; never serve a half-built index.\n- **Privacy**: precise location history is sensitive personal data. Limit retention, restrict access, round coordinates for analytics, and never expose exact driver or user positions beyond what the product needs.\n\n**Common mistakes to avoid:**\n- Two separate B-tree indexes on latitude and longitude and calling it a spatial index.\n- Treating a shared geohash prefix as \"nearby\" and forgetting the 8 neighbours plus an exact distance filter.\n- Swapping latitude and longitude (`ST_MakePoint` and Redis take **longitude first**).\n- Sharding a 6 GB places index that should simply be replicated.\n- Writing every driver ping to the relational DB.\n- Ranking drivers by straight-line distance and assigning one driver to two rides because there is no atomic reservation.\n- Caching search results by exact coordinates (near-zero hit rate) instead of by cell."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "**Typical prompts:** \"Design Yelp / nearby restaurants.\" \"Design the 'find nearby drivers' part of Uber or Grab.\" \"Design a location-based service like Tinder's distance filter or Find My Friends.\" Follow-ups: \"How do you index locations?\", \"What if a user is on a cell boundary?\", \"How do you handle 500k location updates per second?\", \"How do you avoid assigning a driver twice?\", \"Geohash or quadtree?\"\n\n**What a mid-level answer says:** store latitude and longitude, use geohash to find nearby places, cache popular searches, use Redis for driver locations, match the nearest driver.\n\n**What a senior answer adds:**\n- Splits the problem by workload: **read-heavy static places** (replicate a ~6 GB index, cache by cell) vs **write-heavy ephemeral drivers** (in-memory sharded store + log, soft state).\n- Explains why a B-tree on lat/lng fails, how geohash turns 2-D into a prefix range, the **precision table**, the **edge problem** and the 8-neighbour + exact-distance fix.\n- Compares geohash, quadtree, S2 and H3 with honest trade-offs (stateless vs adaptive, coverings, hexagon rings for aggregation).\n- Knows the tools: PostGIS `ST_DWithin` + GiST, Redis `GEOSEARCH`, Elasticsearch `geo_distance` — and longitude-first.\n- Treats matching as a concurrency problem: ETA ranking, **atomic reservation** with expiry, durable assignment, batch matching at high density.\n\n**Sample sound bite:** \"The places index is only a few gigabytes, so I'd replicate it in memory rather than shard it. Drivers are the opposite: half a million writes a second of data that's stale in four seconds, so they go into an in-memory geo store sharded by city with a Kafka log behind it, and matching reserves a driver atomically before it makes an offer.\""
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "content": "**\"Same prefix\" is not \"nearby\", and \"nearby\" is not \"close by road\".** Geohash and quadtree cells are only a candidate filter: always include neighbouring cells and finish with an exact distance check. For ride-hailing, even exact straight-line distance is only a pre-filter — the ranking that matters is the ETA on the road network."
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "content": "**Numbers to have ready:** geohash length 5 ≈ 4.9 km, 6 ≈ 1.2 × 0.6 km, 7 ≈ 153 m, 8 ≈ 38 × 19 m; each extra character ≈ 32× smaller area. H3 has 16 resolutions (res 7 ≈ 5.2 km², res 9 ≈ 0.1 km²); S2 has 31 levels with 64-bit cell ids. 200M places × 32 B ≈ 6.4 GB index; 2M drivers / 4 s ≈ 500k updates/s. Redis `GEOSEARCH` since 6.2; PostGIS `ST_DWithin` + GiST; longitude first."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**2-D needs a spatial index**: separate B-trees on latitude and longitude scan two huge strips; map space to cell keys (geohash/S2/H3) or use a spatial tree (quadtree, R-tree/GiST).",
+        "**Geohash** interleaves longitude/latitude bits into base-32; a longer shared prefix = a smaller shared cell. Length 6 ≈ 1.2 × 0.6 km, 5 ≈ 4.9 km, 7 ≈ 153 m.",
+        "**Edge problem**: neighbours across a boundary may share no prefix — always search the cell plus its 8 neighbours, then filter by exact (haversine) distance.",
+        "**Quadtree** adapts to density (split at ~100 points); ~2 GB for 200M places in RAM; great for static places, poor for constantly moving drivers.",
+        "**S2** (cube + Hilbert curve, 31 levels, 64-bit ids, region coverings) and **H3** (hexagons, 16 resolutions, equidistant neighbours, great for aggregation) are the production choices.",
+        "**Places are read-heavy and nearly static**: replicate a few-GB index, cache by cell (not by exact coordinates), accept delayed updates.",
+        "**Drivers are write-heavy and ephemeral**: ~500k updates/s go to an in-memory geo store sharded by city plus a Kafka log — never one DB row update per ping.",
+        "**Matching**: expanding search → rank by road ETA → **atomic reservation with expiry** → offer with timeout → durable assignment; batch matching at high density.",
+        "**Tools**: PostGIS `geography` + GiST + `ST_DWithin` / `<->`; Redis `GEOADD`/`GEOSEARCH` (6.2+) with a last-seen sweeper; Elasticsearch `geo_distance` when geo is one search clause.",
+        "**Always longitude first** in PostGIS and Redis, and treat location history as sensitive data with limited retention."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Why is a pair of ordinary B-tree indexes on `lat` and `lng` a poor way to answer \"places within 1 km\"?",
+      "type": "mcq",
+      "options": [
+        "B-trees cannot store floating-point numbers",
+        "B-trees only support equality lookups",
+        "Each index alone matches a long strip across the whole map, so the database scans far more rows than the small square you need",
+        "Latitude and longitude must be stored in the same column to be indexed"
+      ],
+      "correct": 2,
+      "explanation": "A one-dimensional index on latitude finds a band around the planet, and one on longitude finds another; the database must read one huge strip (or intersect two) to find the small area. Spatial indexes (geohash prefixes, R-tree/GiST, quadtrees) make the area itself the indexed unit."
+    },
+    {
+      "id": "q2",
+      "question": "You search with 6-character geohashes (cells about 1.2 km × 0.6 km). Why must the query include the 8 neighbouring cells?",
+      "type": "mcq",
+      "options": [
+        "A nearby place can sit just across a cell boundary and share little or no geohash prefix with the user",
+        "Geohash cells overlap, so each place is stored in several cells",
+        "The user's own cell never contains any places",
+        "Redis requires at least nine keys per query"
+      ],
+      "correct": 0,
+      "explanation": "Geohash cells are disjoint, and two points metres apart on either side of a boundary can have completely different hashes (at the prime meridian even the first character differs). Searching the 3 × 3 block guarantees coverage for a radius up to the cell size; an exact distance filter then removes points outside the radius."
+    },
+    {
+      "id": "q3",
+      "question": "Each additional geohash character makes a cell roughly how much smaller in area?",
+      "type": "mcq",
+      "options": [
+        "2×",
+        "4×",
+        "8×",
+        "32×"
+      ],
+      "correct": 3,
+      "explanation": "Each character encodes 5 bits, and each bit halves the cell in one dimension, so one character divides the area by 2^5 = 32. That is why going from length 6 (~1.2 km × 0.6 km) to length 7 (~153 m × 153 m) is such a big jump."
+    },
+    {
+      "id": "q4",
+      "question": "The geo index for 200M places needs about 32 bytes per place. What does this imply for the design?",
+      "type": "mcq",
+      "options": [
+        "The index must be sharded across at least 100 machines",
+        "The ~6.4 GB index fits in one machine's RAM, so replicate it for read throughput instead of sharding it",
+        "The index must live on disk, because it is too big for memory",
+        "It shows the places service is write-heavy"
+      ],
+      "correct": 1,
+      "explanation": "200M × 32 B ≈ 6.4 GB, which fits comfortably in memory. The bottleneck is read QPS and availability, which replication solves; sharding would add cross-shard queries for no benefit. Estimating this before designing is a strong signal in interviews."
+    },
+    {
+      "id": "q5",
+      "question": "Why is a quadtree a weaker fit for tracking 2 million moving drivers than for indexing restaurants?",
+      "type": "mcq",
+      "options": [
+        "Quadtrees cannot answer k-nearest queries",
+        "Quadtrees only work for rectangular countries",
+        "Drivers move every few seconds, so the shared in-memory tree would need hundreds of thousands of structural updates per second, while restaurants rarely move",
+        "Quadtrees use more memory per point than geohash strings"
+      ],
+      "correct": 2,
+      "explanation": "Quadtrees shine for mostly static points: build once, query fast, adapt to density. With 500k position updates per second, every update is a delete and an insert in a shared tree, with locking and rebalancing. Fixed cell systems (geohash, S2, H3) let each update be an independent key change."
+    },
+    {
+      "id": "q6",
+      "question": "What is a key reason ride-hailing systems like Uber favour H3 hexagons for aggregation tasks such as surge pricing?",
+      "type": "mcq",
+      "options": [
+        "Hexagons nest perfectly inside their parents at every resolution",
+        "H3 cell ids are human-readable strings",
+        "H3 has no pentagons",
+        "All six neighbours of a hexagon are the same distance from its centre, so rings of cells approximate circles and neighbour analysis is uniform"
+      ],
+      "correct": 3,
+      "explanation": "In a square grid, edge neighbours are closer than corner neighbours; hexagons have six equidistant neighbours, which makes k-rings and smoothing over neighbouring cells well behaved. H3 hexagons do not nest perfectly (children are only approximately inside parents), each resolution has 12 pentagons, and ids are 64-bit integers."
+    },
+    {
+      "id": "q7",
+      "question": "In PostGIS, which query shape correctly finds places within 1,000 metres using the spatial index?",
+      "type": "mcq",
+      "options": [
+        "`WHERE ST_Distance(location, pt) < 1000` on a `geometry` column in SRID 4326",
+        "`WHERE ST_DWithin(location, pt, 1000)` on a `geography` column with a GiST index",
+        "`WHERE lat BETWEEN ... AND lng BETWEEN ...` with B-tree indexes",
+        "`ORDER BY ST_Distance(location, pt)` with no `WHERE` clause or `LIMIT`"
+      ],
+      "correct": 1,
+      "explanation": "`ST_DWithin` is index-aware, and on `geography` the distance is in metres. `ST_Distance(...) < 1000` cannot use the index (it computes distance for every row), and on `geometry` in SRID 4326 the units would be degrees, not metres. Sorting the whole table by distance with no limit scans everything."
+    },
+    {
+      "id": "q8",
+      "question": "2M online drivers each send a location every 4 seconds. Where should those updates go?",
+      "type": "mcq",
+      "options": [
+        "An in-memory geo store sharded by city for current positions, plus an append-only log such as Kafka for history and downstream consumers",
+        "One `UPDATE drivers SET lat, lng` per ping on the primary relational database",
+        "A CDN cache keyed by driver id",
+        "An S3 object per update, listed by the matching service"
+      ],
+      "correct": 0,
+      "explanation": "2M ÷ 4 s = 500k updates/s of data that is stale within seconds. Transactional row updates at that rate are wasteful and fragile. The live store is soft state in memory (rebuilt from fresh pings after a failure), and the log provides ordered, durable history for ETA models, pricing and audits."
+    },
+    {
+      "id": "q9",
+      "question": "Two matching workers both pick driver 77 as the best candidate for different riders. What prevents a double assignment?",
+      "type": "mcq",
+      "options": [
+        "Ranking drivers by ETA instead of distance",
+        "Using a smaller geohash precision",
+        "An atomic reservation, such as `SET driver:77:lock <ride> NX PX 15000`, before the offer, plus a durable uniqueness check when the assignment is committed",
+        "Sending the offer to the driver twice and letting the driver choose"
+      ],
+      "correct": 2,
+      "explanation": "Only an atomic compare-and-set lets exactly one worker hold the driver while the offer is outstanding; the expiry frees the driver if that worker crashes. The rides database enforces the invariant durably (for example a unique active ride per driver). Ranking and precision do not address concurrency."
+    },
+    {
+      "id": "q10",
+      "question": "Why is caching place search results keyed by the exact `(lat, lng, radius)` of each request a poor idea?",
+      "type": "mcq",
+      "options": [
+        "Redis cannot store floating-point keys",
+        "Almost every user's coordinates differ, so nearly every key is unique and the hit rate is close to zero; keying by cell lets nearby users share entries",
+        "Place data changes every few seconds, so caches are always stale",
+        "Cached results cannot be filtered by distance afterwards"
+      ],
+      "correct": 1,
+      "explanation": "GPS coordinates are effectively unique per request. Caching candidate place ids per cell (e.g. per geohash6) lets every user in that cell share one entry, after which each request applies its own exact distance filter. Places change slowly, so long TTLs are fine."
+    }
+  ]
+}

@@ -1,0 +1,278 @@
+{
+  "id": "phase23_rails-performance-caching-scaling",
+  "title": "Rails Performance, Caching & Scaling",
+  "phase": 23,
+  "week": 66,
+  "icon": "code",
+  "tagline": "Measure first, then size Puma and the connection pool, cache at the right layer, add replicas and shards only when you must, and keep Ruby's memory in check.",
+  "readTime": "~27 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "\"Rails doesn't scale\" is an interview cliché, and a wrong one: Shopify, GitHub and 37signals serve enormous traffic on Rails. What *is* true is that a Rails app hits predictable walls in a predictable order. Slow queries and N+1s come first. Then too few Puma processes for the traffic, then a database connection limit, then memory growth, and only much later the need for replicas and shards. A senior engineer finds out which wall they're at **before** changing anything.\n\nThis chapter is the Rails-practice companion to the Scalability and Caching & CDN chapters (phase 8). Those cover cache strategies, eviction and CDNs in general. Here you'll learn the Rails tools:\n- **Finding the bottleneck**: APM traces, request queue time, `rack-mini-profiler`, flamegraphs, the Rails log line\n- **Puma** workers × threads, the GVL, Little's Law, and connection-pool math\n- **YJIT**, on by default for Rails 7.2+ on Ruby 3.3+\n- **Caching layers**: HTTP caching with ETags, fragment and Russian-doll caching, `Rails.cache.fetch`, and choosing Solid Cache, Redis or Memcached\n- **Cache stampedes** and `race_condition_ttl`\n- **Read replicas** with automatic role switching, and Rails' **horizontal sharding** API\n- **Memory**: jemalloc, `MALLOC_ARENA_MAX`, copy-on-write\n- A brief look at deploying with **Kamal** and **Thruster**\n\nN+1 queries and query optimization have their own chapter (ActiveRecord Querying & N+1). Here we only link to them."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  B[\"Browser cache<br/>304 via ETag\"] --> CDN[\"CDN / edge<br/>Cache-Control: public\"]\n  CDN --> T[\"Thruster / load balancer\"]\n  T --> P[\"Puma: workers x threads\"]\n  P --> FC[\"Fragment cache<br/>Russian-doll views\"]\n  FC --> LL[\"Rails.cache.fetch<br/>low-level values\"]\n  LL --> QC[\"Per-request SQL query cache\"]\n  QC --> R[(\"Read replica\")]\n  QC --> W[(\"Primary\")]",
+      "caption": "The layers a Rails response can be served from, cheapest first. Every layer that answers stops the request from reaching the slower layers below it. The database is the last stop, and writes always go to the primary."
+    },
+    {
+      "type": "analogy",
+      "title": "The Pharmacy Line",
+      "content": "A pharmacy has a long queue. The manager's instinct is to hire more cashiers. But if the real delay is the one pharmacist counting pills, eight cashiers just make a longer line at the back counter. A good manager stands and watches first. Where do people wait? How long does each step take? Which prescriptions are the same every day and could be pre-packed?\n\nRails performance works the same way. **Cashiers** are Puma threads and processes. The **pharmacist** is usually the database. **Pre-packed prescriptions** are caches. **Watching the line** is your APM and profiler. Adding Puma workers when the database is the bottleneck does what the extra cashiers did: you move the queue somewhere else and add connection pressure."
+    },
+    {
+      "type": "explanation",
+      "title": "Find the Bottleneck Before You Fix Anything",
+      "content": "**1. Look at the Rails log line.** It already splits the time:\n```text\nCompleted 200 OK in 842ms (Views: 96.1ms | ActiveRecord: 701.4ms (184 queries, 61 cached) | GC: 22.0ms)\n```\n184 queries for one page means an N+1 (see the ActiveRecord Querying chapter). 700 ms in AR with 5 queries means a missing index or a bad plan. A big gap between the total and the parts points to Ruby CPU time or external HTTP calls.\n\n**2. Use an APM** (New Relic, Datadog, Scout, AppSignal, Skylight, or OpenTelemetry). Rank endpoints by **total time consumed** (throughput × average), not just the slowest one. A 90 ms endpoint called 2,000 times a minute matters more than a 3 s admin page. Read **p95/p99**, not averages. Check **request queue time**: the load balancer or proxy stamps `X-Request-Start`, and the APM measures how long the request waited before a Puma thread took it. Queue time rising while app time stays flat means you need more capacity, not faster code.\n\n**3. Profile the hot path locally or in staging.**\n- `rack-mini-profiler` shows a speed badge on every page with SQL timings and their call sites. Add `?pp=flamegraph` (with `stackprof`) for a CPU flamegraph, or `?pp=profile-memory` for allocations.\n- `stackprof` and `vernier` are sampling profilers. Vernier (Ruby 3.2+) also shows GVL contention and GC across threads.\n- `memory_profiler` / `derailed_benchmarks` find allocation-heavy code and gems that bloat boot memory.\n- `config.active_record.query_log_tags_enabled = true` adds `/*controller:orders,action:index*/` comments to SQL, so a slow query in `pg_stat_statements` points straight back to the code.\n\n**4. Fix in cost order:** query and index fixes, removing N+1s, less work per request (pagination, `select` of fewer columns), caching, then infrastructure."
+    },
+    {
+      "type": "explanation",
+      "title": "Puma: Workers × Threads and the GVL",
+      "content": "Puma serves requests in **worker processes** (forked from a master) that each run a **thread pool**.\n- **Threads** share memory and let one process overlap requests that are *waiting*: on the DB, Redis, HTTP. Because of the **GVL**, only one thread per process executes Ruby at a time. Ruby releases the GVL during I/O, so a thread waiting on Postgres doesn't block the others.\n- **Workers** give true parallelism, one per CPU core, at the cost of memory. Each worker is a full copy of the app (200–500 MB is typical), partly shared through copy-on-write when the app is preloaded before forking (`preload_app!`, the default in cluster mode).\n\n**Rails 8 defaults:** the generated `config/puma.rb` sets `threads` from `RAILS_MAX_THREADS` with a default of **3**. Rails 7.2 lowered it from 5, because more threads mostly added GVL contention and tail latency. Puma reads the worker count from `WEB_CONCURRENCY`, and `WEB_CONCURRENCY=auto` means one worker per available CPU. The Rails tuning guide adds: an app that spends half its time or less on I/O rarely benefits from more than 3 threads. For the lowest latency, use 1 thread and about 1.3–1.5 processes per core.\n\n**Sizing with Little's Law:** requests in flight = arrival rate × time in system. At 300 req/s and 200 ms average, about **60 requests** are in progress at once. With 3 threads per worker you need at least **20 workers**, so plan around 26 with 30% headroom: for example 7 containers × 4 vCPU × 1 worker per core. Then check the database side: 26 workers × 3 threads = **78 connections** just for web."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  M[\"Puma master<br/>preload_app, forks\"] --> W1[\"Worker 1<br/>3 threads\"]\n  M --> W2[\"Worker 2<br/>3 threads\"]\n  M --> W3[\"Worker N<br/>3 threads\"]\n  W1 --> P1[\"AR pool<br/>max_connections 3\"]\n  W2 --> P2[\"AR pool<br/>max_connections 3\"]\n  W3 --> P3[\"AR pool<br/>max_connections 3\"]\n  P1 --> PB[\"PgBouncer<br/>transaction pooling\"]\n  P2 --> PB\n  P3 --> PB\n  PB --> PG[(\"PostgreSQL<br/>max_connections 100\")]",
+      "caption": "Each Puma worker is its own process with its own Active Record pool, and the pool must be at least the worker's thread count. Total connections = containers × workers × threads, plus Sidekiq. When that approaches Postgres's limit, PgBouncer multiplexes many client connections over fewer server connections."
+    },
+    {
+      "type": "code_concept",
+      "language": "ruby",
+      "label": "config/puma.rb and the pool math",
+      "code": "# config/puma.rb (Rails 8 generated, plus comments) ─────────────\nthreads_count = ENV.fetch(\"RAILS_MAX_THREADS\", 3)\nthreads threads_count, threads_count     # min = max: no thread churn\n\n# Workers: Puma reads WEB_CONCURRENCY itself (e.g. 4, or \"auto\" = CPU count)\n# With workers > 1 the app is preloaded and forked (copy-on-write).\n\nport ENV.fetch(\"PORT\", 3000)\nplugin :tmp_restart\nplugin :solid_queue if ENV[\"SOLID_QUEUE_IN_PUMA\"]  # small apps: jobs inside Puma\n\n# config/database.yml (production) ─────────────────────────────\n#   max_connections: <%= ENV.fetch(\"RAILS_MAX_THREADS\") { 5 } %>  # Rails 8.1 name (was pool:)\n#   # PgBouncer < 1.21 in transaction mode also needs: prepared_statements: false\n\n# The math to say out loud ──────────────────────────────────────\nweb     = 7 * 4 * 3   # containers * workers * threads      = 84\njobs    = 3 * 10      # sidekiq processes * concurrency     = 30\nextra   = 10          # migrations, consoles, cron, metrics\ntotal   = web + jobs + extra                               # = 124\n# 124 > Postgres default max_connections (100), so add PgBouncer\n# or lower threads. Remember a deploy briefly runs old + new fleets.\n\n# Is YJIT on? (Rails 7.2+ enables it automatically on Ruby 3.3+)\nRubyVM::YJIT.enabled?   # => true",
+      "explanation": "The pool is per process, so each Puma worker needs `max_connections` ≥ its thread count, and Sidekiq needs ≥ its concurrency. The fleet total is what the database sees. In an interview, walk through this arithmetic and name PgBouncer when the number gets close to the limit. Prepared statements mostly work in PgBouncer transaction mode from PgBouncer 1.21 on. Older setups disable them."
+    },
+    {
+      "type": "explanation",
+      "title": "YJIT: Free Speed, Small Memory Cost",
+      "content": "**YJIT** is CRuby's JIT compiler, built by Shopify. It compiles hot Ruby methods to machine code as they run. Since **Rails 7.2 on Ruby 3.3+, Rails turns YJIT on automatically**. You can check with `RubyVM::YJIT.enabled?`. Production Rails apps commonly report double-digit percent lower latency. Measure your own p50/p95 before and after.\n\nTrade-offs to mention:\n- It costs extra memory per process: compiled code plus metadata, often tens of MB. If memory is tight, tune `--yjit-exec-mem-size` before turning it off.\n- It speeds up **Ruby CPU time** only. An endpoint that is 90% waiting on SQL won't change much. Fix the query.\n- **Ruby 4.0** (December 2025) ships **ZJIT**, a new method-based JIT meant to succeed YJIT. It is not enabled by default, and the Ruby team advises against production use for now. YJIT remains the production choice."
+    },
+    {
+      "type": "explanation",
+      "title": "HTTP Caching: ETags and Conditional GET",
+      "content": "The cheapest response is the one you never render. Rails speaks HTTP caching natively (headers in depth: Caching & CDN chapter):\n- **`fresh_when(@product)`** sets an `ETag` (from the record's cache key + version) and `Last-Modified` (from `updated_at`). If the browser sends a matching `If-None-Match` / `If-Modified-Since`, Rails returns **304 Not Modified** with no body and **skips rendering the view**.\n- **`stale?(@product)`** is the same check as a condition: `if stale?(@product) ... render ... end`. Use it when you need to do work only on a miss.\n- **`etag { current_user&.id }`** at the controller level mixes the user into every ETag, so one user never gets a 304 for another user's page.\n- **`expires_in 5.minutes, public: true`** sets `Cache-Control` so a **CDN** can serve the response without hitting Rails at all. Only do this for responses that are the same for everyone. Add `stale_while_revalidate:` to serve slightly old content while refreshing.\n- **`http_cache_forever(public: true)`** suits fingerprinted or immutable resources.\n\nNote that `Rack::ETag` (on by default) also adds an ETag to bodies, but only *after* rendering. It saves bandwidth, not server time. `fresh_when` saves both."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Conditional GET and Russian-doll caching",
+      "code": "# app/controllers/products_controller.rb\nclass ProductsController < ApplicationController\n  etag { current_user&.id }                 # per-user ETags\n\n  def show\n    @product = Product.find(params[:id])\n    fresh_when(@product)                    # 304 + no render if unchanged\n  end\n\n  def index\n    @products = Product.includes(:variants).order(:id).limit(50)\n    if stale?(@products)                    # ETag from the relation's cache key\n      render :index\n    end\n  end\nend\n\n# app/models/variant.rb: changing a variant must bust the product\nclass Variant < ApplicationRecord\n  belongs_to :product, touch: true          # updates product.updated_at\nend\n\n# app/views/products/index.html.erb (ERB shown as comments)\n#   <% cache [\"v1\", @products] do %>               <%# outer doll %>\n#     <%= render partial: \"products/product\",\n#                collection: @products, cached: true %>  <%# read_multi %>\n#   <% end %>\n#\n# app/views/products/_product.html.erb\n#   <% cache product do %>                         <%# inner doll %>\n#     <h2><%= product.name %></h2>\n#     <%= render product.variants %>\n#   <% end %>",
+      "explanation": "`fresh_when` returns 304 before any template work, which is the biggest win for read-heavy pages. In the views, each product fragment is keyed on the product's cache key and version **plus a digest of the template**, so editing the ERB busts it automatically. `cached: true` fetches all product fragments in one `read_multi` round trip and renders only the misses. `touch: true` makes a variant change bump `product.updated_at`, which invalidates that product's fragment and, through `@products`'s key, the outer list, while every other product's fragment is reused."
+    },
+    {
+      "type": "explanation",
+      "title": "Fragment and Russian-Doll Caching",
+      "content": "Fragment caching stores rendered HTML for part of a page: `<% cache product do %>`. The key has three parts:\n- **Template digest:** a hash of the template *and its dependencies*, so deploying a changed view invalidates its old fragments without a manual flush.\n- **Cache key:** `products/42`, from `cache_key`.\n- **Cache version:** the `updated_at` timestamp, from `cache_version`. Since Rails 5.2 (**recyclable cache keys**), the version is stored *with* the entry instead of in the key. A new version overwrites the same key rather than leaving old keys around to be evicted.\n\n**Russian-doll caching** nests fragments: a list fragment holds product fragments, which hold variant fragments. When one variant changes, `touch: true` bumps its product, which bumps the list key. Only the outer doll and that one product re-render. Every other inner fragment is a cache hit.\n\n**Pitfalls interviewers like:**\n- **Per-user data inside a shared fragment.** A \"Hi, Duy\" or an admin-only button cached in a public fragment leaks to everyone. Put the user in the key (`cache [current_user, product]`) or render user-specific bits outside the cache.\n- **Touch cascades.** `touch: true` up a deep tree turns one write into many UPDATEs and can cause lock contention on hot parent rows.\n- **Keys that miss a dependency.** If the fragment shows the category name but the key only includes the product, renaming the category won't show up until something else changes.\n- **Caching unloaded relations.** Fragments are fine, but `Rails.cache.fetch(\"x\") { Product.where(...) }` caches a lazy relation, not results. Call `.to_a`, or better, cache IDs or plain data."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  V[\"Variant 7 updated\"] -->|\"touch: true\"| P[\"Product 42<br/>updated_at bumped\"]\n  P -->|\"key products/42 new version\"| PF[\"Product 42 fragment<br/>MISS, re-render\"]\n  P -->|\"max updated_at changes\"| LF[\"List fragment<br/>MISS, re-render\"]\n  LF --> O1[\"Product 41 fragment<br/>HIT\"]\n  LF --> PF\n  LF --> O3[\"Product 43 fragment<br/>HIT\"]",
+      "caption": "Russian-doll invalidation. A change at the bottom bubbles up through touch, so the containing fragments get new versions, but sibling fragments keep their keys and are served from cache. Re-rendering the list costs only one inner render."
+    },
+    {
+      "type": "explanation",
+      "title": "Low-Level Caching and Cache Stampedes",
+      "content": "For expensive values (an API response, an aggregate, a computed recommendation list), use the store directly:\n- `Rails.cache.fetch(key, expires_in: 10.minutes) { compute }` reads, or computes and writes on a miss.\n- **Put versions in keys:** `[\"dashboard_stats\", account.id, account.cache_version]` or a `\"v3\"` prefix when the shape of the cached data changes.\n- Cache **primitives** (hashes, arrays, IDs), not Active Record objects. Marshalled AR objects are large and break when the class changes between deploys.\n- `Rails.cache.fetch_multi(*keys) { |key| ... }` / `read_multi` for many keys in one round trip.\n- Within one request, Rails' **SQL query cache** already dedupes identical SELECTs. Memoize request-scoped values with `@x ||=` or `Current` attributes.\n\n**Cache stampede (thundering herd).** A hot key expires and 500 concurrent requests all miss, all run the 2-second query, and the database falls over (theory: Caching & CDN chapter). Rails' answer is **`race_condition_ttl:`**. When an entry has just expired, the first process to read it pushes the *stale* entry's expiry out by that many seconds and recomputes. Everyone else keeps getting the stale value during that window. This only helps for *expired* entries. An entry that was *evicted* (memory pressure, FIFO) is simply gone. Other defenses: **TTL jitter** so keys created together don't all expire together, a **lock** (`write(lock_key, 1, unless_exist: true, expires_in: 30.seconds)`) so one process recomputes, and **refresh-ahead** from a background job so user traffic never sees a miss."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Rails.cache patterns",
+      "code": "class DashboardStats\n  TTL = 10.minutes\n\n  def self.key(account) = [\"dashboard_stats/v2\", account.id, account.cache_version]\n\n  def self.for(account)\n    Rails.cache.fetch(\n      key(account),\n      expires_in: TTL + rand(0..60).seconds,    # jitter: avoid synchronized expiry\n      race_condition_ttl: 30.seconds            # one recomputes, others get stale\n    ) { compute(account) }\n  end\n\n  # Many keys, one round trip; the block runs only for misses\n  def self.for_many(accounts)\n    by_key = accounts.index_by { |a| key(a) }\n    Rails.cache.fetch_multi(*by_key.keys, expires_in: TTL) { |k| compute(by_key[k]) }\n  end\n\n  # Refresh-ahead: a recurring job rewrites hot keys before they expire\n  def self.refresh!(account)\n    Rails.cache.write(key(account), compute(account), expires_in: TTL)\n  end\n\n  def self.compute(account)\n    {\n      orders_today: account.orders.where(created_at: Time.current.all_day).count,\n      revenue_cents: account.orders.paid.sum(:total_cents),\n      top_product_ids: account.orders.top_product_ids(limit: 5)   # IDs, not records\n    }                                             # plain hash: cheap to serialize\n  end\nend",
+      "explanation": "The key carries a schema version (`v2`), the owner and the owner's `cache_version`, so a data change or a code change both produce a fresh key with no manual deletes. Jitter spreads expiries, `race_condition_ttl` stops the stampede when a hot key expires, and the cached value is a plain hash of numbers and IDs. `fetch_multi` batches misses into one round trip, and `refresh!` (run from a recurring job) rewrites hot keys so users rarely see a miss. `def self.key(account) = [...]` is an endless method definition (Ruby 3.0+)."
+    },
+    {
+      "type": "explanation",
+      "title": "Choosing a Cache Store: Solid Cache, Redis, Memcached",
+      "content": "| Store | How | Strengths | Watch out |\n|---|---|---|---|\n| **Solid Cache** (Rails 8 production default) | Rows in a SQL table, usually a separate `cache` DB. FIFO eviction | Huge caches on cheap SSD (hundreds of GB), durable across restarts, no extra service, optional encryption, Maglev-sharded across DBs | ~1 ms reads vs sub-ms for Redis. Adds DB write load. The generated `config/cache.yml` caps it at `max_size: 256.megabytes`, so raise it for production |\n| **Redis** (`:redis_cache_store`) | In-memory. Set `maxmemory-policy allkeys-lru` (or `lfu`) | Sub-ms, rich data types, also useful for rate limits and locks | Memory is expensive. Use a **separate instance from Sidekiq**, which needs `noeviction` so jobs are never evicted |\n| **Memcached** (`:mem_cache_store`) | In-memory, LRU, multithreaded | Simple, fast, scales by adding nodes (client-side hashing) | No persistence or replication. Values limited to 1 MB by default |\n| **MemoryStore** | Per-process hash | Zero network | Not shared between Puma workers or servers, so each process has its own stale copy. Dev, or tiny per-process caches only |\n\n**Senior framing.** Solid Cache bets that a cache **many times larger** at ~1 ms beats a small in-memory cache at 0.2 ms, because a higher hit rate saves far more time than the per-read latency costs. For hot tiny keys (rate limiting, sessions, locks) Redis is still the tool. Plenty of apps run both."
+    },
+    {
+      "type": "explanation",
+      "title": "Read Replicas and Automatic Role Switching",
+      "content": "Rails (6.0+) supports multiple databases natively. In `database.yml`, define `primary` and `primary_replica` (with `replica: true`, so Rails never runs migrations against it), then:\n```ruby\nclass ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  connects_to database: { writing: :primary, reading: :primary_replica }\nend\n\nActiveRecord::Base.connected_to(role: :reading) { Report.heavy_query }\n```\n**Automatic role switching** (`bin/rails g active_record:multi_db` generates the initializer) adds middleware that sends **GET/HEAD** requests to the replica and everything else to the primary:\n```ruby\nconfig.active_record.database_selector = { delay: 2.seconds }\nconfig.active_record.database_resolver = ActiveRecord::Middleware::DatabaseSelector::Resolver\nconfig.active_record.database_resolver_context = ActiveRecord::Middleware::DatabaseSelector::Resolver::Session\n```\nThe `delay` handles **read-your-own-writes**. After a user writes, the session records the timestamp, and their GETs keep going to the primary for 2 seconds, so they don't load a page from a replica that hasn't caught up. While on the reading role, writes raise `ActiveRecord::ReadOnlyError`.\n\n**Gotchas.** Replication lag can exceed your delay during heavy writes or vacuum, so monitor lag and pick a delay above its p99. A GET that writes (a \"last seen\" timestamp) will fail on the replica, so wrap it in `connected_to(role: :writing)` or move it to a job. Background jobs don't pass through the middleware and use the writer unless you opt in. Replicas scale **reads only**. A write bottleneck needs a different answer."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant U as User\n  participant MW as DatabaseSelector\n  participant P as Primary\n  participant R as Replica\n  U->>MW: POST /comments\n  MW->>P: INSERT comment\n  Note over MW: session last_write = now\n  U->>MW: GET /posts/1 after 0.5s\n  MW->>P: within 2s delay, read primary\n  U->>MW: GET /posts/1 after 10s\n  MW->>R: delay passed, read replica",
+      "caption": "Automatic role switching. Writes go to the primary and stamp the session. Reads go to the primary only while that stamp is younger than the delay, so users see their own writes, and after that they move to the replica."
+    },
+    {
+      "type": "explanation",
+      "title": "Horizontal Sharding in Rails",
+      "content": "When a single primary can't take the **write** volume or data size even after indexes, caching, replicas, partitioning and moving big tables to their own database (vertical split), you shard: split rows across several databases by a **shard key**, usually tenant or account.\n\nRails 6.1+ provides the plumbing, not the strategy:\n```ruby\nclass ShardRecord < ApplicationRecord\n  self.abstract_class = true\n  connects_to shards: {\n    shard_one: { writing: :shard_one, reading: :shard_one_replica },\n    shard_two: { writing: :shard_two, reading: :shard_two_replica }\n  }\nend\n\nShardRecord.connected_to(role: :writing, shard: :shard_two) { Order.create!(...) }\n```\nRails 7.1 added a **shard selector** middleware: `config.active_record.shard_selector = { lock: true }` with `config.active_record.shard_resolver = ->(request) { Tenant.find_by!(host: request.host).shard }`. Every request then runs against its tenant's shard, and `lock: true` prevents switching shards mid-request.\n\n**What Rails doesn't do for you:** route by key automatically (you map tenant → shard), run cross-shard queries or joins, enforce unique IDs across shards (use UUIDs or ID ranges), or rebalance shards. Hot tenants and moving tenants between shards are the hard operational part. Alternatives: **Citus** (Postgres) or **Vitess** (MySQL), which shard below the app, or schema-per-tenant. Senior answer: \"Sharding is a last resort. Here is everything I'd try first, and here is how I'd pick a shard key so most queries hit one shard.\""
+    },
+    {
+      "type": "explanation",
+      "title": "Memory: jemalloc, Arenas and Copy-on-Write",
+      "content": "Ruby processes grow, and memory, not CPU, often sets how many workers fit in a container:\n- **Fragmentation from glibc malloc.** Each thread gets its own malloc arena, and freed memory gets stranded. Multi-threaded Puma and Sidekiq processes creep up for hours. **jemalloc** fixes most of it, and the **Rails 8 generated Dockerfile already installs it and sets `LD_PRELOAD`**. If you can't use jemalloc, `MALLOC_ARENA_MAX=2` limits arenas: it uses less memory, at some speed cost.\n- **Copy-on-write.** `preload_app!` loads the app once in the Puma master and forks, so workers share untouched memory pages. Eager loading (on by default in production) maximizes sharing. Pages get copied as workers write to them, so savings shrink over time.\n- **Allocation-heavy code.** Loading 50,000 records to render a CSV allocates hundreds of MB. Use `find_each` / `in_batches`, `pluck`, streaming responses, and `select` only the columns you need. Instantiating AR objects is expensive, so N+1s cost memory as well as queries. Enable `strict_loading` or a detector like Bullet or Prosopite (ActiveRecord Querying chapter).\n- **Measure:** RSS per worker over time, `GC.stat` (`heap_live_slots`, major GC count), `memory_profiler` for one request, `derailed_benchmarks` for boot memory per gem. A watchdog like `puma_worker_killer` can restart bloated workers, but it treats the symptom."
+    },
+    {
+      "type": "explanation",
+      "title": "Deploying and Scaling Out: Kamal and Thruster",
+      "content": "Rails 8 ships a production story out of the box:\n- **Dockerfile** (multi-stage, jemalloc, non-root user, `bootsnap` precompile) and **Thruster**, a small proxy in front of Puma in the container that adds HTTP/2, gzip compression, `X-Sendfile`, and far-future caching for fingerprinted assets.\n- **Kamal 2** deploys containers to any servers over SSH. `kamal-proxy` does **zero-downtime** deploys (start new container, wait for `/up` health check, switch traffic, drain old) and automatic Let's Encrypt TLS. \"Accessories\" run Postgres or Redis, and `kamal deploy` / `kamal rollback` cover the workflow.\n\n**Scaling out** is then mostly arithmetic: stateless web containers behind a load balancer (sessions in signed cookies or the DB, never on local disk), workers scaled on queue latency, assets on a CDN. Watch the connection total each time you add containers. Kubernetes, Heroku and Render work just as well. Kamal is the Rails default, not a requirement."
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "title": "The optimization order to say in an interview",
+      "content": "1. Measure: APM by total time, p95, request queue time, the log line's query count.\n2. Fix queries: N+1s, missing indexes, `select`/`pluck`, pagination.\n3. Do less per request: move side effects to jobs, avoid rendering what's unseen.\n4. Cache: HTTP 304s and CDN, then Russian-doll fragments, then `Rails.cache.fetch` with versioned keys and stampede protection.\n5. Tune the runtime: YJIT on, jemalloc, Puma threads ≈ 3, workers ≈ cores.\n6. Scale out: more containers, PgBouncer, read replicas for read-heavy load.\n7. Only then: vertical splits, partitioning, sharding."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "**\"This endpoint takes 2 seconds. How do you speed it up?\"**\n- *Mid-level:* \"Add caching, add `includes`.\"\n- *Senior adds:* \"First I'd check the trace: DB vs view vs external vs queue time. If it's 180 queries, it's an N+1. If it's one slow query, I'd `EXPLAIN ANALYZE` it and check indexes. If it's rendering, Russian-doll caching with `touch`. If the time is queue time, it's capacity, not code.\" Fix the cause, then measure again.\n\n**\"How many Puma workers and threads would you run?\"** Threads ≈ 3 (Rails default, because of the GVL), workers ≈ CPU cores (`WEB_CONCURRENCY`), and capacity from Little's Law (RPS × latency). Then the connection math, and when PgBouncer comes in.\n\n**\"How does Russian-doll caching invalidate?\"** Key = template digest + `cache_key` + `cache_version` (`updated_at`), with `touch: true` bubbling up the tree. Mention the per-user leak and touch-cascade pitfalls.\n\n**\"What's a cache stampede and how does Rails help?\"** `race_condition_ttl`, jitter, a lock, refresh-ahead. Note it only covers expiry, not eviction.\n\n**\"Redis or Solid Cache?\"** Hit rate vs per-read latency, cost per GB, separate Redis instances for cache (LRU) and Sidekiq (`noeviction`).\n\n**\"Your DB CPU is at 90%. What next?\"** Find the top queries (`pg_stat_statements` + query log tags), indexes, caching, then replicas with automatic role switching (read-your-writes delay, replication lag). Sharding only for write scale, with a shard key that keeps most queries on one shard."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Measure first**: the Rails log line (query count, AR vs view time), APM ranked by total time, p95/p99, and request queue time. Rising queue time with flat app time means you need capacity, not code changes.",
+        "**Puma = workers (processes, parallelism, memory) × threads (I/O overlap, limited by the GVL).** Rails 8 defaults to 3 threads, and `WEB_CONCURRENCY` (or `auto`) sets workers ≈ cores. Size with Little's Law: in-flight = RPS × latency.",
+        "The **connection pool is per process** (`max_connections`, formerly `pool`): pool ≥ threads. Fleet total = containers × workers × threads + job concurrency, which must stay under Postgres `max_connections`. Add PgBouncer when it gets close.",
+        "**YJIT** is on automatically for Rails 7.2+ on Ruby 3.3+. It speeds up Ruby CPU time at some memory cost. Ruby 4.0's ZJIT is experimental.",
+        "**HTTP caching**: `fresh_when` / `stale?` return 304 and skip rendering. `expires_in ... public: true` lets a CDN serve it. Never mark per-user responses public.",
+        "**Russian-doll caching**: key = template digest + `cache_key` + `cache_version`, with `touch: true` bubbling changes up and `cached: true` collections using `read_multi`. Watch for per-user leaks and touch cascades.",
+        "**`Rails.cache.fetch`** with versioned keys, plain-data values, TTL jitter and `race_condition_ttl` against stampedes. Solid Cache (big, durable, ~1 ms) vs Redis (small, sub-ms, separate from Sidekiq's `noeviction` instance) vs Memcached.",
+        "**Replicas**: `connects_to` + `connected_to(role: :reading)`. Automatic role switching sends GETs to the replica after a read-your-writes `delay`. Mind replication lag and GETs that write.",
+        "**Sharding**: Rails gives `connects_to shards:` and a shard selector (7.1+), but not routing strategy, cross-shard queries or rebalancing. Exhaust the cheaper options first.",
+        "**Memory**: jemalloc (in the Rails 8 Dockerfile) or `MALLOC_ARENA_MAX=2`, `preload_app!` for copy-on-write, `find_each` instead of loading everything. Deploy with Kamal 2 + Thruster for zero-downtime containers."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Your APM shows an endpoint's app time is steady at 120 ms, but request queue time has risen from 5 ms to 400 ms during peak. What is the most appropriate first conclusion?",
+      "type": "mcq",
+      "options": [
+        "The endpoint has a new N+1 query",
+        "The app lacks capacity (Puma workers/threads or containers) for the arrival rate, not a code regression",
+        "YJIT has been disabled",
+        "The fragment cache was flushed"
+      ],
+      "correct": 1,
+      "explanation": "Queue time is time spent waiting for a free Puma thread before any app code runs. Flat app time plus rising queue time means requests arrive faster than the fleet can take them, so add workers or containers (then check the DB connection budget)."
+    },
+    {
+      "id": "q2",
+      "question": "Why does Rails 8 default Puma to 3 threads per worker rather than, say, 16?",
+      "type": "mcq",
+      "options": [
+        "Puma cannot run more than 3 threads",
+        "Each thread needs its own CPU core",
+        "Because of the GVL only one thread runs Ruby at a time, so beyond a few threads you mostly add contention and tail latency unless the app is very I/O-heavy",
+        "Three threads is the maximum Active Record pool size"
+      ],
+      "correct": 2,
+      "explanation": "Threads overlap I/O waits, but Ruby execution is serialized per process by the GVL. The Rails tuning guide notes that apps spending half their time or less on I/O rarely benefit from more than 3 threads. Parallelism comes from more worker processes."
+    },
+    {
+      "id": "q3",
+      "question": "You run 6 containers, each with 4 Puma workers and 5 threads, plus 2 Sidekiq processes with concurrency 20. Ignoring other clients, how many database connections can the fleet open?",
+      "type": "mcq",
+      "options": [
+        "50",
+        "80",
+        "120",
+        "160"
+      ],
+      "correct": 3,
+      "explanation": "Web: 6 × 4 × 5 = 120 connections (each worker's pool must cover its 5 threads). Jobs: 2 × 20 = 40. Total 160, which is over the PostgreSQL default `max_connections` of 100, so you would need PgBouncer or fewer threads."
+    },
+    {
+      "id": "q4",
+      "question": "What does `fresh_when(@product)` save compared with the default `Rack::ETag` middleware?",
+      "type": "mcq",
+      "options": [
+        "It compresses the response body",
+        "It returns 304 Not Modified before the view is rendered, saving server time as well as bandwidth",
+        "It stores the rendered page in Rails.cache",
+        "It makes the response cacheable by public CDNs"
+      ],
+      "correct": 1,
+      "explanation": "`Rack::ETag` hashes the body *after* rendering, so it saves only bandwidth. `fresh_when` computes the ETag/Last-Modified from the record and short-circuits with 304 before any template work. Public CDN caching needs `expires_in ... public: true`."
+    },
+    {
+      "id": "q5",
+      "question": "A comment's `belongs_to :post, touch: true`, and the post page uses Russian-doll caching. A comment is edited. What happens?",
+      "type": "mcq",
+      "options": [
+        "Every fragment on the site is invalidated",
+        "Nothing changes until the cache TTL expires",
+        "The post's `updated_at` changes, so its fragment and any containing fragments get new versions, while unrelated sibling fragments remain cache hits",
+        "Rails deletes the comment's fragment and leaves the post fragment untouched"
+      ],
+      "correct": 2,
+      "explanation": "`touch: true` bumps the parent's `updated_at`, which is its `cache_version`. Fragments keyed on that post (and outer fragments that depend on it) miss and re-render, reusing all inner fragments that didn't change."
+    },
+    {
+      "id": "q6",
+      "question": "What does `race_condition_ttl: 30.seconds` do in `Rails.cache.fetch`?",
+      "type": "mcq",
+      "options": [
+        "When the entry has just expired, the first reader extends the stale entry by 30 s and recomputes, while other readers keep getting the stale value",
+        "It locks the key in Redis for 30 seconds so no one can read it",
+        "It retries the block up to 30 times if it raises",
+        "It guarantees the entry is never evicted for 30 seconds"
+      ],
+      "correct": 0,
+      "explanation": "This prevents a stampede on expiry: only one process recomputes while others are served the slightly stale value. It does not help if the entry was evicted, since there is no stale value left to serve."
+    },
+    {
+      "id": "q7",
+      "question": "Why should the Redis instance used as a Rails cache be separate from the one used by Sidekiq?",
+      "type": "mcq",
+      "options": [
+        "Sidekiq requires Redis Cluster mode",
+        "Rails cache entries are stored in Redis lists",
+        "A cache needs an evicting policy like allkeys-lru, while Sidekiq needs noeviction so job data is never silently dropped",
+        "Redis cannot hold more than 16 databases"
+      ],
+      "correct": 2,
+      "explanation": "The two workloads need opposite memory policies. Under memory pressure a cache should evict old keys, but a job store must refuse writes instead of deleting queued jobs. Sharing one instance forces a bad compromise."
+    },
+    {
+      "id": "q8",
+      "question": "With automatic role switching configured with `delay: 2.seconds`, a user submits a form and is redirected to a GET page 300 ms later. Where is that GET read from, and why?",
+      "type": "mcq",
+      "options": [
+        "The replica, because all GETs go to the replica",
+        "The primary, because the session records a recent write and reads stay on the primary until the delay passes",
+        "The primary, because redirects always use the writing role",
+        "The replica, unless the controller calls `connected_to(role: :writing)`"
+      ],
+      "correct": 1,
+      "explanation": "The resolver stores the last write time in the session and keeps that user's reads on the primary for `delay`, which gives read-your-own-writes despite replication lag. After the delay, GET/HEAD requests go to the replica."
+    },
+    {
+      "id": "q9",
+      "question": "Which statement about Rails' horizontal sharding support is accurate?",
+      "type": "mcq",
+      "options": [
+        "Rails automatically routes each query to the right shard based on the primary key",
+        "Rails can join tables across shards transparently",
+        "Rails rebalances tenants between shards when one becomes hot",
+        "Rails provides `connects_to shards:`, `connected_to(shard:)` and (7.1+) a shard selector middleware, but the shard-key mapping and cross-shard work are up to you"
+      ],
+      "correct": 3,
+      "explanation": "Rails supplies connection plumbing. Choosing the shard key, mapping tenants to shards, avoiding cross-shard queries, global unique IDs and rebalancing are application or infrastructure concerns (or handled by Citus/Vitess)."
+    },
+    {
+      "id": "q10",
+      "question": "Puma workers' memory climbs steadily for hours, with no single leaking endpoint. What is the standard first remedy in a Rails container?",
+      "type": "mcq",
+      "options": [
+        "Increase threads so each worker handles more requests",
+        "Disable eager loading in production",
+        "Use jemalloc (preloaded by the Rails 8 Dockerfile) or set MALLOC_ARENA_MAX=2 to curb fragmentation",
+        "Switch the cache store to MemoryStore"
+      ],
+      "correct": 2,
+      "explanation": "Multi-threaded Ruby on glibc malloc fragments memory across per-thread arenas. jemalloc or fewer arenas usually flattens the curve. Disabling eager loading would *reduce* copy-on-write sharing, and more threads increase fragmentation."
+    }
+  ]
+}

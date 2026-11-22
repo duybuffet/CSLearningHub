@@ -1,0 +1,236 @@
+{
+  "sourceHash": "a4f1c1a4badb",
+  "title": "Thiết kế: Hệ thống đặt vé (Ticket Booking)",
+  "tagline": "Bán 60.000 ghế cho 2 triệu fan mà không bán lố — tồn kho ghế, giữ chỗ có hạn, row lock so với conditional update so với Redis, phòng chờ ảo, bù trừ thanh toán và cache sơ đồ ghế.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "\"Thiết kế Ticketmaster\" (hay BookMyShow, hay chọn ghế máy bay) là bài toán **tranh chấp (contention)** kinh điển. Phần lớn thời gian hệ thống khá yên ắng. Rồi một show hot mở bán, và hai triệu người cùng lúc muốn mua sáu mươi nghìn ghế trong vài phút — mà rất nhiều người trong số đó muốn *cùng* vài trăm ghế sát sân khấu.\n\nHai yêu cầu kéo ngược nhau:\n- **Không bao giờ bán lố (oversell).** Không được có hai người cầm vé cho ghế A-12-7 bước vào sân. Đây là yêu cầu consistency cứng trên một lượng dữ liệu rất nhỏ.\n- **Sống sót và công bằng trước đám đông đổ về.** Duyệt sự kiện, sơ đồ ghế và hàng chờ phải chạy được ở mức tải gấp 100 lần bình thường, và người đến trước (hoặc trúng xổ số) phải có ghế, chứ không phải bot.\n\nInterview kiểm tra xem bạn có biết các công cụ cụ thể cho yêu cầu đầu tiên — **row lock (`SELECT … FOR UPDATE`), optimistic versioning, conditional update, giữ chỗ bằng Redis có TTL, unique constraint** — và khi nào cái nào thắng, cũng như bạn có thấy rằng yêu cầu thứ hai chủ yếu được giải quyết *phía trước* database hay không: một **phòng chờ ảo (virtual waiting room)**, rate limiting, cache sơ đồ ghế, và chỉ cho người mua vào nhanh bằng tốc độ tồn kho bán được. Thanh toán thêm mối lo thứ ba: làm gì khi thẻ bị từ chối, hoặc thanh toán thành công sau khi giữ chỗ đã hết hạn.\n\nChương này đi theo khung interview — requirements, ước lượng, API, data model, thiết kế tổng thể, deep dive, bottleneck — và kết thúc bằng cách câu hỏi được đặt ra cùng những gì câu trả lời senior bổ sung."
+    },
+    {
+      "type": "diagram",
+      "caption": "Kiến trúc chia làm hai nửa: phía đọc lớn, cache được (trang sự kiện, sơ đồ ghế, trạng thái hàng chờ) và phía ghi nhỏ, strongly consistent (giữ chỗ, đặt vé) được phòng chờ bảo vệ."
+    },
+    {
+      "type": "analogy",
+      "title": "Nhà hàng có bàn tiếp tân",
+      "content": "Một nhà hàng nổi tiếng mở nhận đặt bàn cho đêm kỷ niệm duy nhất trong năm. Nếu ai cũng xông vào bếp giành bàn thì loạn: hai nhóm ngồi cùng một bàn và nhân viên không làm việc được. Vì vậy có một **bàn tiếp tân** ở ngoài (phòng chờ): mọi người xếp hàng, và nhân viên tiếp tân cho từng vài nhóm vào một lượt. Bên trong, một nhóm **đặt tấm thẻ \"đã đặt\" lên bàn** (giữ chỗ) — tấm thẻ có ghi giờ, và nếu nhóm đó không ngồi xuống trong 10 phút thì thẻ mất hiệu lực, bàn lại trống (giữ chỗ hết hạn). **Cuốn sổ đặt bàn** ở quầy là nơi duy nhất thực sự gán bàn; nếu bằng cách nào đó có hai tấm thẻ trên một bàn, cuốn sổ quyết định ai được ngồi (database là nguồn sự thật). Còn tấm bảng ở lối vào ghi các bàn trống được cập nhật vài giây một lần — nó có thể hơi cũ, vì đằng nào cuốn sổ cũng được kiểm tra lại (sơ đồ ghế được cache)."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 1 — Requirements: ghế, giữ chỗ và sự công bằng",
+      "content": "**Những câu nên hỏi để làm rõ:**\n- **Ghế có số (reserved seating)** (chọn ghế A-12-7) hay **vé vào cửa tự do (general admission)** (đếm số lượng theo hạng giá), hay cả hai? Hai loại cần mô hình tồn kho khác nhau.\n- User tự chọn ghế, hay hệ thống gán **\"ghế tốt nhất còn trống\"**?\n- User được giữ ghế bao lâu trong lúc thanh toán? Có giới hạn số vé mỗi user không (ví dụ 4 hoặc 6 vé mỗi sự kiện)?\n- Một đợt mở bán trông như thế nào: bao nhiêu ghế, bao nhiêu người, nhanh cỡ nào? Có presale và mã verified-fan không?\n- Bán lại/chuyển nhượng, giá động, hoàn tiền? (Thường ngoài phạm vi — nhắc tới rồi để đó.)\n\n**Functional requirements:**\n1. Duyệt sự kiện; xem sơ đồ ghế với tình trạng còn trống gần thời gian thực.\n2. **Giữ chỗ** một hoặc nhiều ghế trong thời gian giới hạn (ví dụ 10 phút) trong lúc user thanh toán.\n3. **Đặt vé**: thanh toán và biến giữ chỗ thành vé; nhả ghế nếu thanh toán thất bại hoặc giữ chỗ hết hạn.\n4. Ép giới hạn theo user; phát hành vé (mã vạch) và email xác nhận.\n5. Trong các đợt mở bán nhu cầu cao, đưa user vào **phòng chờ ảo** và cho vào dần dần.\n\n**Non-functional requirements:**\n- **Không bán lố, không đặt trùng** — strong consistency trên đường ghi tồn kho.\n- **High availability cho phía đọc** (trang sự kiện, sơ đồ ghế, trạng thái hàng chờ) khi tải tăng 100 lần; dữ liệu cũ vài giây là chấp nhận được.\n- **Công bằng và chống bot** trong flash sale.\n- **Đặt vé idempotent** — request bị retry không bao giờ tạo ra hai booking hay hai lần trừ tiền.\n- **Latency**: phản hồi giữ chỗ và đặt vé trong vài trăm ms (không tính thanh toán); sơ đồ ghế trong ~100 ms từ cache."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 2 — Ước lượng: hệ thống yên ắng với những cú tăng đột ngột",
+      "content": "**Ngày bình thường.** ~5M DAU duyệt, ~500K vé bán mỗi ngày → khoảng **6 vé/s**. Database nào cũng xử lý được; vấn đề không nằm ở mức trung bình.\n\n**Flash sale.** Một sân vận động 60.000 ghế, **2M user** đang chờ khi mở bán.\n- Đơn trung bình ≈ 4 vé → tối đa ~**15.000 đơn thành công**. Tỷ lệ cầu/cung ≈ **130 người cho mỗi đơn có thể thành công**. Gần như ai cũng sẽ thất vọng; việc của hệ thống là làm họ thất vọng nhanh, công bằng và không sập.\n- Nếu cho cả 2M user vào cùng lúc, mỗi người tải sơ đồ ghế và thử giữ chỗ ~3 lần trong phút đầu: 2M × 4 / 60 ≈ **130.000 request/s**, với các lần giữ chỗ dồn vào cùng vài trăm ghế đẹp nhất. Phần lớn giữ chỗ thất bại, user retry, và retry storm nhân tải lên nhiều lần.\n- Thay vào đó, **cho vào với tốc độ có kiểm soát**: ví dụ 5.000 user/phút, mỗi người có ~4 phút để thanh toán → ~20.000 người mua đồng thời, vài trăm lượt thử giữ chỗ mỗi giây. Mức đó nằm thoải mái trong khả năng của một Postgres primary.\n- **Đọc sơ đồ ghế**: 20.000 người mua refresh mỗi ~2 s ≈ **10.000 req/s** — phục vụ từ cache. Tình trạng của 60.000 ghế vừa trong một **bitmap 60.000 bit ≈ 7,5 KB**.\n- **Poll phòng chờ**: 2M user poll trạng thái mỗi 30 s ≈ **67.000 req/s** các request rất nhỏ — một service stateless + Redis, hoặc edge compute, không phải database tồn kho.\n\n**Lưu trữ** không đáng kể: 60.000 dòng ghế × ~100 byte = 6 MB mỗi sự kiện; kể cả một triệu sự kiện cũng chỉ vài trăm GB.\n\n**Kiểm chứng với quy mô thực tế:** trong đợt presale Eras Tour của Taylor Swift tháng 11/2022, Ticketmaster cho biết hệ thống nhận khoảng **3,5 tỷ request**, gấp bốn lần đỉnh trước đó, phần lớn do bot và user không có mã presale. Bài học mà interviewer rút ra là đợt tăng đột biến chủ yếu là *đọc, traffic hàng chờ và bot* — đường ghi tồn kho phải được che chắn, không phải scale lên cho bằng.\n\n**Các con số nói gì với ta:** phía ghi nhỏ và phải nhất quán tuyệt đối (một primary quan hệ, partition theo sự kiện); phía đọc và hàng chờ rất lớn, phải cache được và mở rộng ngang được; phòng chờ biến một đợt tăng không giới hạn thành một tốc độ cho vào có giới hạn."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 3 — API: giữ chỗ rồi đặt vé, cả hai đều idempotent",
+      "content": "```text\nGET    /v1/events/42                         event details (CDN-cacheable)\nGET    /v1/events/42/seatmap?section=A       layout id + availability bitmap/version (cache 1–2 s)\n\nPOST   /v1/events/42/holds                   Idempotency-Key: 7c1e...\n       { \"seat_ids\": [\"A-12-07\", \"A-12-08\"] }          (or { \"tier\": \"GA\", \"quantity\": 2 })\n→ 201  { \"hold_id\": \"h_91f\", \"expires_at\": \"2026-11-22T10:10:00Z\" }\n→ 409  { \"error\": \"seats_unavailable\", \"unavailable\": [\"A-12-08\"] }\n\nDELETE /v1/holds/h_91f                       release early (user leaves checkout)\n\nPOST   /v1/bookings                          Idempotency-Key: 2b6d...\n       { \"hold_id\": \"h_91f\", \"payment_method\": \"pm_tok_...\" }\n→ 201  { \"booking_id\": \"b_555\", \"status\": \"confirmed\", \"tickets\": [...] }\n→ 409  { \"error\": \"hold_expired\" }\nGET    /v1/bookings/b_555\n\nGET    /v1/queue/42/status                   waiting room: position, estimated wait\n→ 200  { \"position\": 18233, \"eta_seconds\": 240 }  or  { \"admitted\": true, \"token\": \"eyJ...\" }\n```\n\n- **Giữ chỗ là tất cả hoặc không gì cả (all-or-nothing)**: hai ghế liền nhau mà chỉ giữ được một thì vô dụng. Trả về ghế nào thất bại để client refresh lại sơ đồ.\n- **`Idempotency-Key`** cho giữ chỗ và đặt vé (client di động trên tàu điện *chắc chắn* sẽ retry). Thêm vào đó `bookings.hold_id` là unique, nên một lần giữ chỗ chỉ thành tối đa một booking, client làm gì cũng vậy.\n- **Admission token**: trong đợt mở bán, các endpoint tồn kho yêu cầu một token có chữ ký từ phòng chờ (kiểm tra ở gateway), gắn với user và sự kiện, có thời hạn ngắn."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 4 — Data model: ghế là các dòng, giữ chỗ là trạng thái",
+      "content": "- `venues`, `layouts(layout_id, version, svg/geometry)` — tĩnh, bất biến theo version, phục vụ từ CDN.\n- `events(id, venue_id, layout_id, on_sale_at, status)`.\n- `seats(event_id, seat_id, section, row, number, price_tier, status, hold_id, hold_expires_at, booking_id, version)` — **mỗi ghế mỗi sự kiện một dòng**, `PRIMARY KEY (event_id, seat_id)`. Đây chính là tồn kho.\n- `ticket_tiers(id, event_id, name, price_minor, capacity, remaining)` — tồn kho **vé vào cửa tự do** là một bộ đếm, không phải các dòng.\n- `holds(hold_id, event_id, user_id, seat_ids, expires_at, status)` — những gì một user đang giữ.\n- `bookings(id, hold_id UNIQUE, user_id, event_id, status, payment_id, total_minor, created_at)`.\n- `tickets(id, booking_id, event_id, seat_id, barcode)` với `UNIQUE (event_id, seat_id)` — lớp phòng thủ cuối cùng chống đặt trùng.\n- `user_event_quota(user_id, event_id, tickets)` — giới hạn theo user, được ép bằng conditional update (`… WHERE tickets + $n <= 4`).\n\n**Vì sao trạng thái ghế nằm ngay trên dòng ghế:** phép kiểm tra \"ghế này còn trống không?\" và phép ghi \"lấy nó\" phải là một thao tác atomic trên một dòng. Giữ chỗ nằm ở một bảng còn trạng thái ghế nằm ở bảng khác sẽ biến mỗi lần giữ chỗ thành một bài toán nhất quán giữa nhiều bảng.\n\n**Partitioning:** mọi thứ của một sự kiện nằm trên cùng một shard database (shard key `event_id`), nên một lần đặt vé là **transaction trên một shard**. Các sự kiện khác nhau rải ra nhiều shard; một đợt mở bán cực lớn có thể được cấp shard riêng để không ảnh hưởng sự kiện khác."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "**Câu lệnh 1** là con ngựa thồ: phép kiểm tra còn trống và phép ghi là một câu lệnh, nên không có khoảng hở giữa \"đọc: trống\" và \"ghi: đã giữ\". Trong Postgres ở `READ COMMITTED`, nếu một transaction khác đang khóa một trong các dòng, `UPDATE` này sẽ chờ; khi transaction kia commit, Postgres **đánh giá lại mệnh đề `WHERE` trên phiên bản dòng mới** và bỏ qua ghế nếu nó đã bị giữ. Bên thua nhận về ít dòng hơn số đã yêu cầu và rollback: nếu hai người mua cùng tranh ghế 01+02 và 02+03, người thứ hai chỉ nhận lại 03. **Câu lệnh 2** chỉ xác nhận booking nếu *chính* lần giữ chỗ này vẫn sở hữu các ghế. **Câu lệnh 3** là mẫu pessimistic cho trường hợp ứng dụng phải xem các dòng trước khi quyết định; khóa theo thứ tự `ORDER BY seat_id` ngăn deadlock, còn `NOWAIT` biến việc chờ thành câu trả lời \"ghế đã có người\" ngay lập tức. (Các `UPDATE` nhiều dòng như câu lệnh 1 trong vài trường hợp hiếm có thể deadlock lẫn nhau; Postgres phát hiện và abort một bên với SQLSTATE `40P01` — coi như \"ghế đã có người\".) **Câu lệnh 4** xử lý vé vào cửa tự do bằng một bộ đếm có điều kiện bảo vệ. Unique index trên `tickets` đảm bảo mỗi ghế chỉ một vé kể cả khi mọi lớp phía trên đều có bug.",
+      "label": "Ngăn bán lố: conditional update, row lock, bộ đếm"
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 1 — Bốn cách ngăn bán lố, và khi nào cách nào thắng",
+      "content": "**1. Pessimistic locking — `SELECT … FOR UPDATE`.** Khóa các dòng ghế, kiểm tra trong code ứng dụng, cập nhật, commit. Đúng và dễ suy luận. Cái giá: khóa được giữ suốt transaction, nên một transaction chậm (hoặc một transaction gọi API thanh toán trong lúc giữ khóa — đừng bao giờ làm vậy) chặn tất cả những ai đứng sau nó. Dùng `NOWAIT` để thất bại nhanh, và luôn khóa theo một thứ tự tất định. Với kiểu cấp **\"ghế tốt nhất còn trống\"**, `FOR UPDATE SKIP LOCKED` rất tuyệt: `SELECT seat_id FROM seats WHERE event_id = $1 AND section = $2 AND status = 'available' ORDER BY row, number LIMIT 4 FOR UPDATE SKIP LOCKED` cho phép những người mua đồng thời lấy các ghế trống *khác nhau* thay vì xếp hàng chờ cùng một ghế (nó không đảm bảo các ghế liền nhau — hãy kiểm tra trong code).\n\n**2. Optimistic concurrency — cột version.** Đọc ghế kèm `version`, rồi `UPDATE … WHERE seat_id = $1 AND version = $2`; không dòng nào được cập nhật nghĩa là có người khác đã đổi nó, nên đọc lại rồi retry hoặc báo \"đã có người\". Không giữ khóa giữa lúc đọc và lúc ghi, rất tốt khi xung đột **hiếm** (ngày thường, đổi ghế máy bay). Tệ hại trong flash sale: hàng nghìn người cùng đọc một version, một người thắng, số còn lại retry — một retry storm nhân tải lên đúng lúc bạn ít chịu nổi nhất.\n\n**3. Conditional atomic update (không có bước đọc riêng).** Câu lệnh 1 ở trên: đặt business rule vào mệnh đề `WHERE`. Một round trip, row lock chỉ giữ trong một câu lệnh, không có vòng retry — bên thua đơn giản nhận \"0 dòng / ít dòng hơn\". Đây là lựa chọn mặc định tốt nhất cho giữ chỗ và cho bộ đếm vé tự do. Nó hoạt động vì database kiểm tra lại điều kiện sau khi chờ một writer đồng thời (hoặc, ở `REPEATABLE READ`/`SERIALIZABLE`, báo serialization error mà bạn coi như \"đã có người\").\n\n**4. Giữ chỗ bằng Redis có TTL.** `SET hold:{event:42}:A-12-07 <hold_id> NX EX 600` cho từng ghế, hoặc một Lua script để giữ nhiều ghế theo kiểu all-or-nothing. Rất nhanh (một shard Redis làm được cỡ 100K thao tác đơn giản mỗi giây), và hết hạn tự động. Nhưng Redis **không phải nguồn sự thật**:\n- Replication là bất đồng bộ; sau failover, các lần giữ chỗ đã được xác nhận có thể bị mất và hai user có thể cùng giữ một ghế.\n- Khi thiếu bộ nhớ, eviction policy khác `noeviction` có thể lặng lẽ xóa giữ chỗ.\nVì vậy Redis là một **cổng chặn nhanh** hấp thụ tranh chấp; bước đặt vé vẫn chạy conditional update trong Postgres, và unique index trên `tickets` có tiếng nói cuối cùng. Cái giá về UX khi mất một giữ chỗ là thông báo \"ghế này không còn trống\" lúc thanh toán — khó chịu, nhưng không phải bán lố.\n\n**Chọn cái nào trong interview:** conditional update trong database quan hệ làm nguồn sự thật (đơn giản, đúng, đủ nhanh khi đứng sau phòng chờ), `SKIP LOCKED` cho ghế tốt nhất còn trống, optimistic versioning cho các chỉnh sửa ít tranh chấp, và Redis holds chỉ khi tốc độ giữ chỗ vượt quá sức DB — luôn kèm xác nhận ở DB và một unique constraint."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Lua script chạy atomic trên server Redis, nên phép kiểm tra \"mọi ghế đều trống?\" và các lệnh \"giữ hết chúng\" không thể đan xen với script của người mua khác. Kiểm tra kiểu `NX` riêng cho từng key không cho bạn tính all-or-nothing khi giữ nhiều ghế. **Hash tag** `{event:42}` quan trọng trong Redis Cluster: một script chỉ được chạm vào các key trong cùng một slot, và tag này khiến mọi ghế của một sự kiện được hash vào cùng slot (đồng thời biến một sự kiện cực lớn thành một shard nóng duy nhất — phòng chờ là thứ giữ cho shard đó sống). Nhả ghế là **compare-and-delete**: một client chậm có giữ chỗ đã hết hạn không được xóa giữ chỗ mà giờ một user khác đang sở hữu. Cụ thể: giữ 07+08 thành công, sau đó lần giữ 08+09 của người mua thứ hai thất bại và không đụng tới 09, còn lệnh nhả từ người không sở hữu không xóa gì cả. Wrapper dùng chữ ký `eval(script, numKeys, ...keys, ...args)` của `ioredis`.",
+      "label": "Giữ nhiều ghế theo kiểu all-or-nothing trên Redis (Lua)"
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 2 — Giữ chỗ tạm thời và hết hạn",
+      "content": "Giữ chỗ là một **lease trên tồn kho**: ghế được dành cho một user tới một thời hạn. Làm đúng vòng đời quan trọng hơn chọn nơi lưu trữ.\n\n**Thời lượng giữ chỗ là một trade-off sản phẩm.** Quá ngắn (2 phút) thì user mất ghế khi đang gõ thông tin thẻ; quá dài (20 phút) thì giỏ hàng bị bỏ dở và bot khóa tồn kho đúng những phút giá trị nhất của đợt bán. Điển hình: **5–10 phút**, có đồng hồ đếm ngược hiển thị.\n\n**Hết hạn lười (lazy expiry) cho tính đúng đắn, sweeper cho độ tươi.** Coi giữ chỗ là hết hạn ngay khi `hold_expires_at < now()` — câu lệnh giữ chỗ số 1 đã tính giữ chỗ hết hạn là còn trống, nên tính đúng đắn không bao giờ phụ thuộc vào việc một job nền chạy đúng giờ. Một sweeper (vài giây một lần: `UPDATE seats SET status = 'available', hold_id = NULL WHERE status = 'held' AND hold_expires_at < now()` theo batch) dọn dẹp các dòng và phát event thay đổi để sơ đồ ghế trong cache hiện lại các ghế đó. Với Redis, TTL lo việc hết hạn, còn keyspace notification hoặc chính thời hạn của giữ chỗ kích hoạt việc làm mới sơ đồ ghế.\n\n**Cuộc đua giữa thanh toán và hết hạn.** User bấm \"Thanh toán\" ở phút 9:58 của lần giữ chỗ 10 phút; PSP mất 4 giây; giữ chỗ hết hạn lúc 10:00 và một người mua khác chộp ghế lúc 10:01. Cách giảm thiểu:\n- **Gia hạn giữ chỗ một lần khi bắt đầu thanh toán** (chuyển sang `payment_pending` với, chẳng hạn, +5 phút), và đặt timeout thanh toán ngắn hơn khoảng gia hạn đó.\n- **Xác nhận có điều kiện** (câu lệnh 2): chỉ chủ hiện tại của giữ chỗ mới biến ghế thành `sold` được.\n- Nếu xác nhận vẫn thất bại, **bù trừ**: void authorization và báo user rằng ghế đã mất — đừng bao giờ bán ghế hai lần để \"chữa\" UX.\n\n**Nhả sớm** (user đóng trang thanh toán) trả ghế về ngay; trong flash sale, giữ chỗ được nhả và hết hạn là lý do ghế \"xuất hiện lại\" vài phút sau khi mở bán."
+    },
+    {
+      "type": "diagram",
+      "caption": "Vòng đời của một ghế. Giữ chỗ hết hạn quay về Available theo kiểu lười (ngay trong câu lệnh giữ chỗ) và theo kiểu chủ động (sweeper hoặc TTL); chỉ chủ hiện tại của giữ chỗ mới chuyển được ghế sang Sold."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 3 — Flash sale: phòng chờ ảo, rate limit và bot",
+      "content": "Quyết định kiến trúc quan trọng nhất cho một đợt mở bán là **không để đợt tăng đột biến chạm tới hệ thống tồn kho**.\n\n**Phòng chờ ảo.**\n- Trước giờ mở bán, user vào một trang hàng chờ nhẹ, gần như tĩnh (phục vụ từ CDN). Tất cả những ai đến trong khung pre-queue nhận một **vị trí ngẫu nhiên** khi mở bán — nên có script nhanh nhất lúc 10:00:00.000 không giúp thắng; người đến sau giờ mở được xếp nối tiếp theo thứ tự (đến trước được phục vụ trước). Các phòng chờ thương mại như Queue-it hoạt động theo cách này.\n- Queue service giữ vị trí trong Redis (một bộ đếm cho thứ tự đến, một sorted set cho pre-queue đã xáo trộn) và một **con trỏ cho vào (admission pointer)** tiến lên với tốc độ được cấu hình — ví dụ 5.000 user mỗi phút — được điều chỉnh theo khả năng thực sự của bước thanh toán và tồn kho, và chỉnh trực tiếp khi đang chạy (chậm lại nếu giữ chỗ thất bại hay latency tăng; nhanh lên nếu tồn kho còn nhiều).\n- Khi tới lượt, user nhận một **admission token có chữ ký** (JWT/HMAC: user id, event id, thời hạn, có thể gắn với thiết bị). Gateway từ chối các lời gọi tồn kho không có token hợp lệ, nên vượt mặt trang hàng chờ cũng vô ích.\n- Trang hàng chờ poll endpoint trạng thái mỗi 15–30 s (hoặc giữ một kết nối SSE); response rất nhỏ và được phục vụ từ một tầng stateless mở rộng ngang.\n\n**Rate limiting và kiểm soát lạm dụng** (thuật toán có trong chương Rate Limiting):\n- Giới hạn theo user, theo IP và theo thiết bị cho số lần thử giữ chỗ ở gateway; giới hạn số giữ chỗ đang hoạt động của mỗi user.\n- **Giới hạn số vé theo user** được ép trong database (`user_event_quota`), không chỉ trên UI.\n- **Chống bot**: CAPTCHA hoặc proof-of-work khi vào hàng chờ, device fingerprinting, **đăng ký verified-fan/presale** với mã gắn với tài khoản, xác minh số điện thoại, và hủy các đơn vi phạm giới hạn sau đó.\n\n**Chuẩn bị trước, đừng phản ứng sau.** Giờ mở bán được biết từ trước: scale sẵn server và cache trước giờ bán (autoscaling phản ứng quá chậm với một bước nhảy 100 lần), làm nóng sẵn cache sơ đồ ghế, chạy load test cho hàng chờ, và cấp cho sự kiện cực lớn một shard database riêng."
+    },
+    {
+      "type": "diagram",
+      "caption": "Phòng chờ biến một đợt tăng không giới hạn thành tốc độ cho vào có giới hạn. Chỉ user đã được cho vào, mang token có chữ ký, mới tới được inventory service."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 4 — Tích hợp thanh toán và bù trừ",
+      "content": "Việc đặt vé trải trên hai hệ thống không thể dùng chung một database transaction: **tồn kho của bạn** và **PSP**. Hãy mô hình nó thành một **saga** ngắn (xem Microservice Patterns) và chọn thứ tự các bước thật cẩn thận:\n\n1. **Giữ ghế** (đã làm khi user vào trang thanh toán).\n2. **Authorize thanh toán** với idempotency key dẫn xuất từ giữ chỗ (`booking:h_91f:auth`). Authorization giữ tiền trên thẻ mà chưa trừ.\n3. **Xác nhận ghế** bằng conditional update (câu lệnh 2). Đây là **pivot**: một khi bước này thành công, booking chắc chắn sẽ hoàn tất.\n4. **Capture** khoản thanh toán.\n5. **Phát hành vé** và gửi xác nhận (qua outbox).\n\n**Vì sao authorize trước khi xác nhận, và capture sau?** Nếu thẻ bị từ chối, không có gì phải hoàn tác ngoài giữ chỗ. Nếu xác nhận ghế thất bại (giữ chỗ đã hết hạn), bù trừ là **void** authorization — miễn phí và ngay lập tức, không có khoản trừ nào trên sao kê của khách — thay vì hoàn tiền sau capture, vừa tốn phí vừa mất nhiều ngày mới về tới khách. Các bước sau pivot (capture, phát hành vé) không được bù trừ; chúng được **retry tới khi thành công** (chúng idempotent), và nếu vẫn thất bại liên tục thì gọi người xử lý.\n\n**Lưu trạng thái saga** (status của dòng booking: `pending_payment`, `authorized`, `confirmed`, `captured`, `failed`) trong cùng database với ghế, để orchestrator bị crash có thể chạy tiếp: một job phục hồi tìm các booking kẹt ở trạng thái trung gian và đẩy chúng tiến lên (capture) hoặc lùi lại (void + nhả ghế). Webhook của PSP giải quyết các authorization mà kết quả bị mất do timeout — cùng quy tắc \"unknown, không phải failed\" như trong chương Payments.\n\n**Đặt vé idempotent.** Client gửi `Idempotency-Key`; server cũng dẫn xuất mọi key cho các chặng sau từ hold id; `bookings.hold_id` là unique. Một lần bấm \"Thanh toán\" bị retry vì vậy trả về cùng booking và không bao giờ authorize hai lần."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Output cho thấy ba nhánh. Nhánh suôn sẻ: mọi bước đều chạy. **Giữ chỗ hết hạn**: pivot (xác nhận ghế) thất bại, nên các bước đã hoàn tất được bù trừ theo thứ tự ngược — void authorization, rồi nhả giữ chỗ. **Capture chập chờn**: capture nằm sau pivot, nên thay vì bù trừ nó được retry với backoff tới khi thành công. Một bước sau pivot mà không bao giờ thành công phải báo cho người xử lý, vì lúc đó khách đã sở hữu những ghế chưa được thanh toán. Trong production, kết quả của từng bước được lưu lên dòng booking trước khi đi tiếp, và mọi lời gọi dùng idempotency key dẫn xuất từ hold id, nên crash rồi chạy tiếp cũng không thể authorize hay capture hai lần.",
+      "label": "Saga đặt vé với bước pivot và bù trừ"
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 5 — Đường đọc: cache sơ đồ ghế",
+      "content": "Trong đợt mở bán, số lượt đọc sơ đồ ghế vượt số lượt ghi nhiều bậc độ lớn. Hãy tách sơ đồ thành hai phần có đặc tính cache rất khác nhau:\n\n- **Layout** (hình học, nhãn khu/hàng/ghế, hạng giá): tĩnh theo từng cấu hình địa điểm. Đánh version (`/layouts/913/v4.json`) và cache **vĩnh viễn** trên CDN và trong app.\n- **Tình trạng còn trống**: thay đổi liên tục, nhưng chịu được vài giây dữ liệu cũ vì mọi lần giữ chỗ đều được database tồn kho kiểm tra lại. Biểu diễn gọn — một **bitmap** (1 bit mỗi ghế: 60.000 ghế ≈ 7,5 KB, duy trì trong Redis bằng `SETBIT` và đọc bằng một lệnh `GET`), hoặc số lượng theo khu cho trang tổng quan (\"Khu A: còn 37\").\n\n**Giữ cache tình trạng còn trống tươi mới từ đường ghi.** Thay đổi tồn kho (giữ chỗ, nhả, hết hạn, bán) phát event qua outbox/CDC; một consumer cập nhật bitmap trong Redis. Phục vụ bitmap qua edge/CDN cache với **TTL 1–2 s** (hoặc `stale-while-revalidate`): 10.000 request mỗi giây từ người mua chỉ còn vài request mỗi giây tới origin cho mỗi điểm edge.\n\n**Cập nhật trực tiếp (tùy chọn).** Đẩy mọi thay đổi qua WebSocket/SSE tới 20.000 người mua rất tốn kém; nếu làm, hãy đẩy **diff đã gộp mỗi giây một lần cho khu mà user đang xem**. Poll một bitmap đã cache mỗi 2 s thường là đủ.\n\n**Dữ liệu cũ là chi phí UX, không phải rủi ro đúng đắn.** User có thể bấm vào một ghế vừa bị lấy 1 giây trước; lệnh giữ chỗ trả `409` kèm các ghế không còn trống, và client refresh khu đó. Tính đúng đắn nằm ở conditional update, không bao giờ nằm ở cache."
+    },
+    {
+      "type": "diagram",
+      "caption": "Đường đọc sơ đồ ghế. Layout bất biến và được cache vĩnh viễn; tình trạng còn trống là một bitmap nhỏ được làm mới từ event thay đổi tồn kho và cache 1–2 giây ở edge."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 7 — Consistency so với availability, bottleneck và mở rộng",
+      "content": "**Lựa chọn consistency theo từng thành phần:**\n- **Tồn kho (giữ chỗ, đặt vé): CP.** Nếu database tồn kho không sẵn sàng, từ chối giữ chỗ và đặt vé — một phút \"vui lòng thử lại\" rẻ hơn rất nhiều so với bán một ghế hai lần. Mỗi shard một primary, replica đồng bộ để failover không mất các booking đã xác nhận.\n- **Sơ đồ ghế và trang sự kiện: AP.** Phục vụ dữ liệu cũ từ cache khi origin quá tải; tính đúng đắn được kiểm tra lại khi giữ chỗ.\n- **Phòng chờ: sẵn sàng và công bằng.** Mất state Redis của hàng chờ nghĩa là mất vị trí — hãy replicate nó, và lưu lại các lượt đã cho vào để khởi động lại không cho vào lại hay đánh rơi tất cả mọi người.\n\n**Bottleneck và cách sửa:**\n- **Sự kiện nóng = shard nóng.** Mọi ghế của một sự kiện nằm trên một shard theo thiết kế (transaction một shard). Phòng chờ giới hạn tải; cấp cho sự kiện cực lớn một database riêng được scale sẵn; giữ transaction thật nhỏ (không có lời gọi mạng bên trong).\n- **Dòng nóng.** Những ghế đẹp nhất nhận phần lớn lượt thử. Conditional update thất bại nhanh thay vì xếp hàng; \"ghế tốt nhất còn trống\" với `SKIP LOCKED` rải người mua ra các ghế trống; Redis holds có thể hấp thụ tranh chấp khi cần.\n- **Tranh chấp trên bộ đếm vé tự do.** Một dòng `remaining` cho 50.000 vé tự do bắt mọi lần mua phải xếp hàng. Tách nó thành **N bộ đếm con** (bucket) và chọn ngẫu nhiên một bucket còn hàng, hoặc cấp trước từng lô vé cho các instance ứng dụng — cùng mẹo với tài khoản sổ cái nóng.\n- **Retry storm.** Client retry giữ chỗ thất bại trong vòng lặp chặt: rate limit ở gateway, trả `409` kèm các ghế không còn trống (để client không retry mù quáng), và dùng exponential backoff có jitter ở client.\n- **Latency thanh toán.** PSP mất vài giây. Đừng bao giờ giữ database lock xuyên qua lời gọi PSP — giữ chỗ *chính là* khóa, được cài đặt dưới dạng dữ liệu có thời hạn.\n- **Bão hết hạn giữ chỗ.** Ở mốc mở bán + 10 phút, hàng nghìn giữ chỗ bị bỏ dở cùng hết hạn. Lazy expiry giữ tính đúng đắn; sweeper xử lý theo batch; bitmap updater gộp các thay đổi.\n- **Multi-region.** Chạy phần duyệt và phòng chờ ở mọi region; giữ tồn kho của mỗi sự kiện ở một region chủ (strong consistency mà không cần consensus xuyên region trên đường nóng). Database toàn cầu dựa trên consensus (Spanner, CockroachDB) có thể dùng nhưng cộng thêm latency vào mọi lần giữ chỗ.\n\n**Giám sát:** tốc độ cho vào so với tỷ lệ giữ chỗ thành công, tỷ lệ chuyển đổi giữ chỗ → booking, lý do giữ chỗ thất bại (đã có người, hết hạn, lỗi), p99 latency giữ chỗ, thời gian chờ khóa trong DB, độ dài và thời gian chờ của hàng chờ, tỷ lệ thất bại bài kiểm tra chống bot, và số booking kẹt ở trạng thái saga trung gian."
+    },
+    {
+      "type": "explanation",
+      "title": "Câu hỏi này xuất hiện thế nào trong interview",
+      "content": "**Đề bài thường gặp:** \"Thiết kế Ticketmaster / BookMyShow\", \"Thiết kế hệ thống đặt ghế rạp chiếu phim\", \"Thiết kế hệ thống flash sale\", \"Hai user bấm vào cùng một ghế cùng lúc — chuyện gì xảy ra?\", \"Bạn xử lý 10 triệu user cho 50.000 vé thế nào?\"\n\n**Khung của một câu trả lời mạnh:**\n1. *Requirements:* ghế có số hay vé tự do, thời lượng giữ chỗ, giới hạn theo user, kịch bản mở bán; consistency cho tồn kho, availability cho phía đọc.\n2. *Ước lượng:* tải bình thường rất nhỏ; flash sale ≈ hàng triệu user cho vài chục nghìn đơn; sơ đồ ghế là một bitmap 7,5 KB; điểm mấu chốt là phần lớn traffic là đọc, poll hàng chờ và bot.\n3. *API:* sơ đồ ghế (cache được), giữ chỗ và đặt vé (idempotent), trạng thái hàng chờ và admission token.\n4. *Data model:* mỗi ghế mỗi sự kiện một dòng với các cột status/hold; bộ đếm cho vé tự do; bookings có `hold_id` unique; tickets có `(event_id, seat_id)` unique.\n5. *Thiết kế tổng thể:* CDN + phòng chờ + gateway ở phía trước; seat map service trên Redis; inventory service trên DB quan hệ có shard; payment service; outbox tới vé/email.\n6. *Deep dive:* các cách ngăn bán lố và trade-off; giữ chỗ hết hạn và cuộc đua với thanh toán; phòng chờ; bù trừ thanh toán; cache sơ đồ ghế.\n\n**Câu trả lời mid-level:** \"dùng transaction với `SELECT FOR UPDATE`\", \"cache sơ đồ ghế trên Redis\", \"dùng queue khi traffic cao\".\n\n**Câu trả lời senior bổ sung thêm:**\n- So sánh row lock, optimistic versioning, conditional update và Redis holds, và nói *khi nào* cái nào thắng — ví dụ optimistic locking sụp thành retry storm trong flash sale.\n- Biết vì sao conditional update an toàn (đánh giá lại sau khi chờ khóa) và thêm unique constraint làm lớp phòng thủ cuối cùng.\n- Coi giữ chỗ là lease với lazy expiry, gia hạn giữ chỗ trong lúc thanh toán, và xử lý cuộc đua hết hạn/thanh toán bằng void.\n- Sắp thứ tự các bước saga (authorize → xác nhận → capture) và gọi tên pivot; các bước sau nó retry, các bước trước nó bù trừ.\n- Đẩy bài toán flash sale ra phía trước database: phòng chờ với pre-queue ngẫu nhiên, admission token kiểm tra ở gateway, tốc độ cho vào khớp với throughput tồn kho, chống bot, scale sẵn.\n- Tách cache sơ đồ ghế thành layout bất biến + bitmap tình trạng TTL ngắn, và khẳng định dữ liệu cũ chỉ tốn UX.\n\n**Câu hỏi nối tiếp nên chuẩn bị:** \"Làm sao giữ các ghế liền nhau cho một nhóm?\" (giữ chúng trong một câu lệnh all-or-nothing; chế độ ghế tốt nhất tìm các dãy liền nhau). \"Nếu Redis mất giữ chỗ thì sao?\" (xác nhận ở DB + unique index; tệ nhất là user được báo lúc thanh toán rằng một ghế đã mất). \"Chặn phe vé thế nào?\" (presale verified-fan, giới hạn theo tài khoản trong DB, kiểm tra chống bot, hủy đơn vi phạm). \"Thêm chợ bán lại vé thế nào?\" (vé đã bán trở thành tồn kho đăng bán được với luồng giữ chỗ/bán riêng; vé gốc bị vô hiệu khi chuyển nhượng)."
+    },
+    {
+      "type": "callout",
+      "content": "**Đừng bao giờ giữ database lock — hay một database transaction — xuyên qua lời gọi thanh toán.** PSP có thể mất vài giây hoặc timeout, và mọi người mua đứng sau khóa đó phải chờ cùng. Giữ chỗ *chính là* khóa của bạn: một trạng thái trên dòng (hoặc một key Redis) có thời hạn, được lấy và nhả trong các transaction ngắn. Authorize bên ngoài mọi transaction, rồi xác nhận bằng conditional update chỉ thành công nếu giữ chỗ vẫn là của bạn; nếu không, void authorization."
+    },
+    {
+      "type": "callout",
+      "content": "**Một câu nói ghi điểm:** \"Tính đúng đắn nằm ở một câu conditional UPDATE và một unique index; quy mô nằm ở phía trước database — một phòng chờ cho người mua vào đúng bằng tốc độ tồn kho bán được, admission token được kiểm tra ở gateway, và một sơ đồ ghế gồm layout bất biến cộng một bitmap tình trạng 7,5 KB được cache hai giây.\""
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Hai nửa**: phía ghi rất nhỏ, nhất quán tuyệt đối (giữ chỗ, đặt vé — CP) và phía đọc rất lớn, cache được (trang sự kiện, sơ đồ ghế, trạng thái hàng chờ — AP); thiết kế chúng theo cách khác nhau.",
+        "**Phép tính flash sale**: hàng triệu user cho ~15.000 đơn; cho tất cả vào nghĩa là ~100K+ req/s và retry storm, nên hãy cho vào với tốc độ có kiểm soát qua **phòng chờ ảo** với admission token có chữ ký được kiểm tra ở gateway.",
+        "**Ngăn bán lố**: conditional `UPDATE … WHERE status = 'available' … RETURNING` là mặc định (Postgres kiểm tra lại điều kiện sau khi chờ khóa); `SELECT … FOR UPDATE` theo thứ tự cố định (`NOWAIT`) khi buộc phải đọc trước; `SKIP LOCKED` cho ghế tốt nhất còn trống; optimistic versioning chỉ khi ít tranh chấp.",
+        "**Redis holds** (`SET NX EX`, Lua cho all-or-nothing, hash tag trong Cluster, nhả bằng compare-and-delete) là cổng chặn nhanh, không bao giờ là nguồn sự thật — replication bất đồng bộ có thể làm mất giữ chỗ; hãy xác nhận ở DB.",
+        "**Lớp phòng thủ cuối cùng**: `UNIQUE (event_id, seat_id)` trên tickets và `UNIQUE (hold_id)` trên bookings; tồn kho vé tự do là bộ đếm có điều kiện bảo vệ (`WHERE remaining >= $n`), tách thành bucket khi nóng.",
+        "**Giữ chỗ là lease**: 5–10 phút, lazy expiry ngay trong câu lệnh cộng sweeper cho độ tươi, gia hạn một lần khi bắt đầu thanh toán, chỉ xác nhận nếu giữ chỗ hiện tại sở hữu các ghế.",
+        "**Saga thanh toán**: giữ chỗ → authorize → xác nhận ghế (pivot) → capture → phát hành vé; trước pivot thì bù trừ (void + nhả), sau pivot thì retry tới khi xong; idempotency key dẫn xuất từ hold id; lưu trạng thái saga.",
+        "**Cache sơ đồ ghế**: layout bất biến có version cache vĩnh viễn + bitmap tình trạng (1 bit/ghế, ~7,5 KB cho 60K ghế) trong Redis, cache ở edge 1–2 s, làm mới từ event thay đổi tồn kho; dữ liệu cũ tốn UX, không tốn tính đúng đắn.",
+        "**Không bao giờ giữ DB lock xuyên qua lời gọi PSP**; giữ transaction tồn kho thật nhỏ và trên một shard (shard theo `event_id`, shard riêng cho sự kiện cực lớn, scale sẵn trước các đợt mở bán đã biết)."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Hai người mua gửi yêu cầu giữ ghế A-12-07 cùng một thời điểm. Cả hai chạy `UPDATE seats SET status = 'held' … WHERE seat_id = 'A-12-07' AND status = 'available'` trong Postgres ở READ COMMITTED. Chuyện gì xảy ra?",
+      "options": [
+        "Cả hai update đều thành công vì READ COMMITTED không ngăn lost update",
+        "Một update khóa dòng và thành công; update kia chờ, rồi đánh giá lại mệnh đề WHERE trên dòng đã commit, thấy status = 'held' và cập nhật 0 dòng",
+        "Postgres báo lỗi deadlock cho cả hai transaction",
+        "Update thứ hai ghi đè update đầu, người ghi sau cùng thắng"
+      ],
+      "explanation": "Phép kiểm tra còn trống nằm trong mệnh đề WHERE của chính câu lệnh ghi. Khi một UPDATE chờ row lock và transaction kia commit, Postgres kiểm tra lại điều kiện trên phiên bản dòng mới, nên update của người mua thứ hai không khớp dòng nào. Lost update xảy ra khi đọc riêng rồi mới ghi, không phải với conditional update như thế này."
+    },
+    {
+      "id": "q2",
+      "question": "Vì sao optimistic concurrency control (cột version kèm retry) không hợp với phút đầu tiên của một flash sale?",
+      "options": [
+        "Cột version không đánh index được",
+        "Nó đòi hỏi isolation SERIALIZABLE",
+        "Nó giữ row lock suốt thời gian user thanh toán",
+        "Hàng nghìn người mua đọc cùng một version, một người thắng, số còn lại retry liên tục, tạo ra retry storm đúng lúc tranh chấp cao nhất"
+      ],
+      "explanation": "Optimistic locking giả định xung đột hiếm: không tốn gì lúc đầu và thỉnh thoảng mới retry. Khi tranh chấp nặng, gần như mọi lần thử đều xung đột, nên các lần retry nhân tải lên. Conditional update chỉ đơn giản trả về \"đã có người\", hoặc một phòng chờ giảm tranh chấp, hiệu quả hơn."
+    },
+    {
+      "id": "q3",
+      "question": "Vì sao chỉ dùng Redis thì không an toàn để làm nguồn sự thật cho giữ chỗ?",
+      "options": [
+        "Redis không lưu được key có TTL",
+        "Lua script trong Redis không atomic",
+        "Replication của Redis là bất đồng bộ, nên failover có thể làm mất các giữ chỗ đã được xác nhận (và eviction có thể xóa key), khiến hai user cùng giữ một ghế; bước đặt vé vẫn phải được xác nhận trong database",
+        "Redis không hỗ trợ tùy chọn NX cho SET"
+      ],
+      "explanation": "SET với NX và EX, cùng Lua script atomic, khiến Redis thành một cổng chặn nhanh. Nhưng một lệnh ghi đã được primary xác nhận có thể chưa tới replica trước khi failover, và eviction policy khác noeviction có thể xóa key khi thiếu bộ nhớ. Vì thế conditional update trong DB và unique index trên tickets mới là bên quyết định cuối cùng."
+    },
+    {
+      "id": "q4",
+      "question": "Mục đích chính của phần {event:42} trong key Redis hold:{event:42}:A-12-07 là gì?",
+      "options": [
+        "Đó là hash tag của Redis Cluster, đưa mọi key của một sự kiện vào cùng một slot, để một Lua script giữ được nhiều ghế một cách atomic",
+        "Nó mã hóa event id bên trong key",
+        "Nó đặt TTL của key là 42 giây",
+        "Nó khiến key hết hạn khi sự kiện kết thúc"
+      ],
+      "explanation": "Trong Redis Cluster, một script chỉ được chạm vào các key trong một hash slot. Chỉ phần chữ trong dấu ngoặc nhọn được hash, nên mọi ghế của sự kiện 42 rơi vào cùng một slot và việc giữ nhiều ghế theo kiểu all-or-nothing trở nên khả thi. Tác dụng phụ là một sự kiện cực lớn thành một shard nóng, và phòng chờ là thứ bảo vệ nó."
+    },
+    {
+      "id": "q5",
+      "question": "Giữ chỗ 10 phút của một user hết hạn trong lúc thanh toán đang được authorize, và một người mua khác lấy mất ghế. Luồng đặt vé nên làm gì khi bước xác nhận cập nhật 0 dòng?",
+      "options": [
+        "Bán ghế cho cả hai người mua và giải quyết ở cửa sân",
+        "Retry bước xác nhận cho tới khi thành công",
+        "Coi đó là pivot thất bại: void authorization, nhả những gì còn đang giữ và báo user rằng ghế đã mất",
+        "Capture khoản thanh toán và đưa user vào danh sách chờ"
+      ],
+      "explanation": "Bước xác nhận có điều kiện bảo vệ người mua kia, người hiện đang giữ ghế một cách hợp lệ. Retry không thể thành công, còn capture tiền cho những ghế bạn không giao được là sai. Vì luồng authorize trước khi xác nhận, bù trừ là một lần void miễn phí thay vì hoàn tiền. Gia hạn giữ chỗ khi bắt đầu thanh toán khiến trường hợp này hiếm xảy ra."
+    },
+    {
+      "id": "q6",
+      "question": "Trong saga đặt vé giữ chỗ → authorize → xác nhận ghế → capture → phát hành vé, vì sao capture và phát hành vé được retry thay vì bù trừ khi thất bại?",
+      "options": [
+        "Vì PSP không cho phép void các lần capture",
+        "Vì xác nhận ghế là pivot: sau đó booking phải hoàn tất, nên các bước sau là idempotent và được retry tới khi thành công (báo cho người xử lý nếu không được)",
+        "Vì bù trừ chỉ làm được với các bước chỉ đọc",
+        "Vì retry luôn rẻ hơn bù trừ trong mọi trường hợp"
+      ],
+      "explanation": "Các bước trước pivot có thể hoàn tác với chi phí thấp (void, nhả ghế). Một khi ghế đã bán cho khách này, hoàn tác nghĩa là lấy lại ghế sau khi đã báo user rằng họ có ghế. Vì vậy saga chỉ đi tiếp: capture và phát hành vé dùng idempotency key và được retry. Thất bại kéo dài là một sự cố vận hành, không phải thứ saga lặng lẽ bù trừ."
+    },
+    {
+      "id": "q7",
+      "question": "Trong một đợt mở bán, những user vào phòng chờ trước giờ mở bán nên được sắp xếp thế nào?",
+      "options": [
+        "Đúng theo millisecond họ tham gia, để kết nối nhanh nhất thắng",
+        "Theo thứ tự chữ cái của tên tài khoản",
+        "Theo số lần họ refresh trang hàng chờ",
+        "Ngẫu nhiên tại thời điểm mở bán, còn người đến sau được nối tiếp theo thứ tự đến"
+      ],
+      "explanation": "Xếp người đến sớm theo millisecond là thưởng cho bot và script, không phải cho fan. Xáo trộn pre-queue khiến mọi người đến đúng giờ đều ngang nhau, và người đến sau xếp hàng theo kiểu đến trước phục vụ trước. Các phòng chờ thương mại như Queue-it hoạt động theo cách này."
+    },
+    {
+      "id": "q8",
+      "question": "Thiết kế cache sơ đồ ghế nào phù hợp nhất cho flash sale?",
+      "options": [
+        "Query bảng seats cho mỗi request sơ đồ ghế, để dữ liệu luôn chính xác",
+        "Cache layout có version vĩnh viễn trên CDN, và phục vụ tình trạng còn trống dưới dạng bitmap nhỏ từ Redis đứng sau edge cache TTL 1–2 giây, được cập nhật từ event thay đổi tồn kho",
+        "Cache toàn bộ sơ đồ ghế trong 10 phút để bảo vệ database",
+        "Đẩy từng thay đổi ghế tới mọi user đang kết nối qua WebSocket"
+      ],
+      "explanation": "Đọc chính xác từ database sẽ đổ đợt tăng lượt đọc lên đường ghi. Cache 10 phút hiển thị những ghế đã bán từ lâu, còn đẩy mọi thay đổi tới mọi người mua thì rất tốn kém. Tách layout bất biến khỏi một bitmap tình trạng rất nhỏ giữ cho việc đọc rẻ và đủ tươi. Giữ chỗ đằng nào cũng được kiểm tra lại, nên cache cũ chỉ tốn một thông báo \"ghế đã có người\"."
+    },
+    {
+      "id": "q9",
+      "question": "Một hạng vé tự do có 50.000 vé trong một dòng bộ đếm `remaining` duy nhất, và việc mua chậm hẳn đi lúc cao điểm. Cách sửa tốt là gì?",
+      "options": [
+        "Bỏ điều kiện WHERE remaining >= $n để update nhanh hơn",
+        "Đọc bộ đếm từ replica trước khi trừ trên primary",
+        "Chuyển bộ đếm sang trình duyệt và tin vào client",
+        "Tách bộ đếm thành N dòng bucket (hoặc cấp trước từng lô cho các instance ứng dụng) và trừ vào một bucket ngẫu nhiên còn hàng"
+      ],
+      "explanation": "Mọi lần mua cập nhật cùng một dòng, nên tất cả xếp hàng trên một row lock. Chia bucket rải chúng ra N dòng, và tổng là tổng các bucket. Bỏ điều kiện thì bán lố, đọc từ replica thêm dữ liệu cũ mà không giảm tranh chấp, còn tin vào client thì không bao giờ chấp nhận được."
+    },
+    {
+      "id": "q10",
+      "question": "Vì sao inventory service không bao giờ được gọi PSP trong lúc đang giữ row lock trên các ghế?",
+      "options": [
+        "Vì SDK của PSP không chạy được bên trong database transaction",
+        "Vì PSP yêu cầu seat id trong request",
+        "Vì lời gọi PSP có thể mất vài giây hoặc timeout, và mọi người mua khác của những dòng đó phải chờ khóa suốt thời gian ấy",
+        "Vì row lock tự động được nhả trước các lời gọi mạng"
+      ],
+      "explanation": "Thời gian giữ khóa quyết định throughput trên các dòng nóng. Một lời gọi ra ngoài mất nhiều giây bên trong transaction biến một khóa tính bằng millisecond thành khóa tính bằng giây và có thể làm cạn connection. Giữ chỗ, lưu dưới dạng trạng thái trên dòng có thời hạn, làm thay việc của khóa: lấy nó trong một transaction ngắn, gọi PSP bên ngoài mọi transaction, rồi xác nhận có điều kiện."
+    }
+  ]
+}

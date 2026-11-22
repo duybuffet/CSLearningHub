@@ -1,0 +1,241 @@
+{
+  "sourceHash": "a5a3192cbb75",
+  "title": "Thiết kế: Web crawler",
+  "tagline": "Thiết kế một web crawler lịch sự và scale được: URL frontier với queue theo từng host, cache robots.txt và DNS, dedup URL và nội dung bằng Bloom filter và SimHash, ưu tiên recrawl, phòng thủ crawler trap và những con số đằng sau.",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Web crawler trông như chương trình đơn giản nhất thế giới: lấy một URL, tải trang, trích link, lặp lại. Một script hai mươi dòng là làm được. Câu interview \"thiết kế một web crawler\" là về mọi thứ mà script đó làm sai khi lên tới một tỉ trang: nó dội hàng trăm request song song vào một site và bị chặn, nó tải cùng một trang dưới năm mươi URL khác nhau, nó rơi vào một cuốn lịch vô tận và không bao giờ thoát ra, nó mất một phần ba thời gian để chờ DNS, và nó không biết trong mười tỉ link tìm được, link nào đáng tải tiếp theo.\n\nLõi của thiết kế là **URL frontier** — cấu trúc dữ liệu quyết định *tải gì tiếp theo* trong khi vẫn đảm bảo **politeness** (không bao giờ làm quá tải một host) và **priority** (tải trang quan trọng và trang đã thay đổi trước). Xung quanh nó là đội fetcher, cache robots.txt và DNS, một lớp dedup hai tầng (đã thấy **URL** này chưa? đã thấy **nội dung** này chưa?), kho lưu nội dung, và một recrawl scheduler giữ cho index luôn mới.\n\nChương này đi theo khung interview (requirements → estimation → interface → data model → high-level design → deep dive → bottleneck). Các deep dive gồm frontier kiểu Mercator với front queue và back queue, các quy tắc robots.txt theo RFC 9309, cache DNS, chuẩn hóa URL, Bloom filter và phát hiện trang gần trùng bằng SimHash, ưu tiên và recrawl thích ứng, crawler trap, và cách chia toàn bộ hệ thống ra hàng trăm máy."
+    },
+    {
+      "type": "diagram",
+      "caption": "Vòng lặp crawl. Mọi mũi tên quay lại frontier đều đi qua bước chuẩn hóa và bộ lọc \"đã thấy\"; mọi trang đều qua bước kiểm tra fingerprint nội dung trước khi được lưu."
+    },
+    {
+      "type": "analogy",
+      "title": "Người điều tra dân số có văn hóa",
+      "content": "Hãy hình dung một văn phòng điều tra dân số phải ghé thăm mọi ngôi nhà trong nước, và ghé lại những nhà có người ở thay đổi thường xuyên. Văn phòng có hàng nghìn nhân viên thực địa. Quy tắc: không bao giờ cử hai người tới cùng một nhà cùng lúc, chờ một khoảng lịch sự giữa các lần gõ cửa, tôn trọng biển \"miễn tiếp khách\" trên cổng (robots.txt), và đừng phí chuyến đi vào những ngôi nhà đã đếm dưới một tên đường khác (URL dedup) hay những căn nhà mẫu giống hệt nhau trên mọi con phố (dedup nội dung).\n\nVăn phòng chính có một **bảng cần ghé thăm** rất lớn. Bảng được sắp theo mức quan trọng (tòa thị chính trước cái kho trong vườn) nhưng gom theo từng nhà, và mỗi nhà có một ghi chú \"lần gõ cửa tiếp theo được phép lúc 10:32\". Nhân viên lấy ngôi nhà kế tiếp đã tới giờ. Có những con phố là mê cung do kẻ tinh nghịch dựng lên, sinh ra số nhà mới mãi không dừng (crawler trap) — nên mỗi con phố có một hạn mức số lần ghé thăm.\n\nTấm bảng đó chính là URL frontier. Mọi thứ khác trong thiết kế tồn tại để cung cấp cho nó những địa chỉ sạch và giữ cho các lần gõ cửa luôn lịch sự."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 1 — Requirements",
+      "content": "Hỏi trước tiên: **crawl để làm gì?** Một search index, một kho lưu trữ (Internet Archive, Common Crawl), theo dõi giá trên một danh sách site đã biết, hay thu thập dữ liệu training — mỗi mục đích thay đổi yêu cầu về độ mới, phạm vi và storage. Giả sử đây là crawler đa dụng cho search index.\n\n**Chức năng:**\n- Bắt đầu từ các seed URL; khám phá URL mới từ link và sitemap.\n- Tải trang HTML (tùy chọn PDF và ảnh), trích text và link, lưu nội dung thô và metadata cho bước index phía sau.\n- **Recrawl** để index luôn mới; trang thay đổi thường xuyên thì crawl thường xuyên hơn.\n- Bỏ qua trùng lặp: cùng một URL dưới các cách viết khác nhau, và cùng một nội dung dưới các URL khác nhau.\n\n**Phi chức năng:**\n- **Politeness**: tối đa một kết nối tới mỗi host cùng lúc với độ trễ giữa các request, tuân thủ robots.txt, tự giới thiệu bằng một User-Agent có link tới trang liên hệ.\n- **Scalability**: hàng tỉ trang mỗi tháng trên hàng trăm máy.\n- **Robustness**: HTML lỗi, server chậm hoặc thù địch, không gian URL vô hạn, crash giữa chừng (tiếp tục được mà không phải bắt đầu lại).\n- **Ưu tiên và độ mới** quan trọng hơn sự đầy đủ: web thực tế là vô hạn, nên bạn sẽ không bao giờ crawl được \"mọi thứ\".\n- **Extensibility**: kiểu nội dung mới và bước xử lý mới cắm vào được mà không phải thiết kế lại.\n\n**Ngoài phạm vi:** ranking và bản thân search index, và render các trang nặng JavaScript (nhắc tới như một tầng riêng, đắt đỏ)."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 2 — Estimation",
+      "content": "Giả sử **1 tỉ trang mỗi tháng**.\n- **Tốc độ fetch**: 10^9 ÷ (30 × 86,400 s) ≈ **385 trang/s** trung bình; lên kế hoạch cho ~800/s lúc cao điểm.\n- **Kích thước trang**: giả sử ~100 KB HTML và header mỗi trang. 10^9 × 100 KB = **100 TB/tháng** dữ liệu thô; HTML nén được khoảng 5×, nên lưu ~20 TB/tháng, ~1.2 PB dữ liệu thô mỗi năm trước khi nén.\n- **Bandwidth**: 385 × 100 KB ≈ 38.5 MB/s ≈ **310 Mbps** trung bình — khiêm tốn. Bandwidth không phải nút thắt; **latency và politeness** mới là.\n- **Concurrency** (định luật Little, L = λ × W): với 385 trang/s và thời gian fetch trung bình ~1 s, bạn cần ~400 request đang bay cùng lúc; với host chậm 5–10 s ở phần đuôi, hãy chuẩn bị **hàng nghìn** kết nối đồng thời, nghĩa là async I/O chứ không phải một thread cho mỗi request.\n- **Giới hạn politeness**: với tối đa một request mỗi giây cho mỗi host, bạn cần ít nhất ~400 host *khác nhau* đang hoạt động ở mọi thời điểm. Frontier phải xen kẽ các host, không phải vét cạn từng site một.\n- **Tập \"đã thấy\" của URL**: mỗi trang cho ~50 link, nên 50 tỉ lần xuất hiện link mỗi tháng, phần lớn là trùng. Với 10 tỉ URL khác nhau, một Bloom filter ở tỉ lệ false positive 1% cần ~9.6 bit mỗi URL ≈ **12 GB** với 7 hash function — vừa RAM của vài máy. Một tập chính xác gồm hash 8 byte sẽ tốn ~80 GB.\n- **Scale lên 10×** (10 tỉ trang/tháng) thì mọi con số trên tăng tuyến tính — đó là lý do thiết kế phải chia partition gọn gàng."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 3–4 — Interface và data model",
+      "content": "Crawler không có API công khai; \"API\" là hợp đồng giữa các thành phần. Phác ra để interviewer thấy các ranh giới:\n- `frontier.add(urls[], priority, discoveredFrom)` và `frontier.next(workerId) → { url, host, deadline }` — frontier sở hữu politeness; fetcher không bao giờ tự quyết khi nào được gọi một host.\n- `fetcher.fetch(url) → { status, headers, body, finalUrl, fetchedAt, timings }`, publish một event `PageFetched`.\n- `PageFetched` → parser → `LinksExtracted { urls[] }` và `ContentStored { urlHash, contentHash, simhash, storageRef }`.\n- Một giao diện quản trị: `POST /seeds`, `POST /hosts/{host}/block`, `GET /stats` (trang/s, tỉ lệ lỗi, kích thước frontier theo từng mức priority).\n\n**Data model:**\n- **Bảng URL** (wide-column store như Bigtable/HBase/Cassandra, hoặc RocksDB đã shard), key theo `urlHash`: `normalizedUrl, host, status, lastFetchedAt, nextFetchAt, priority, httpStatus, etag, lastModified, contentHash, simhash, failCount, depth`.\n- **Bảng host** key theo host: `robotsTxt, robotsFetchedAt, crawlDelay, ip, ipResolvedAt, nextAllowedAt, errorRate, pageBudgetRemaining`.\n- **Kho nội dung**: response thô được append vào các file **WARC** (định dạng lưu trữ web ISO 28500 mà Internet Archive và Common Crawl dùng), mỗi file ~1 GB, đã nén, trong object storage; bảng URL lưu `(warcFile, offset, length)`.\n- **Index fingerprint**: `contentHash → canonical urlHash` cho trùng chính xác; các bảng SimHash cho trang gần trùng.\n\nChia partition cả bảng URL lẫn frontier **theo host** (hash của registered domain), để mọi URL của một host nằm trên một partition. Khi đó politeness trở thành quyết định cục bộ, không cần distributed lock."
+    },
+    {
+      "type": "diagram",
+      "caption": "High-level design, chia partition theo host. Mỗi node crawler sở hữu một phần các host: frontier, fetcher, cache robots và DNS của riêng nó. Link tới host do node khác sở hữu được chuyển tiếp sang node đó."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 5 — Đi qua high-level design",
+      "content": "1. **Seed** (các domain phổ biến, sitemap, URL đã biết từ trước) được chuẩn hóa và định tuyến theo hash của host tới node sở hữu host đó.\n2. **Frontier** của node chọn URL kế tiếp: priority cao nhất trong số các host mà bộ đếm politeness đã hết hạn.\n3. Một **fetcher** kiểm tra **robots.txt** đã cache cho host (tải về trước nếu chưa có hoặc đã cũ hơn 24 giờ), resolve host qua **DNS cache**, rồi tải trang với timeout cho connect, byte đầu tiên và tổng thời gian, giới hạn kích thước body, và giới hạn số lần redirect.\n4. **Parser** trích text, canonical link (`<link rel=\"canonical\">`), các chỉ thị `noindex`/`nofollow` và link đi ra.\n5. **Dedup nội dung** tính một hash chính xác và một SimHash; trang trùng được ghi nhận (có ích cho canonicalization) nhưng không lưu lại lần nữa.\n6. Nội dung mới được append vào một file **WARC** trong object storage và một event được phát cho các indexer.\n7. Link trích được được **chuẩn hóa**, lọc (scheme, độ dài, phần mở rộng file, host bị chặn, độ sâu, heuristic phát hiện trap), kiểm tra với bộ lọc **URL đã thấy** rồi định tuyến tới frontier của node sở hữu kèm một priority.\n8. **Recrawl scheduler** đặt `nextFetchAt` cho mọi URL đã tải dựa trên độ quan trọng và tốc độ thay đổi quan sát được, rồi đưa nó trở lại frontier khi tới hạn.\n\nMọi giai đoạn giao tiếp qua queue hoặc log đã chia partition, nên một parser chậm không bao giờ chặn fetcher, và một node bị crash sẽ phát lại từ checkpoint gần nhất."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 1 — URL frontier: priority gặp politeness",
+      "content": "Thiết kế kinh điển đến từ crawler **Mercator** (Heydon và Najork, 1999) và là thiết kế nên vẽ trong interview. Nó có hai lớp:\n\n**Front queue — priority.** F queue, mỗi queue một mức priority (ví dụ 1 = trang chủ của một site lớn, F = trang sâu trên một host vô danh). Một prioritizer gán mức cho mỗi URL từ các tín hiệu như độ quan trọng dựa trên link (điểm kiểu PageRank), uy tín domain, mức độ thường xuyên thay đổi của trang, và việc trang có trong sitemap hay không. Một selector lấy từ các front queue với thiên hướng ưu tiên cao, nhưng không tuyệt đối, để việc priority thấp không bị bỏ đói.\n\n**Back queue — politeness.** B queue, mỗi queue chứa URL của **đúng một host**, cộng một min-heap key theo thời điểm mỗi host được phép liên hệ lần tiếp theo. Khi một worker cần việc, nó pop heap: host có `nextAllowedAt` sớm nhất. Sau khi fetch, thời điểm của host được đẩy lùi thêm độ trễ politeness và host quay lại heap. Khi một back queue rỗng, nó được nạp lại từ front queue bằng URL của một host mới. Một nguyên tắc phổ biến (từ thiết kế Mercator như mô tả trong giáo trình IR của Manning, Raghavan và Schütze) là khoảng **gấp ba số back queue so với số fetcher thread**, để worker gần như không bao giờ phải chờ.\n\n**Chờ bao lâu giữa các request?** Tôn trọng `Crawl-delay` nếu bạn chọn hỗ trợ nó (Bing có, Google bỏ qua), backoff khi gặp `429` và `503` (tôn trọng `Retry-After`), và ngoài ra dùng độ trễ thích ứng: một heuristic phổ biến là chờ lâu hơn một bậc độ lớn so với thời gian lần fetch trước, nên một server đang vật lộn sẽ tự động nhận ít request hơn. Site lớn chịu được tải cao hơn có thể được cấp một pool nhỏ các kết nối song song — một cách có chủ đích, không bao giờ do vô tình.\n\n**Lưu bền vững.** Frontier giữ hàng tỉ URL, nên nó không thể chỉ nằm trong RAM: giữ phần đầu của mỗi queue trong bộ nhớ và đổ phần còn lại xuống đĩa (một store dạng log-structured), và checkpoint để việc restart node không làm mất hay tải lại mọi thứ."
+    },
+    {
+      "type": "diagram",
+      "caption": "Frontier kiểu Mercator. Front queue sắp theo priority; mỗi back queue giữ một host; một heap các thời điểm \"được phép tiếp theo\" quyết định worker nhận host nào, nên không host nào bị gọi hai lần trong khoảng trễ politeness của nó."
+    },
+    {
+      "type": "code_example",
+      "explanation": "Chạy bằng Node 23+ (`node frontier.ts`). Mỗi host nằm trong heap đúng một lần khi nó còn URL, key theo thời điểm nó được liên hệ lần tới, nên `next()` có độ phức tạp O(log H) với H host. Demo cho thấy hành vi cốt lõi: hai host nhỏ được phục vụ ngay, nhưng `big.example` chỉ được fetch mỗi giây một lần dù nó có bao nhiêu URL trong queue. Trong crawler thật, `delayMs` sẽ đọc `Crawl-delay`, `Retry-After` và thời gian response lần trước, và worker sẽ ngủ cho tới `heap[0].readyAt` thay vì quay vòng liên tục.",
+      "label": "Politeness theo từng host bằng min-heap"
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 2 — robots.txt và DNS",
+      "content": "**robots.txt** được chuẩn hóa thành **RFC 9309** (Robots Exclusion Protocol, tháng 9/2022). Những quy tắc nên biết chính xác:\n- Nó áp dụng theo **scheme + host + port**: `https://example.com/robots.txt` không nói gì về `http://shop.example.com`.\n- Các group được chọn theo `User-agent`; trong một group, **path khớp cụ thể nhất (dài nhất)** thắng giữa `Allow` và `Disallow`, và khi một rule allow và một rule disallow cụ thể như nhau thì `Allow` nên thắng. `*` và `$` được hỗ trợ làm ký tự đại diện.\n- Nếu tải robots.txt trả về **4xx** (\"unavailable\"), crawler được crawl mọi thứ. Nếu trả về **5xx** hoặc host không truy cập được (\"unreachable\"), hãy coi như **cấm hoàn toàn** — một server đang hỏng là lý do để lùi lại, không phải để crawl mạnh hơn.\n- Crawler **không nên dùng bản cache quá 24 giờ** (trừ khi file không truy cập được), và phải parse **ít nhất 500 KiB đầu tiên**.\n- `Crawl-delay` **không** có trong RFC; nó là một phần mở rộng không chuẩn mà một số crawler tôn trọng. Các dòng `Sitemap:` là một nguồn khám phá hữu ích.\nNgoài robots.txt, hãy tôn trọng `<meta name=\"robots\" content=\"noindex, nofollow\">` ở cấp trang và header `X-Robots-Tag` cho những gì bạn index và follow.\n\n**DNS** là một nút thắt ẩn. Một lần tra cứu nguội có thể mất hàng chục tới hàng trăm millisecond, các thư viện resolver chuẩn thường là đồng bộ (trong Node.js, `dns.lookup` chạy trên thread pool của libuv, còn `dns.resolve*` dùng mạng một cách bất đồng bộ), và crawler phải resolve hàng triệu host khác nhau. Chạy một **caching resolver cục bộ** trên mỗi node (ví dụ Unbound), cache kết quả theo TTL với một ngưỡng sàn hợp lý, **resolve trước** cho các host sắp lên đầu frontier, và giữ IP của từng host trong bảng host. Đồng thời áp politeness **theo IP**, không chỉ theo hostname: hàng nghìn site nhỏ trên cùng một IP shared hosting thực chất là một server vật lý."
+    },
+    {
+      "type": "diagram",
+      "caption": "Fetch một URL. robots.txt và DNS đều được cache theo host, nên trường hợp thông thường chỉ là hai lần tra cục bộ rồi một HTTP request."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 3 — Dedup: URL và nội dung",
+      "content": "**Tầng 1 — chuẩn hóa URL.** Cùng một trang ẩn sau nhiều cách viết: `HTTP://Example.com:80/a/../b#top` và `http://example.com/b` là một tài nguyên. Chuẩn hóa trước mọi lần tra: viết thường scheme và host, bỏ port mặc định và fragment, giải các đoạn `.` và `..`, chuẩn hóa percent-encoding, bỏ các tham số tracking đã biết (`utm_*`, `gclid`, `fbclid`) và session ID, và (như một lựa chọn chính sách) sắp xếp tham số query. Một số quy tắc là riêng cho từng site; hãy tôn trọng `<link rel=\"canonical\">` và học các mẫu trùng lặp từ kết quả dedup nội dung.\n\n**Tầng 2 — \"đã thấy URL này chưa?\"** ở quy mô 10 tỉ URL:\n- Một **Bloom filter**: một mảng bit cộng k hash function. Nó có thể nói \"chắc chắn mới\" hoặc \"có lẽ đã thấy\", không bao giờ \"chắc chắn đã thấy\". Một false positive nghĩa là bạn **bỏ qua một URL thực ra là mới** — chấp nhận được ở mức 1% cho việc khám phá, vì trang quan trọng thường được link tới nhiều lần. Không xóa được phần tử (dùng counting Bloom filter hoặc xây lại định kỳ).\n- Một **tập chính xác** các URL hash trong RocksDB hoặc chính bảng URL, thường đặt sau Bloom filter: Bloom nói \"mới\" thì không cần đọc đĩa, ngược lại thì xác nhận trên đĩa.\n\n**Tầng 3 — \"đã thấy nội dung này chưa?\"** Các nghiên cứu web quy mô lớn cho thấy một tỉ lệ lớn trang — con số khoảng 30% thường được trích — là trùng chính xác hoặc gần trùng (mirror, bản thân thiện cho in ấn, bài báo được đăng lại, trang chỉ khác nhau ở một quảng cáo hay một timestamp).\n- Dedup **chính xác**: SHA-256 của body đã chuẩn hóa. Bắt được mirror; bỏ sót bản gần giống.\n- Phát hiện **gần trùng** bằng **SimHash** (kỹ thuật của Charikar; bài báo năm 2007 của Google, tác giả Manku, Jain và Das Sarma, dùng fingerprint SimHash 64 bit trên 8 tỉ trang và coi các fingerprint cách nhau Hamming distance tối đa 3 là trùng). Tài liệu giống nhau cho ra fingerprint chỉ khác vài bit. Tìm mọi fingerprint trong phạm vi 3 bit của một fingerprint mới được làm bằng cách chia 64 bit thành các khối và giữ vài bảng được sắp theo các hoán vị khối khác nhau — theo nguyên lý chuồng bồ câu, hai fingerprint cách nhau tối đa 3 bit phải trùng khớp hoàn toàn ở ít nhất một trong 4 khối.\n- **MinHash** với locality-sensitive hashing là lựa chọn thay thế khi bạn quan tâm tới độ tương đồng Jaccard của các tập shingle."
+    },
+    {
+      "type": "code_concept",
+      "explanation": "Chạy bằng Node 23+. Parser `URL` theo chuẩn WHATWG đã làm sẵn phần chuẩn hóa nhàm chán (viết thường host, bỏ port mặc định, giải dot-segment); crawler thêm chính sách: bỏ fragment và tham số tracking, sắp xếp query. Kích thước Bloom filter theo công thức m = −n·ln(p) / (ln 2)² và k = (m/n)·ln 2: khoảng 9.6 bit và 7 hash cho mỗi URL ở tỉ lệ false positive 1%, nên 10 tỉ URL cần ~12 GB. Tỉ lệ false positive đo được khớp với mục tiêu 1%.",
+      "label": "Chuẩn hóa URL + Bloom filter"
+    },
+    {
+      "type": "code_example",
+      "explanation": "Mỗi shingle 3 từ được hash thành 64 bit và bỏ phiếu +1 hoặc −1 cho từng vị trí bit; fingerprint giữ các bit có tổng dương. Đổi vài shingle (một dòng quảng cáo mới) chỉ làm vài tổng đổi dấu, nên các fingerprint chỉ lệch nhau một hai bit, trong khi một trang khác hẳn rơi rất xa. Một cryptographic hash của chính hai trang gần trùng đó sẽ khác nhau khoảng một nửa số bit — vô dụng cho câu hỏi \"gần giống nhau\". Dùng MD5 ở đây không sao vì đây không phải mục đích bảo mật.",
+      "label": "Phát hiện gần trùng bằng SimHash"
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 4 — Ưu tiên và recrawl",
+      "content": "Bạn sẽ không bao giờ tải được toàn bộ web, nên **thứ tự chính là sản phẩm**. Các tín hiệu cho priority:\n- **Độ quan trọng**: điểm dựa trên link (kiểu PageRank) tính offline trên link graph, uy tín ở cấp domain, việc có mặt trong sitemap, tín hiệu traffic nếu bạn có.\n- **Nhu cầu độ mới**: trang chủ báo tin tức đổi mỗi phút; một bài blog lưu trữ từ 2014 không bao giờ đổi. Ước lượng tốc độ thay đổi của mỗi trang từ lịch sử: nếu trang đã đổi kể từ lần fetch trước, rút ngắn khoảng ghé lại (ví dụ giảm một nửa, xuống tới một mức sàn); nếu không, kéo dài nó (lên tới một mức trần). Nghiên cứu về độ mới khi crawl (Cho và Garcia-Molina) cho thấy phân bổ công sức recrawl hợp lý theo tốc độ thay đổi tốt hơn việc ghé lại mọi thứ đều nhau.\n- **Chi phí**: host chậm hoặc hay lỗi nhận priority hiệu dụng thấp hơn.\n\n**Làm recrawl thật rẻ.** Lưu header `ETag` và `Last-Modified` rồi gửi `If-None-Match` / `If-Modified-Since`; một `304 Not Modified` chỉ tốn một round trip và không có body. Dùng giá trị `<lastmod>` của sitemap làm gợi ý (chúng thường sai, nên hãy cân theo độ chính xác trong quá khứ). Các giao thức push như **IndexNow** cho phép site báo thay đổi cho các search engine tham gia thay vì chờ được recrawl.\n\nRecrawl scheduler là một bài toán delayed job: mỗi URL đã tải có một `nextFetchAt`, và một scanner đưa các URL tới hạn trở lại frontier theo priority của chúng (xem chương Distributed Job Scheduler để biết cách chạy việc đó một cách tin cậy)."
+    },
+    {
+      "type": "diagram",
+      "caption": "Vòng đời của một bản ghi URL. Mọi URL đã tải đều vòng lại qua trạng thái \"scheduled\" với khoảng ghé lại thích ứng theo mức độ trang thực sự thay đổi."
+    },
+    {
+      "type": "explanation",
+      "title": "Deep dive 5 — Trap, JavaScript và storage",
+      "content": "**Crawler trap** là các không gian URL không có điểm kết thúc, do vô tình hoặc cố ý: lịch có link \"tháng sau\" mãi mãi, faceted search với mọi tổ hợp bộ lọc, session ID gắn vào mọi link, lỗi link tương đối sinh ra `/a/b/a/b/a/b/…`, và soft 404 (trang \"không tìm thấy\" được trả với `200 OK`, rồi lại link tới thêm nhiều bản của chính nó). Cách phòng thủ, đều rẻ:\n- **Độ dài URL tối đa** (khoảng 2,000 ký tự) và **độ sâu path tối đa**.\n- Phát hiện **đoạn path lặp lại** và sự bùng nổ tổ hợp tham số query trên mỗi path.\n- **Hạn mức số trang theo host** gắn với độ quan trọng của host — một host vô danh nhận hàng nghìn trang chứ không phải hàng triệu, cho tới khi nó chứng tỏ xứng đáng hơn.\n- **Phát hiện soft 404**: tải một URL ngẫu nhiên không tồn tại trên host một lần, lấy fingerprint của response, và coi các trang khớp là 404.\n- Timeout chặt và giới hạn kích thước body để chống response nhỏ giọt chậm rãi và response khổng lồ.\n\n**Trang render bằng JavaScript.** Nhiều site hiện đại chỉ gửi một vỏ HTML rỗng. Render chúng cần một headless browser, đắt hơn một bậc độ lớn (hoặc hơn) mỗi trang so với một HTTP fetch. Hãy coi việc render là một **tầng riêng**: fetch HTML trước, và chỉ đưa trang vào hàng đợi render khi HTML thô thiếu nội dung hoặc link và trang đủ quan trọng để xứng đáng với chi phí đó.\n\n**Storage.** Append response thô vào các file **WARC** (đã nén, mỗi file ~1 GB) trong object storage — ghi tuần tự, rẻ, phát lại được để parse lại bằng một parser tốt hơn sau này. Giữ metadata theo URL trong một wide-column store key theo URL hash. Các hệ thống phía sau (indexer, bộ dựng link graph) đọc file WARC hoặc tiêu thụ event `ContentStored`. Common Crawl công bố các đợt crawl hằng tháng gồm vài tỉ trang theo đúng định dạng này."
+    },
+    {
+      "type": "explanation",
+      "title": "Bước 7 — Scale, bottleneck và lỗi thường gặp",
+      "content": "**Chia partition theo host.** Hash registered domain (hoặc host) tới một node bằng consistent hashing (xem chương Consistent Hashing). Node sở hữu giữ queue frontier, robots.txt, entry DNS và bộ đếm politeness của host đó, nên politeness không cần phối hợp. Link trích được cho host khác được gom lô và chuyển tiếp tới chủ sở hữu của chúng. Khi node tham gia hoặc rời đi, chỉ một phần host phải di chuyển.\n\n**Địa lý.** Fetcher đặt gần các server mà nó crawl giúp giảm latency; một crawler đa region gán host cho region gần IP của host nhất.\n\n**Bottleneck và cách chúng lộ ra:**\n- **Vài host khổng lồ**: một site có 100 triệu trang với một request mỗi giây cần ba năm. Thương lượng tốc độ cao hơn hoặc chấp nhận phần đuôi dài của nó được crawl chậm; đừng bao giờ \"song song hóa\" để lách politeness.\n- **DNS và thiết lập kết nối**: sửa bằng caching resolver, HTTP keep-alive theo host, và HTTP/2 nếu được hỗ trợ.\n- **Bộ nhớ frontier**: hàng tỉ URL — chỉ giữ phần đầu queue trong RAM và đổ phần còn lại xuống đĩa.\n- **Partition nóng**: một host nhiều link do một node sở hữu; tách các host rất lớn ra vài node với một rate limiter dùng chung.\n- **Lỗi và restart**: checkpoint frontier và tập đã thấy định kỳ; phát lại log các URL được khám phá kể từ checkpoint gần nhất. Tải lại vài trang thì không sao; mất frontier thì có.\n- **Giám sát**: trang/s, tỉ lệ lỗi fetch theo loại, số lần robots.txt từ chối, kích thước frontier theo priority, tỉ lệ trùng lặp, và tốc độ request theo từng host (cảnh báo nếu host nào vượt quá ngân sách politeness của nó).\n\n**Lỗi thường gặp cần tránh:**\n- Một FIFO queue toàn cục — nó vét cạn từng site một và DDoS site đó.\n- Quên robots.txt, hoặc cache nó mãi mãi, hoặc coi robots.txt trả 5xx là \"cho phép tất cả\".\n- Không chuẩn hóa URL, khiến tập đã thấy đầy những bản trùng của cùng các trang.\n- Nghĩ rằng false positive của Bloom filter gây ra fetch trùng — nó gây ra việc *bỏ lỡ* URL mới.\n- Chỉ dedup nội dung bằng hash chính xác, bỏ sót các trang gần trùng chỉ khác nhau một timestamp.\n- Không có phòng thủ trap hay hạn mức theo host.\n- Fetch đồng bộ, một thread cho mỗi request, làm concurrency bị giới hạn thấp xa so với mức mà crawl bị ràng buộc bởi politeness cần."
+    },
+    {
+      "type": "explanation",
+      "title": "Câu hỏi này xuất hiện thế nào trong interview",
+      "content": "**Đề bài thường gặp:** \"Thiết kế web crawler cho một search engine.\" \"Crawl 1 tỉ trang mỗi tháng.\" \"Thiết kế crawler theo dõi giá trên 10,000 site thương mại điện tử.\" Câu hỏi nối tiếp: \"Làm sao tránh làm quá tải website?\", \"Làm sao tránh crawl cùng một trang hai lần?\", \"Phát hiện trang gần trùng thế nào?\", \"Quyết định recrawl cái gì ra sao?\", \"Chuyện gì xảy ra khi một máy chết?\"\n\n**Câu trả lời mid-level nói:** một queue URL, một pool worker tải trang, một parser trích link đưa ngược lại vào queue, một hash set để tránh ghé lại URL, lưu trang lên S3, tôn trọng robots.txt.\n\n**Câu trả lời senior bổ sung:**\n- **Frontier hai lớp**: front queue theo priority và back queue theo từng host với heap thời điểm sẵn sàng — politeness được đảm bảo bởi cấu trúc, không phải bởi hy vọng.\n- **Chia partition theo host** để trạng thái politeness, robots và DNS là cục bộ; link được định tuyến tới chủ sở hữu.\n- **Hành vi cụ thể theo RFC 9309** (cache 24 giờ, xử lý 4xx khác 5xx, path khớp dài nhất thắng) và politeness theo IP.\n- **Con số**: ~400 trang/s cho 1 tỉ/tháng, định luật Little cho concurrency, Bloom filter ~12 GB cho 10 tỉ URL ở 1%, và cái giá thực sự của một false positive.\n- **Ba tầng dedup** (chuẩn hóa, URL đã thấy, nội dung với SimHash) và vì sao mỗi tầng tồn tại.\n- **Recrawl thích ứng** với conditional GET, phòng thủ trap bằng hạn mức theo host, và một tầng render riêng cho JavaScript.\n\n**Câu chốt mẫu:** \"Phần khó của crawler không phải là fetch, mà là quyết định fetch gì tiếp theo mà không bất lịch sự. Tôi sẽ chia crawl theo host, cho mỗi host một queue riêng với thời điểm 'được phép tiếp theo', và để worker luôn lấy host sẵn sàng sớm nhất — như vậy có politeness mà không cần distributed lock nào.\""
+    },
+    {
+      "type": "callout",
+      "content": "**Politeness là yêu cầu pháp lý và đạo đức, không phải thứ có thì tốt.** Một crawler bất lịch sự không khác gì một cuộc tấn công từ chối dịch vụ: nó khiến dải IP bị chặn, kéo theo khiếu nại lạm dụng gửi tới cloud provider của bạn, và có thể tạo rủi ro pháp lý. Định danh crawler bằng User-Agent rõ ràng kèm URL liên hệ, tuân thủ robots.txt và rate limit, lùi lại khi gặp lỗi, và tôn trọng điều khoản của site. Interviewer sẽ để ý khi politeness là thứ đầu tiên bạn thiết kế chứ không phải thứ cuối cùng."
+    },
+    {
+      "type": "callout",
+      "content": "**Những con số nên thuộc:** 1 tỉ trang/tháng ≈ 385 trang/s; 100 KB/trang ≈ 100 TB/tháng dữ liệu thô; Bloom filter ≈ 9.6 bit/phần tử và 7 hash ở FPR 1% (10 tỉ URL ≈ 12 GB); SimHash 64 bit với Hamming distance ≤ 3 cho trang gần trùng; robots.txt cache ≤ 24 h, parse ≥ 500 KiB (RFC 9309); ~3 back queue cho mỗi fetcher thread (nguyên tắc của Mercator)."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Frontier chính là thiết kế**: front queue cho priority, back queue mỗi cái một host, và một min-heap các thời điểm \"được phép tiếp theo\" để worker luôn lấy host sẵn sàng sớm nhất.",
+        "**Chia partition theo host** (consistent hashing): mỗi node sở hữu queue, robots.txt, DNS và bộ đếm politeness của các host của nó, nên politeness không cần distributed lock.",
+        "**Politeness**: một kết nối mỗi host (và mỗi IP), độ trễ thích ứng, tôn trọng `429`/`503` và `Retry-After`; `Crawl-delay` không phải chuẩn.",
+        "**RFC 9309**: theo scheme+host+port, path khớp dài nhất thắng (Allow thắng khi ngang nhau), cache ≤ 24 h, 4xx = cho phép tất cả, 5xx/không truy cập được = cấm tất cả, parse ≥ 500 KiB.",
+        "**DNS là nút thắt ẩn**: caching resolver cục bộ, resolve trước cho host sắp tới lượt, giữ IP trong bảng host.",
+        "**Ba tầng dedup**: chuẩn hóa URL, Bloom filter cho URL đã thấy (false positive bỏ qua một URL mới; nó không bao giờ fetch lại), và fingerprint nội dung — SHA-256 cho trùng chính xác, SimHash 64 bit trong phạm vi 3 bit cho gần trùng.",
+        "**Estimation**: 1 tỉ trang/tháng ≈ 385/s; bandwidth khiêm tốn, latency và politeness mới chi phối; định luật Little cho ra concurrency cần thiết.",
+        "**Recrawl thích ứng** theo độ quan trọng và tốc độ thay đổi quan sát được, với conditional GET (`ETag`, `If-Modified-Since`) để trang không đổi chỉ tốn một 304.",
+        "**Phòng thủ trap** bằng giới hạn độ dài và độ sâu URL, phát hiện đoạn lặp, phát hiện soft 404 và hạn mức trang theo host; render JavaScript ở một tầng riêng, đắt đỏ.",
+        "**Lưu trang thô trong file WARC** trên object storage và metadata trong wide-column store; checkpoint frontier để crash chỉ tốn vài phút, không tốn cả đợt crawl."
+      ]
+    }
+  ],
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Tại sao một crawler production giữ một back queue cho mỗi host thay vì một FIFO queue toàn cục chứa URL?",
+      "options": [
+        "Vì FIFO queue không chứa được quá một triệu URL",
+        "Để mỗi host chỉ bị tối đa một worker liên hệ tại một thời điểm, có độ trễ giữa các request, trong khi worker vẫn bận rộn với các host khác",
+        "Vì queue theo host loại bỏ nhu cầu dùng robots.txt",
+        "Để URL được sắp xếp theo bảng chữ cái trong mỗi host"
+      ],
+      "explanation": "Link thường tụm theo host: một FIFO toàn cục sẽ đưa cho worker hàng trăm URL liên tiếp của cùng một site, chẳng khác gì tấn công nó. Với một back queue cho mỗi host và một heap các thời điểm \"được phép tiếp theo\", politeness được cấu trúc dữ liệu đảm bảo, và worker luôn tìm được một host khác đang sẵn sàng."
+    },
+    {
+      "id": "q2",
+      "question": "Request của crawler tới `https://example.com/robots.txt` trả về `503 Service Unavailable`. RFC 9309 nói crawler nên làm gì?",
+      "options": [
+        "Coi site là được phép hoàn toàn, vì không có quy tắc nào",
+        "Dùng robots.txt của `http://example.com` thay thế",
+        "Retry robots.txt mỗi giây cho tới khi thành công",
+        "Tạm coi site là bị cấm hoàn toàn, vì server không truy cập được hoặc đang lỗi"
+      ],
+      "explanation": "RFC 9309 phân biệt \"unavailable\" (4xx: được crawl) với \"unreachable\" (5xx hoặc lỗi mạng: coi như cấm hoàn toàn). Một server đang lỗi là lý do để lùi lại. Quy tắc robots.txt áp dụng theo scheme, host và port, nên file của origin khác không áp dụng."
+    },
+    {
+      "id": "q3",
+      "question": "Bloom filter cho URL đã thấy của bạn có tỉ lệ false positive 1%. Chuyện gì xảy ra khi nó cho ra một false positive?",
+      "options": [
+        "Một URL chưa từng được crawl bị bỏ qua vì \"đã thấy\"",
+        "Một trang đã crawl bị tải lại lần thứ hai",
+        "Filter ném lỗi và URL được retry",
+        "URL được lưu hai lần trong kho nội dung"
+      ],
+      "explanation": "Bloom filter không bao giờ cho false negative, nên một URL đã thấy luôn được nhận ra. False positive nói \"có lẽ đã thấy\" cho một URL thực ra là mới, nên crawler bỏ qua nó. Với việc khám phá, điều này thường chấp nhận được, vì trang quan trọng được link tới từ nhiều nơi."
+    },
+    {
+      "id": "q4",
+      "question": "Một Bloom filter cho 10 tỉ URL ở tỉ lệ false positive 1% cần bao nhiêu bộ nhớ?",
+      "options": [
+        "Khoảng 1.2 GB",
+        "Khoảng 120 GB",
+        "Khoảng 12 GB",
+        "Khoảng 1.2 TB"
+      ],
+      "explanation": "Số bit mỗi phần tử = −ln(0.01) / (ln 2)² ≈ 9.6. 10^10 × 9.6 bit ≈ 9.6 × 10^10 bit ≈ 1.2 × 10^10 byte ≈ 12 GB, với khoảng 7 hash function. Con số đó vừa RAM của vài máy, đó là lý do Bloom filter là lựa chọn kinh điển ở đây."
+    },
+    {
+      "id": "q5",
+      "question": "Hai trang giống hệt nhau, chỉ khác một dòng quảng cáo và một timestamp. Kỹ thuật nào phát hiện chúng là trùng?",
+      "options": [
+        "SHA-256 của toàn bộ HTML",
+        "Fingerprint SimHash 64 bit, so sánh bằng Hamming distance",
+        "So sánh URL của chúng sau khi chuẩn hóa",
+        "So sánh header `Content-Length` của chúng"
+      ],
+      "explanation": "Cryptographic hash thay đổi hoàn toàn khi một byte thay đổi, nên nó chỉ bắt được trùng chính xác. SimHash ánh xạ tài liệu giống nhau thành fingerprint chỉ khác vài bit; công trình năm 2007 của Google coi fingerprint 64 bit cách nhau tối đa 3 bit là gần trùng. Hai trang có URL khác nhau, và độ dài bằng nhau không chứng minh được gì."
+    },
+    {
+      "id": "q6",
+      "question": "Một crawler nhắm tới 1 tỉ trang mỗi tháng và mỗi trang mất trung bình khoảng 1 giây để tải. Cần khoảng bao nhiêu request đang bay cùng lúc?",
+      "options": [
+        "Khoảng 4",
+        "Khoảng 40",
+        "Khoảng 400",
+        "Khoảng 40,000"
+      ],
+      "explanation": "10^9 trang ÷ 2.59 × 10^6 s mỗi tháng ≈ 385 trang/s. Theo định luật Little, số request đang bay = tốc độ đến × thời gian trong hệ thống ≈ 385 × 1 s ≈ 400. Host chậm ở phần đuôi đẩy con số thực tế lên hàng nghìn, đó là lý do fetcher dùng async I/O."
+    },
+    {
+      "id": "q7",
+      "question": "Tại sao crawl thường được chia giữa các máy theo host thay vì theo URL hash?",
+      "options": [
+        "Tên host ngắn hơn, nên định tuyến nhanh hơn",
+        "Hash theo URL khiến Bloom filter không dùng được",
+        "Chia theo host nén trang tốt hơn",
+        "Mọi URL của một host rơi vào một node, nên bộ đếm politeness, robots.txt và DNS cache của nó là cục bộ và không cần phối hợp giữa các node"
+      ],
+      "explanation": "Nếu URL của một host bị rải ra nhiều node, mọi node sẽ phải thống nhất khi nào host đó được liên hệ tiếp — một distributed rate limiter trên mỗi lần fetch. Chia theo host biến politeness thành một quyết định hoàn toàn cục bộ; link tới host khác chỉ việc chuyển tiếp tới chủ sở hữu."
+    },
+    {
+      "id": "q8",
+      "question": "Một trang không thay đổi trong năm lần recrawl gần nhất. Chính sách recrawl hợp lý là gì?",
+      "options": [
+        "Kéo dài khoảng ghé lại (tới một mức trần) và recrawl với `If-None-Match` / `If-Modified-Since` để trang không đổi chỉ tốn một 304",
+        "Recrawl mỗi giờ như mọi trang khác, cho chắc ăn",
+        "Xóa nó khỏi bảng URL, vì nó sẽ không bao giờ đổi",
+        "Rút ngắn khoảng ghé lại, vì nó sắp đến lúc phải đổi"
+      ],
+      "explanation": "Recrawl thích ứng dồn lượt fetch vào chỗ nội dung thực sự thay đổi: trang ổn định có khoảng dài hơn, trang hay đổi có khoảng ngắn hơn. Conditional request làm các lượt recrawl còn lại trở nên rẻ. Xóa URL làm mất nó khỏi index; recrawl đều nhau phí ngân sách politeness."
+    },
+    {
+      "id": "q9",
+      "question": "Cách phòng thủ tốt nhất trước một trang lịch link tới \"tháng sau\" mãi mãi là gì?",
+      "options": [
+        "Tăng kích thước Bloom filter",
+        "Tải trang lịch bằng headless browser",
+        "Giới hạn độ dài và độ sâu URL, phát hiện mẫu lặp lại, và hạn mức trang theo host",
+        "Bỏ qua mọi URL có tham số query"
+      ],
+      "explanation": "Mỗi URL \"tháng sau\" thực sự là mới, nên dedup không giúp được, còn render thì làm tệ hơn. Trap được khống chế bằng giới hạn cấu trúc và hạn mức: một host chỉ nhận số trang tương xứng với độ quan trọng của nó. Bỏ mọi URL có query string sẽ vứt đi một phần lớn web hợp lệ."
+    },
+    {
+      "id": "q10",
+      "question": "Tại sao crawler nên áp politeness theo địa chỉ IP bên cạnh theo hostname?",
+      "options": [
+        "Vì TTL của DNS ngắn hơn độ trễ politeness",
+        "Vì nhiều hostname trên shared hosting resolve về cùng một server vật lý, mà giới hạn theo hostname riêng lẻ có thể làm nó quá tải",
+        "Vì robots.txt được công bố theo địa chỉ IP",
+        "Vì chứng chỉ HTTPS được cấp theo địa chỉ IP"
+      ],
+      "explanation": "Politeness bảo vệ server, không phải bảo vệ tên. Hàng nghìn site nhỏ trên một IP shared hosting có thể mỗi site nhận một request lịch sự mỗi giây mà cộng lại vẫn thành tải áp đảo lên một máy. robots.txt theo scheme, host và port, còn chứng chỉ được cấp cho tên miền."
+    }
+  ]
+}

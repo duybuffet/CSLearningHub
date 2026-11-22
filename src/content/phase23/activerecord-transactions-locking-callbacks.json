@@ -1,0 +1,285 @@
+{
+  "id": "phase23_activerecord-transactions-locking-callbacks",
+  "title": "ActiveRecord Transactions, Locking & Callbacks",
+  "phase": 23,
+  "week": 66,
+  "icon": "code",
+  "tagline": "Keep money, stock and uniqueness correct under concurrency, keep side effects out of the transaction, and change the schema without downtime.",
+  "readTime": "~26 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "The bugs that cost real money in Rails apps are rarely syntax errors. They are a customer charged twice because two requests raced, a welcome email sent for a signup that rolled back, a job that ran before the record it needed was committed, a \"unique\" email that exists twice, or a migration that locked the `orders` table for four minutes during peak traffic. All of them come from the same few mechanisms, and interviewers for senior Rails roles probe exactly these.\n\nThis chapter is the Rails layer on top of the database theory in phase 7 (ACID, isolation levels, MVCC, row locks). It covers:\n- **transaction blocks**: what commits, what rolls back, and the `ActiveRecord::Rollback` surprise,\n- **nested transactions and savepoints** (`requires_new: true`),\n- the **callback** chain, `after_commit` vs `after_save`, and **enqueueing jobs safely**,\n- **callback pitfalls** and the alternatives: service objects and form objects,\n- **race conditions** (double spend, lost updates) and the fixes: atomic updates, **pessimistic locking** (`lock`, `with_lock`, `FOR UPDATE`), **optimistic locking** (`lock_version`),\n- **uniqueness under concurrency**: `find_or_create_by` vs `create_or_find_by`, unique indexes, and why validations are not constraints,\n- **zero-downtime migrations**: concurrent indexes, `ignored_columns`, safe NOT NULL, backfills, `strong_migrations`.\n\nExamples use PostgreSQL and current Rails (8.1). Where behaviour changed between versions, the version is named."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  T[\"Account.transaction do ... end\"] --> B[\"BEGIN\"]\n  B --> Y[\"Run the block\"]\n  Y --> Q{\"How did the block end?\"}\n  Q -->|\"Normally, or return / break / next\"| C[\"COMMIT, then after_commit callbacks\"]\n  Q -->|\"Exception raised\"| R[\"ROLLBACK, after_rollback, exception re-raised\"]\n  Q -->|\"raise ActiveRecord::Rollback\"| RS[\"ROLLBACK, exception swallowed, block returns nil\"]\n  Y --> SF[\"save returns false\"]\n  SF -->|\"nothing raised\"| Q",
+      "caption": "What ends a transaction. Only an exception rolls back. A `save` that returns false is not an exception, so the transaction carries on and commits whatever else succeeded, which is why code inside transactions uses the bang methods."
+    },
+    {
+      "type": "analogy",
+      "title": "The Bank Teller and the Ticket Machine",
+      "content": "A transaction is a bank teller who writes every step of your transfer on a draft slip and only stamps it at the end. If anything goes wrong, the slip goes in the bin and the ledger never changed. **Savepoints** are pencil marks on the slip: \"if this part fails, rub out back to here, keep the rest\".\n\n**Locking** is about two tellers serving two customers who share one account. Pessimistic locking is the teller putting a \"busy\" sign on the account folder: the other teller waits. Optimistic locking is both tellers working freely, but the folder has a version number on it. When you file your change, if the number is no longer the one you started with, someone else got there first and you must redo your work.\n\n**Callbacks** are the clerk who, every time any slip is stamped, also posts a letter to the customer. Convenient until someone stamps 10,000 slips in a batch import and 10,000 letters go out, or the letter is posted before the stamp and the slip is later binned."
+    },
+    {
+      "type": "explanation",
+      "title": "Transaction Blocks: What Commits and What Rolls Back",
+      "content": "`ActiveRecord::Base.transaction { ... }` (or `Account.transaction`, or `account.transaction`, all the same thing on the same connection) sends `BEGIN`, runs the block, and sends `COMMIT`. The rules:\n\n- **Any exception that escapes the block rolls back**, and the exception is **re-raised** to your code.\n- **`raise ActiveRecord::Rollback`** rolls back but is **swallowed** by the block: execution continues after the `end` and the block returns `nil`. Callers can't tell a rollback happened unless you return a value they check.\n- **`save` returning `false` does not roll back anything.** Validation failure is not an exception. Inside a transaction use `save!`, `create!`, `update!`, `destroy!`, which raise `ActiveRecord::RecordInvalid` / `RecordNotSaved` / `RecordNotDestroyed`.\n- **Leaving the block with `return`, `break` or `next` commits** in current Rails. This flip-flopped: Rails 6.1 deprecated it, 7.0 rolled back, 7.1 made it configurable (`commit_transaction_on_non_local_return`), and since 7.2 it always commits. An early return is not a rollback, so raise if you mean to abort.\n- `save`, `update` and `destroy` already wrap themselves in a transaction (so `before_save` through `after_save` and the write are atomic). An explicit `transaction` block is for grouping **several** writes.\n- A transaction belongs to **one database connection**. With multiple databases (a primary and a separate queue or cache database, as Rails 8 apps often have for Solid Queue/Solid Cache), `ApplicationRecord.transaction` does not cover writes to the other database, so there is no atomic commit across them.\n- Postgres can apply an isolation level per transaction: `transaction(isolation: :serializable)`. Serialization failures and deadlocks surface as `ActiveRecord::SerializationFailure` and `ActiveRecord::Deadlocked`, which you retry by rerunning the **whole** block (see the isolation chapter for when this is worth it).\n\nKeep transactions **short**: they hold row locks and an MVCC snapshot. No HTTP calls, no email, no `sleep`, no waiting on another service inside a transaction."
+    },
+    {
+      "type": "explanation",
+      "title": "Nested Transactions and Savepoints",
+      "content": "Rails has no real nested transactions. By default, an inner `transaction` block **joins** the outer one: there is still a single `BEGIN ... COMMIT`, and the inner block is just code inside it. That leads to the classic surprise from the Rails docs:\n\n```ruby\nUser.transaction do\n  User.create!(username: \"kotori\")\n  User.transaction do\n    User.create!(username: \"nemu\")\n    raise ActiveRecord::Rollback\n  end\nend\n# Both users are created.\n```\n\nThe inner block catches its own `ActiveRecord::Rollback`, but it does not own the real transaction, so nothing is rolled back and the outer block commits both rows. (A **real exception** propagating out of the inner block would roll back everything, because it keeps going through the outer block too.)\n\nTo get an inner unit that can fail on its own, ask for a **savepoint**: `transaction(requires_new: true)`. Rails emits `SAVEPOINT active_record_1`, then `RELEASE SAVEPOINT active_record_1` on success or `ROLLBACK TO SAVEPOINT active_record_1` on failure, and the outer transaction continues.\n\nThis matters in PostgreSQL in particular: after **any** error inside a transaction (a unique violation, for example), Postgres marks the whole transaction as aborted (\"current transaction is aborted, commands ignored until end of transaction block\"). Rescuing `ActiveRecord::RecordNotUnique` in Ruby is not enough: the next statement fails. The failing statement must have run inside a savepoint that was rolled back. `create_or_find_by` does exactly this internally.\n\nRelated tools: `transaction(joinable: false)` forces any inner `transaction` call to create a savepoint. Transactional tests wrap each test in a transaction, so your code's transactions are actually savepoints there. Since Rails 5, `after_commit` callbacks still run in transactional tests when the test-level transaction would have committed them."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Transactions",
+      "code": "class TransferFunds\n  class InsufficientFunds < StandardError; end\n\n  def self.call(from_id:, to_id:, amount_cents:)\n    ActiveRecord::Base.transaction do\n      # lock both rows in a consistent order (lowest id first) to avoid deadlocks\n      from, to = Account.lock.where(id: [from_id, to_id]).order(:id)\n                        .partition { |a| a.id == from_id }.map(&:first)\n      raise InsufficientFunds if from.balance_cents < amount_cents\n\n      from.update!(balance_cents: from.balance_cents - amount_cents)\n      to.update!(balance_cents: to.balance_cents + amount_cents)\n      LedgerEntry.create!(from_account: from, to_account: to, amount_cents: amount_cents)\n    end\n  end\nend\n# BEGIN\n# SELECT \"accounts\".* FROM \"accounts\" WHERE \"accounts\".\"id\" IN (1, 2) ORDER BY \"accounts\".\"id\" ASC FOR UPDATE\n# UPDATE \"accounts\" SET \"balance_cents\" = 4000, \"updated_at\" = ... WHERE \"accounts\".\"id\" = 1\n# UPDATE \"accounts\" SET \"balance_cents\" = 7000, \"updated_at\" = ... WHERE \"accounts\".\"id\" = 2\n# INSERT INTO \"ledger_entries\" ...\n# COMMIT        (InsufficientFunds or RecordInvalid => ROLLBACK and the error reaches the caller)\n\n# Savepoint: record an import row's failure without losing the batch\nImport.transaction do\n  rows.each do |row|\n    Import.transaction(requires_new: true) do      # SAVEPOINT active_record_1\n      Product.create!(row)                          # unique violation here ...\n    end                                             # RELEASE SAVEPOINT active_record_1\n  rescue ActiveRecord::RecordNotUnique, ActiveRecord::RecordInvalid => e\n    # ... was undone by ROLLBACK TO SAVEPOINT, so the outer transaction is still usable\n    ImportError.create!(row: row, message: e.message)\n  end\nend",
+      "explanation": "The transfer locks both rows with `SELECT ... FOR UPDATE` before reading balances, so a concurrent transfer on either account waits instead of reading a stale balance. Locking in id order means two opposite transfers (1→2 and 2→1) acquire locks in the same order and cannot deadlock. In the import, without `requires_new: true` the first unique violation would leave the PostgreSQL transaction aborted and every following `create!`, including the `ImportError`, would fail."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant R as Rails\n  participant DB as PostgreSQL\n  R->>DB: BEGIN\n  R->>DB: SAVEPOINT active_record_1\n  R->>DB: INSERT product A\n  R->>DB: RELEASE SAVEPOINT active_record_1\n  R->>DB: SAVEPOINT active_record_1\n  R->>DB: INSERT product B\n  DB-->>R: ERROR duplicate key value\n  R->>DB: ROLLBACK TO SAVEPOINT active_record_1\n  R->>DB: INSERT import_error for B\n  R->>DB: COMMIT\n  Note right of DB: A and the import_error are committed<br/>B is not",
+      "caption": "Savepoints from `transaction(requires_new: true)`. The failed insert is rolled back to the savepoint, which clears PostgreSQL's aborted-transaction state, and the outer transaction commits the rest."
+    },
+    {
+      "type": "explanation",
+      "title": "The Callback Chain",
+      "content": "Active Record callbacks are hooks around the persistence lifecycle. For `create`, the order is:\n\n1. `before_validation`, validation, `after_validation`\n2. `before_save`, `around_save`\n3. `before_create`, `around_create`, **the INSERT**, `after_create`\n4. `after_save`\n5. after the transaction ends: `after_commit` (or `after_rollback`)\n\n`update` is the same with `*_update` in place of `*_create`, and `destroy` has `before_destroy`, `around_destroy`, `after_destroy`, then `after_commit`. Everything up to `after_save` runs **inside** the database transaction that `save` opened. `after_commit` runs **after** COMMIT, outside it.\n\nDetails worth knowing:\n- `throw :abort` in a `before_*` callback halts the chain: `save` returns false and `save!` raises `RecordNotSaved`. (Returning `false` from a callback halted it only in Rails 4 and earlier.)\n- Shortcuts: `after_create_commit`, `after_update_commit`, `after_destroy_commit`, `after_save_commit`. Gotcha: registering the **same method** with both `after_create_commit` and `after_update_commit` keeps only the last one. Use `after_commit :sync, on: %i[create update]`.\n- Inside `after_commit`, use `saved_change_to_status?` / `saved_changes` to see what changed (the record's \"dirty\" state has already been reset).\n- Since Rails 7.1 (new defaults), `after_commit` callbacks run in the order they are defined. Previously they ran in reverse.\n- `normalizes :email, with: ->(e) { e.strip.downcase }` (7.1+) replaces many `before_validation` callbacks.\n- **Methods that skip callbacks (and usually validations)**: `update_column(s)`, `update_all`, `delete`, `delete_all`, `insert_all`, `upsert_all`, `increment_counter`/`update_counters`, and `touch` (runs only touch and commit callbacks). They are the escape hatch for bulk work, and also how invariants enforced only by callbacks get silently broken."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  S[\"order.save!\"] --> BG[\"BEGIN, opened by save\"]\n  BG --> V[\"before_validation, validate, after_validation\"]\n  V --> BS[\"before_save, before_create\"]\n  BS --> I[\"INSERT INTO orders\"]\n  I --> AS[\"after_create, after_save\"]\n  AS --> CM[\"COMMIT\"]\n  CM --> AC[\"after_commit: safe for jobs, email, webhooks\"]\n  BS -->|\"throw :abort\"| RB[\"ROLLBACK, save! raises RecordNotSaved\"]\n  AS -->|\"exception raised\"| RB\n  RB --> AR[\"after_rollback\"]",
+      "caption": "Callbacks up to after_save run inside the transaction and can still be rolled back. Only after_commit is guaranteed to see committed data, so external side effects belong there or outside the model entirely."
+    },
+    {
+      "type": "explanation",
+      "title": "after_commit vs after_save, and Enqueueing Jobs",
+      "content": "The most common transaction bug in Rails:\n\n```ruby\nafter_create :enqueue_receipt   # runs INSIDE the transaction\ndef enqueue_receipt = SendReceiptJob.perform_later(self)\n```\n\nSidekiq (Redis) receives the job immediately, and a worker can pick it up in a millisecond, **before the INSERT is committed**. The job does `Order.find(id)` and gets `ActiveRecord::RecordNotFound`, or reads the row without the line items saved later in the same transaction. Worse, if the transaction then rolls back, the job (or the email, or the Stripe call, or the webhook) already happened for an order that does not exist.\n\nRules:\n- **External side effects go in `after_commit`** (`after_create_commit :enqueue_receipt`), or better, in the service that ran the transaction, after the `transaction` block returns.\n- Rails 7.2 added **deferring job enqueue until commit**: when `perform_later` is called inside a transaction and the job class has `self.enqueue_after_transaction_commit = true`, Active Job holds the job and pushes it only after COMMIT (and drops it on rollback). The app-wide config of the first version was deprecated in Rails 8.0, and the per-job setting's default has changed across versions, so set it explicitly in `ApplicationJob` rather than relying on defaults.\n- For arbitrary code, Rails 7.2+ has `ActiveRecord.after_all_transactions_commit { ... }`, which runs the block after the current transaction (and any outer ones) commits, or immediately if there is none.\n- **Same-database queues are transactional, separate ones are not.** If jobs live in a table in the *same* database as your data (GoodJob, or Solid Queue configured on the primary database), enqueueing inside the transaction is atomic with the data. Rails 8's default Solid Queue setup uses a **separate queue database**, and Sidekiq uses Redis, so neither is atomic with your data: you can still lose the job if the process dies right after COMMIT.\n- When \"the job must not be lost\" really matters (payments, webhooks to partners), use a **transactional outbox**: insert an `outbox_events` row in the same transaction as the data, and a relay process publishes it and marks it sent. Jobs must still be **idempotent**, because at-least-once delivery means retries. See the message queues chapter.\n\nAn exception raised inside an `after_commit` callback is re-raised to the caller, but the data is **already committed**, and the remaining commit callbacks in that chain do not run. Keep commit callbacks tiny (enqueue a job) and let the job do the risky work with retries."
+    },
+    {
+      "type": "explanation",
+      "title": "Callback Pitfalls and the Alternatives",
+      "content": "Callbacks are fine for logic that is **intrinsic to the row**: normalising an email, setting a default, generating a slug or token, maintaining a denormalised column on the same record. They become a liability for **side effects and cross-model workflows**:\n- **Hidden behaviour**: `User.create!` in a seed file or a test sends a welcome email, creates a Stripe customer and enqueues three jobs. Nobody reading the calling code can see it.\n- **Can't opt out**: the admin import, the data migration and the signup flow all trigger the same callbacks, so people add `attr_accessor :skip_welcome_email` flags, and callbacks start depending on them.\n- **Ordering and coupling**: callbacks on several models calling each other's `save` form a chain that is hard to reason about, and each extra callback runs inside the transaction, making it longer.\n- **Tests get slow** because every factory triggers the whole chain.\n\nAlternatives:\n- **Service objects** (`PlaceOrder.call(user:, cart:)`): one explicit place that runs the transaction, then performs side effects after it commits. The workflow is readable top to bottom and each caller chooses which workflow to run.\n- **Form objects** (`ActiveModel::Model` + `ActiveModel::Attributes`): validate a user-facing form that touches several models (signup = user + company + membership), then save them together in a transaction. Validation rules that only apply to that form stay out of the models.\n- **Domain events / pub-sub** (`ActiveSupport::Notifications.instrument(\"order.placed\", ...)`, or a small event bus): decouple \"something happened\" from who reacts, at the cost of indirection.\n\nA good senior rule: **callbacks for invariants of the record itself, explicit code for business processes and anything that leaves the database.**"
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Service + after commit",
+      "code": "class ApplicationJob < ActiveJob::Base\n  # Hold jobs enqueued inside a transaction until COMMIT (drop on rollback). Rails 7.2+.\n  self.enqueue_after_transaction_commit = true\nend\n\nclass Order < ApplicationRecord\n  normalizes :email, with: ->(e) { e.strip.downcase }      # intrinsic: fine as a callback\n  before_validation :assign_number, on: :create            # intrinsic: fine\n\n  private\n\n  def assign_number\n    self.number ||= \"A-#{SecureRandom.alphanumeric(8).upcase}\"\n  end\nend\n\nclass PlaceOrder\n  Result = Struct.new(:order, :error, keyword_init: true)\n\n  def self.call(...)\n    new(...).call\n  end\n\n  def initialize(user:, cart:)\n    @user = user\n    @cart = cart\n  end\n\n  def call\n    # requires_new: a real savepoint even if a caller already opened a transaction\n    order = Order.transaction(requires_new: true) do\n      order = @user.orders.create!(email: @user.email, total_cents: @cart.total_cents)\n      @cart.items.each do |item|\n        order.line_items.create!(product_id: item.product_id, quantity: item.quantity)\n        # atomic, guarded decrement: never reads a stale stock value\n        updated = Product.where(id: item.product_id)\n                         .where(\"stock >= ?\", item.quantity)\n                         .update_all([\"stock = stock - ?\", item.quantity])\n        raise ActiveRecord::Rollback if updated.zero?    # out of stock: undo everything\n      end\n      order\n    end\n    return Result.new(error: :out_of_stock) unless order   # Rollback made the block return nil\n\n    # Side effects only after COMMIT, visible in one place\n    OrderConfirmationJob.perform_later(order)\n    Result.new(order: order)\n  rescue ActiveRecord::RecordInvalid => e\n    Result.new(error: e.record.errors)\n  end\nend",
+      "explanation": "`raise ActiveRecord::Rollback` is used on purpose here: it undoes the order and line items, and the swallowed exception makes the block return `nil`, which the service turns into a result. `requires_new: true` matters: if a caller (or a test) already opened a transaction, a plain nested block would swallow the Rollback and undo nothing. The stock check is a single `UPDATE ... WHERE stock >= qty` whose return value is the number of rows changed, so two concurrent buyers of the last item cannot both succeed. The job is enqueued after the block, so it never sees uncommitted data, and `enqueue_after_transaction_commit` covers any other `perform_later` that happens inside a transaction elsewhere. `def self.call(...)` uses argument forwarding (Ruby 2.7+)."
+    },
+    {
+      "type": "explanation",
+      "title": "Race Conditions: Double Spend and Lost Updates",
+      "content": "Two Puma threads (or two servers) run the same code at the same moment. A read-then-write in Ruby is not atomic:\n\n```ruby\nwallet = Wallet.find(id)\nif wallet.balance_cents >= 5_000       # both requests read 5_000\n  wallet.update!(balance_cents: wallet.balance_cents - 5_000)   # both write 0\n  Payout.create!(wallet: wallet, amount_cents: 5_000)           # two payouts\nend\n```\n\nBoth requests pass the check, both write `0`, and two payouts go out: a **double spend**. The same pattern gives **lost updates** (two `+10` increments, one survives), oversold stock and double-booked seats. The default PostgreSQL isolation level, Read Committed, does not prevent any of these (the isolation chapter explains why).\n\nFixes, from simplest to heaviest:\n1. **Make the database do the check and the write in one statement**: `Wallet.where(id: id).where(\"balance_cents >= ?\", 5_000).update_all([\"balance_cents = balance_cents - ?\", 5_000])` returns 1 or 0. Also `increment_counter` / `update_counters` for counters. Fast and lock-free in your code (the row lock lasts one statement).\n2. **Pessimistic locking**: `wallet.with_lock { ... }` takes a row lock with `SELECT ... FOR UPDATE`, so the second request waits until the first commits and then reads the new balance.\n3. **Optimistic locking**: a `lock_version` column. Nobody waits, but the loser gets `ActiveRecord::StaleObjectError` and must retry or report a conflict.\n4. **Constraints**: `CHECK (balance_cents >= 0)` and unique indexes make the impossible state unrepresentable, whatever the code does. Use them as a backstop for 1–3.\n5. **Serializable isolation with retries** for invariants that span many rows (the \"on-call doctors\" write-skew case).\n\nAlso guard against the **same request arriving twice** (double-click, client retry after a timeout): an **idempotency key** with a unique index (`payments.idempotency_key`) turns the retry into a lookup of the first result."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant A as Request A\n  participant DB as PostgreSQL\n  participant B as Request B\n  A->>DB: SELECT balance, gets 5000\n  B->>DB: SELECT balance, gets 5000\n  A->>DB: UPDATE balance = 0, insert payout\n  B->>DB: UPDATE balance = 0, insert payout\n  Note over A,B: Two payouts from one 5000 balance\n  A->>DB: with_lock - SELECT ... FOR UPDATE\n  B->>DB: SELECT ... FOR UPDATE, waits\n  A->>DB: UPDATE balance = 0, COMMIT\n  DB-->>B: lock granted, balance is 0\n  Note right of B: check fails, no second payout",
+      "caption": "Top: the check-then-act race under Read Committed. Bottom: with a row lock, B blocks until A commits and then re-reads the committed balance, so the check runs on current data."
+    },
+    {
+      "type": "explanation",
+      "title": "Pessimistic vs Optimistic Locking",
+      "content": "**Pessimistic locking** takes a row lock that other writers (and other `FOR UPDATE` readers) must wait for until your transaction ends:\n- `Account.lock.find(id)` → `SELECT ... WHERE id = $1 LIMIT 1 FOR UPDATE`. Must be inside a transaction, otherwise the lock is released as soon as the statement's implicit transaction ends.\n- `account.lock!` reloads the record with `FOR UPDATE` (it raises if the record has unsaved changes, because the reload would throw them away).\n- `account.with_lock { ... }` = `transaction { lock!; yield }`. The idiomatic form.\n- Variants: `lock(\"FOR UPDATE NOWAIT\")` fails immediately instead of waiting, `lock(\"FOR UPDATE SKIP LOCKED\")` skips rows others hold (how database-backed job queues let workers claim different jobs), `lock(\"FOR NO KEY UPDATE\")` is a weaker lock that doesn't block inserts of rows referencing this one through a foreign key.\n- **Costs**: waiting threads hold Puma threads and pool connections. Two transactions locking the same rows in different orders **deadlock**, and PostgreSQL aborts one with `ActiveRecord::Deadlocked`. Lock in a consistent order, keep the locked section short, and set `lock_timeout` so a stuck lock fails fast instead of piling up requests.\n\n**Optimistic locking** adds an integer `lock_version` column (default 0). Rails includes it in every update: `UPDATE products SET stock = 4, lock_version = 6 WHERE id = 9 AND lock_version = 5`. If another process updated the row first, zero rows match and Rails raises **`ActiveRecord::StaleObjectError`**. No locks are held while the user or code thinks.\n- Best for **low-contention edits with long \"think time\"**: an admin editing a product page for five minutes. Put `lock_version` in the form as a hidden field so a stale form submission is rejected and the user sees \"someone else changed this\".\n- Bad for **hot rows** (a popular product's stock, a shared counter): under contention most attempts fail and retry, wasting work. Use an atomic update or a pessimistic lock there.\n\n| | Atomic `update_all` | Pessimistic (`with_lock`) | Optimistic (`lock_version`) |\n|---|---|---|---|\n| Waits? | One statement | Yes, until commit | No |\n| On conflict | 0 rows updated | Second waits, then sees new data | `StaleObjectError`, retry |\n| Best for | Counters, balances, stock | Multi-step logic on few rows | Rare conflicts, human edits |\n| Risk | Logic must fit in SQL | Deadlocks, pool exhaustion | Retry storms on hot rows |"
+    },
+    {
+      "type": "explanation",
+      "title": "Uniqueness: Validations Are Not Constraints",
+      "content": "`validates :email, uniqueness: true` runs `SELECT 1 FROM users WHERE email = $1 LIMIT 1` and then the INSERT. Two signups with the same email at the same moment both see \"no row\" and both insert. **Only a unique index prevents duplicates**: `add_index :users, :email, unique: true`. Keep the validation for a friendly error message, and handle `ActiveRecord::RecordNotUnique` for the race it can't catch.\n\nThe same race hits `find_or_create_by`:\n- **`find_or_create_by(email: e)`**: SELECT, then INSERT if missing. Two concurrent calls can both insert. With a unique index, the loser raises `RecordNotUnique`.\n- **`create_or_find_by(email: e)`** (6.0+): tries the INSERT first inside a savepoint, and on `RecordNotUnique` rolls back to the savepoint and does `find_by!`. Correct under concurrency, but it **requires** a unique constraint on those columns, burns a primary-key sequence value on every conflict, raises `RecordNotFound` if the row is deleted between the INSERT and the find, and misbehaves if *another* unique constraint is what failed. Best when creation is the common case.\n- **Retry pattern** when finding is the common case: `find_or_create_by!(...)` and on `RecordNotUnique`, `retry` once (the second attempt finds the winner's row).\n- **`upsert` / `insert_all(..., unique_by: :email)`**: a single `INSERT ... ON CONFLICT` statement, atomic, but skips validations and callbacks.\n\nThe general rule: **every invariant you care about should be enforced by the database, and the model validations are the user-friendly layer on top.**\n\n| Model rule | Database constraint |\n|---|---|\n| `validates :email, presence: true` | `null: false` (NOT NULL) |\n| `validates :email, uniqueness: true` | unique index |\n| `belongs_to :author` (required by default since Rails 5) | `foreign_key: true` |\n| `validates :quantity, numericality: { greater_than: 0 }` | `add_check_constraint :line_items, \"quantity > 0\"` (6.1+) |\n| `validates :status, inclusion: { in: STATUSES }` | check constraint or a PostgreSQL enum (`create_enum`, 7.0+) |\n\nValidations are bypassed by `update_column`, `insert_all`, raw SQL, other services writing to the same database, and race conditions. Constraints are not."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Locking + uniqueness",
+      "code": "# Pessimistic: lock the row for a multi-step decision\nwallet = Wallet.find(params[:id])\nwallet.with_lock do                 # BEGIN; SELECT \"wallets\".* ... WHERE id = 7 LIMIT 1 FOR UPDATE\n  raise InsufficientFunds if wallet.balance_cents < amount\n  wallet.update!(balance_cents: wallet.balance_cents - amount)\n  wallet.payouts.create!(amount_cents: amount, idempotency_key: params[:idempotency_key])\nend                                 # COMMIT releases the lock\n\n# Job-queue style: each worker claims different rows, nobody waits\nTask.transaction do\n  task = Task.where(state: \"ready\").order(:id).lock(\"FOR UPDATE SKIP LOCKED\").first\n  task&.update!(state: \"running\", worker: Socket.gethostname)\nend\n\n# Optimistic: products has lock_version integer default 0\nproduct = Product.find(9)           # lock_version = 5\nproduct.update!(price_cents: 1_999)\n# UPDATE \"products\" SET \"price_cents\" = 1999, \"updated_at\" = ..., \"lock_version\" = 6\n#   WHERE \"products\".\"id\" = 9 AND \"products\".\"lock_version\" = 5\n# 0 rows matched => ActiveRecord::StaleObjectError\n\ndef update   # in the controller: lock_version comes back from a hidden form field\n  @product.update!(product_params)  # product_params permits :lock_version\nrescue ActiveRecord::StaleObjectError\n  render :edit, status: :conflict   # \"Someone else changed this product, reload and retry\"\nend\n\n# Uniqueness under concurrency: unique index + one of these\nUser.create_or_find_by!(email: email)          # INSERT first (in a savepoint), find on conflict\n\ndef find_or_create_subscriber(email)\n  Subscriber.find_or_create_by!(email: email)  # SELECT, then INSERT\nrescue ActiveRecord::RecordNotUnique\n  retry                                        # second pass finds the other request's row\nend\n\nSubscription.upsert({ user_id: user.id, plan: \"pro\" }, unique_by: :user_id)\n# INSERT INTO \"subscriptions\" ... ON CONFLICT (\"user_id\") DO UPDATE SET \"plan\" = excluded.\"plan\", ...",
+      "explanation": "A bare `retry` can loop forever if something else causes the error repeatedly. In production code, count attempts and give up after one or two. The `SKIP LOCKED` query is the same technique Solid Queue and GoodJob use to let many workers pull from one table without blocking each other. The idempotency key on payouts should have a unique index so that a client retry of the same payout fails at the database instead of paying twice."
+    },
+    {
+      "type": "explanation",
+      "title": "Zero-Downtime Migrations",
+      "content": "During a deploy, **old and new code run at the same time** against the same database: migrations run before (or while) new processes start, and old processes keep serving until they are replaced. Rails 8's generated Docker entrypoint runs `db:prepare` when a new server container boots, so with Kamal the schema changes while the previous version is still live. Every migration must therefore be safe for the **previous** code version, and must not take a lock that stops traffic.\n\nThe lock problem: most `ALTER TABLE` forms need an `ACCESS EXCLUSIVE` lock. Even a fast one must first wait for every running query on the table, and **while it waits, all new queries queue behind it**. One long report query plus one `ALTER TABLE` = the whole table frozen. Always set a **`lock_timeout`** (a few seconds) for migrations so they fail and retry rather than freezing production.\n\nSafe patterns (PostgreSQL):\n- **Add an index**: `add_index :orders, :user_id, algorithm: :concurrently` with `disable_ddl_transaction!` (CONCURRENTLY can't run inside a transaction). It doesn't block writes. If it fails it leaves an `INVALID` index that you must drop before retrying.\n- **Add a column**: nullable, or with a constant default, is metadata-only since PostgreSQL 11. A volatile default (`gen_random_uuid()`, `now()`) rewrites the table.\n- **Add NOT NULL to an existing column**: `add_check_constraint :users, \"email IS NOT NULL\", name: \"users_email_null\", validate: false`, then in a later migration `validate_check_constraint` (scans without blocking writes), then `change_column_null :users, :email, false` (PostgreSQL 12+ uses the valid constraint to skip the scan), then drop the check constraint.\n- **Add a foreign key**: `add_foreign_key :orders, :users, validate: false`, then `validate_foreign_key` separately.\n- **Remove a column**: Rails caches the column list per process, so old processes keep naming the column in INSERTs and fail once it's gone. Step 1: `self.ignored_columns += [\"legacy_status\"]` in the model and deploy. Step 2: the migration `remove_column`.\n- **Rename a column or change its type**: never in place. **Expand and contract**: add the new column, write to both, backfill, switch reads, stop writing the old one, ignore it, drop it. Several deploys.\n- **Backfills** are data changes, not schema changes: run them outside the migration (a job or a task), in batches with `in_batches(of: 10_000)`, each batch its own short transaction, throttled so replicas keep up, and idempotent so they can be rerun.\n\nThe **`strong_migrations`** gem automates the checklist: it fails `db:migrate` on dangerous operations (non-concurrent index, column removal without `ignored_columns`, `change_column`, NOT NULL on an existing column, and others), explains the safe alternative, and can set `lock_timeout` / `statement_timeout` for migrations."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  A[\"Deploy 1: add new column, nullable\"] --> B[\"Deploy 2: write both old and new\"]\n  B --> C[\"Backfill old rows in batches from a job\"]\n  C --> D[\"Deploy 3: read from new column\"]\n  D --> E[\"Deploy 4: stop writing old, add it to ignored_columns\"]\n  E --> F[\"Deploy 5: migration removes old column\"]\n  F --> G[\"Optional: NOT NULL via check constraint, validate, set null false\"]",
+      "caption": "Expand and contract for renaming or retyping a column. Every step is compatible with the code version before it, so old and new processes can run side by side during each deploy."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Safe migrations",
+      "code": "class AddIndexOnOrdersUserIdAndCreatedAt < ActiveRecord::Migration[8.1]\n  disable_ddl_transaction!           # CREATE INDEX CONCURRENTLY cannot run in a transaction\n\n  def change\n    add_index :orders, [:user_id, :created_at], algorithm: :concurrently\n  end\nend\n\n# Step 1 of removing a column: deploy this first\nclass Order < ApplicationRecord\n  self.ignored_columns += [\"legacy_status\"]\nend\n\n# Step 2, in a later deploy\nclass RemoveLegacyStatusFromOrders < ActiveRecord::Migration[8.1]\n  def change\n    remove_column :orders, :legacy_status, :string\n  end\nend\n\n# NOT NULL on a big table without a long ACCESS EXCLUSIVE scan\nclass AddEmailNotNullCheck < ActiveRecord::Migration[8.1]\n  def change\n    add_check_constraint :users, \"email IS NOT NULL\", name: \"users_email_null\", validate: false\n  end\nend\n\nclass ValidateEmailNotNull < ActiveRecord::Migration[8.1]\n  def up\n    validate_check_constraint :users, name: \"users_email_null\"   # SHARE UPDATE EXCLUSIVE: writes continue\n    change_column_null :users, :email, false                    # PG 12+: uses the valid check, no scan\n    remove_check_constraint :users, name: \"users_email_null\"\n  end\n\n  def down\n    change_column_null :users, :email, true\n  end\nend\n\n# Backfill as a job, not inside a migration\nclass BackfillOrderRegionJob < ApplicationJob\n  def perform\n    Order.where(region: nil).in_batches(of: 10_000) do |batch|\n      batch.update_all(\"region = (SELECT region FROM users WHERE users.id = orders.user_id)\")\n      sleep 0.05                       # throttle: let replicas and other traffic keep up\n    end\n  end\nend",
+      "explanation": "`Migration[8.1]` pins the migration to Rails 8.1 behaviour. The NOT NULL change is split into two migrations: the first adds the constraint as NOT VALID (instant, checks only new writes), the second validates existing rows under a lock that still allows reads and writes, and only then sets NOT NULL, which no longer needs a full-table scan. The backfill only touches rows where `region` is still NULL, so rerunning it after a crash continues where it stopped. With `strong_migrations` installed, writing `add_index` without `algorithm: :concurrently` or `remove_column` without `ignored_columns` fails in development with an explanation."
+    },
+    {
+      "type": "explanation",
+      "title": "Common Mistakes",
+      "content": "- **`save` (not `save!`) inside a transaction**: the failure is silent and the rest commits.\n- **`raise ActiveRecord::Rollback` in a nested block without `requires_new: true`**: nothing is rolled back.\n- **Rescuing `RecordNotUnique` inside a PostgreSQL transaction without a savepoint**: every later statement fails with \"current transaction is aborted\".\n- **Enqueueing jobs, sending email or calling APIs in `after_save`/`after_create`** or anywhere inside a transaction: jobs see uncommitted data, and side effects survive rollbacks.\n- **HTTP calls inside a transaction or `with_lock`**: a slow payment gateway holds row locks and a DB connection for seconds, and the pool drains.\n- **Read-then-write in Ruby** for balances, stock and counters, instead of atomic `update_all` or a lock.\n- **Locking rows in inconsistent order** across code paths, causing deadlocks.\n- **Optimistic locking on hot rows**, causing retry storms.\n- **Uniqueness validation without a unique index**, and `find_or_create_by` without handling `RecordNotUnique`.\n- **Callbacks that reach outside the record** (other models, emails, external APIs), and `skip_*` flags to turn them off.\n- **Migrations that lock**: non-concurrent indexes, `change_column`, NOT NULL in one step, column removal without `ignored_columns`, backfills inside the migration's transaction."
+    },
+    {
+      "type": "callout",
+      "title": "Nothing slow inside a transaction",
+      "variant": "warning",
+      "content": "A transaction holds its row locks and its database connection until COMMIT. Put a 3-second Stripe call inside `with_lock`, and every other request for that account waits 3 seconds, holding a Puma thread and a pool connection while it waits. Under load the pool drains and unrelated pages time out. Do the external call **before** (reserve, then call) or **after** (commit, then call from a job), record its outcome in a short second transaction, and make it idempotent with an idempotency key so retries are safe."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "**\"Two requests try to withdraw from the same wallet at once. What happens and how do you fix it?\"**\n- Mid-level: \"use a transaction\". (Not enough: a transaction at Read Committed does not stop the race.)\n- Senior: explains check-then-act, then offers the options and picks one with reasons: an atomic `UPDATE ... WHERE balance >= amount` checking the affected-row count, or `with_lock` for multi-step logic, plus a `CHECK (balance >= 0)` constraint as a backstop and an idempotency key for client retries. Mentions lock ordering and keeping the transaction short.\n\n**\"after_save vs after_commit?\"** after_save runs inside the transaction and can be rolled back. after_commit runs after COMMIT. Jobs and emails enqueued in after_save can run before the data is visible or for data that never commits. Mention `enqueue_after_transaction_commit` (7.2+), and that Redis or a separate queue database is not atomic with the data, so critical events need an outbox.\n\n**\"What does `raise ActiveRecord::Rollback` do in a nested transaction?\"** Nothing to the outer transaction unless the inner one has `requires_new: true`. Explain savepoints and PostgreSQL's aborted-transaction state.\n\n**\"Optimistic or pessimistic locking?\"** Optimistic for rare conflicts and human edit forms (`lock_version`, `StaleObjectError` → 409). Pessimistic for short, contended, multi-step critical sections. Atomic SQL when the logic fits in one statement. Name deadlocks and pool exhaustion as pessimistic risks, retry storms as optimistic ones.\n\n**\"How do you guarantee unique emails?\"** A unique index (a validation alone races), plus `create_or_find_by` or rescue-and-retry, and a case-insensitive index or `citext` for emails.\n\n**\"Are callbacks good or bad?\"** Fine for intrinsic record logic. Side effects and workflows belong in service objects or form objects that make the flow explicit and the transaction boundary visible.\n\n**\"How do you remove a column / add an index on a 200M-row table without downtime?\"** `ignored_columns` then remove. `algorithm: :concurrently` + `disable_ddl_transaction!`. `lock_timeout`, expand and contract, batched backfills from a job, `strong_migrations` in CI."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Transaction rules:** an escaping exception → ROLLBACK and re-raise. `ActiveRecord::Rollback` → ROLLBACK, swallowed, block returns nil. `save` returning false does not roll back, so use bang methods. `return`/`break` commits (7.2+). One transaction = one database connection.",
+        "**Nested blocks join the outer transaction** by default, so an inner `ActiveRecord::Rollback` does nothing. `requires_new: true` creates a SAVEPOINT. In PostgreSQL, any error aborts the whole transaction unless it happened inside a savepoint.",
+        "**Callbacks up to after_save run inside the transaction.** External side effects (jobs, email, APIs, webhooks) go in `after_commit`, or better after the transaction in a service object. Set `enqueue_after_transaction_commit = true` (7.2+) explicitly in ApplicationJob.",
+        "**Queues outside the data's database (Redis, Rails 8's separate Solid Queue database) are not atomic with your data.** Use a transactional outbox for must-not-lose events, and make every job idempotent.",
+        "**Callbacks for invariants of the record** (normalize, defaults, tokens). **Service objects / form objects** for workflows and anything with side effects. Know which methods skip callbacks: `update_column(s)`, `update_all`, `delete_all`, `insert_all`, `upsert_all`.",
+        "**Race fixes:** atomic `update_all` with a WHERE guard (check the row count), pessimistic `with_lock` / `lock` (`FOR UPDATE`, `NOWAIT`, `SKIP LOCKED`), optimistic `lock_version` (`StaleObjectError`), check constraints as a backstop, idempotency keys for retried requests.",
+        "**Pessimistic risks:** deadlocks (lock in a consistent order), lock waits holding Puma threads and pool connections (keep it short, set `lock_timeout`). **Optimistic risks:** retry storms on hot rows.",
+        "**Uniqueness:** validations race, so a unique index is mandatory. `find_or_create_by` races. `create_or_find_by` (INSERT first in a savepoint) needs the unique index and burns sequence ids. `upsert` uses ON CONFLICT and skips callbacks.",
+        "**Validations are UX, constraints are guarantees:** NOT NULL, unique indexes, foreign keys and check constraints hold even for `update_all`, raw SQL and races.",
+        "**Zero-downtime migrations:** old and new code run together, so set `lock_timeout`, add indexes `concurrently` with `disable_ddl_transaction!`, remove columns via `ignored_columns` first, add NOT NULL via an unvalidated check constraint, rename via expand and contract, run backfills as batched, throttled, idempotent jobs, and enforce it with `strong_migrations`."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Inside `Order.transaction do ... end`, `order.save` returns `false` because of a validation error, and the next line creates a `Payment` with `create!` successfully. What is committed?",
+      "type": "mcq",
+      "options": [
+        "Nothing, a failed save always rolls back the transaction",
+        "The payment, because `save` returning false is not an exception and the transaction commits normally",
+        "Both the order and the payment",
+        "Rails raises `RecordInvalid` at the end of the block"
+      ],
+      "correct": 1,
+      "explanation": "Only exceptions roll a transaction back. `save` signals failure by returning false, so the block keeps going and COMMIT includes the payment but not the invalid order. Use `save!` inside transactions so a validation failure raises and rolls everything back."
+    },
+    {
+      "id": "q2",
+      "question": "What does this create? `User.transaction { User.create!(name: \"a\"); User.transaction { User.create!(name: \"b\"); raise ActiveRecord::Rollback } }`",
+      "type": "mcq",
+      "options": [
+        "Neither user, the rollback undoes the whole transaction",
+        "Only user \"a\"",
+        "Only user \"b\"",
+        "Both users, because the inner block joined the outer transaction and the Rollback exception is swallowed by the inner block"
+      ],
+      "correct": 3,
+      "explanation": "Without `requires_new: true`, the inner `transaction` call doesn't create a savepoint. It catches `ActiveRecord::Rollback` itself, but it doesn't own the real transaction, so nothing is rolled back and the outer block commits both rows. With `requires_new: true`, only \"b\" would be rolled back."
+    },
+    {
+      "id": "q3",
+      "question": "In PostgreSQL, code inside a transaction rescues `ActiveRecord::RecordNotUnique` from a duplicate insert and then runs another query. What happens?",
+      "type": "mcq",
+      "options": [
+        "The next query fails with \"current transaction is aborted\", unless the duplicate insert ran inside a savepoint that was rolled back",
+        "The next query works normally because the exception was rescued in Ruby",
+        "PostgreSQL silently skips the duplicate row and continues",
+        "Rails automatically retries the insert"
+      ],
+      "correct": 0,
+      "explanation": "After any error, PostgreSQL marks the whole transaction as aborted and rejects further statements until ROLLBACK. Rescuing in Ruby doesn't clear that state. Wrapping the insert in `transaction(requires_new: true)` creates a savepoint, and rolling back to it restores a usable transaction. `create_or_find_by` uses this technique."
+    },
+    {
+      "id": "q4",
+      "question": "`after_create :enqueue_welcome_email` calls `WelcomeJob.perform_later(self)`, with Sidekiq on Redis. What is the main risk?",
+      "type": "mcq",
+      "options": [
+        "Sidekiq can't serialize Active Record objects",
+        "The job runs twice because callbacks fire twice",
+        "The callback runs inside the transaction, so the worker may run before the COMMIT and not find the user, or the email is sent for a signup that later rolls back",
+        "Nothing, after_create runs after the data is committed"
+      ],
+      "correct": 2,
+      "explanation": "`after_create` runs before COMMIT. Redis gets the job immediately, so a fast worker can query for a row that is not yet visible, and a later rollback doesn't un-send the job. Use `after_create_commit`, enqueue after the transaction in a service, or set `enqueue_after_transaction_commit = true` on the job class (7.2+)."
+    },
+    {
+      "id": "q5",
+      "question": "Which approach prevents two concurrent requests from both spending the same 50 USD balance, without holding a lock in Ruby code?",
+      "type": "mcq",
+      "options": [
+        "Wrapping the read and the update in `ActiveRecord::Base.transaction` at the default isolation level",
+        "`Wallet.where(id: id).where(\"balance_cents >= ?\", 5000).update_all([\"balance_cents = balance_cents - ?\", 5000])` and checking that it returned 1",
+        "`validates :balance_cents, numericality: { greater_than_or_equal_to: 0 }`",
+        "Reading the wallet with `Wallet.find` twice to confirm the balance"
+      ],
+      "correct": 1,
+      "explanation": "The guarded `UPDATE` checks and changes the balance in one statement. The database locks the row for that statement, and a second concurrent update re-evaluates the WHERE against the committed value, so only one succeeds (returns 1). A plain transaction at Read Committed still allows both to read 5000, and a validation runs on stale data in Ruby."
+    },
+    {
+      "id": "q6",
+      "question": "A `products` table has a `lock_version` column. Two admins open the same product form, and both submit. What happens to the second submission?",
+      "type": "mcq",
+      "options": [
+        "It waits until the first admin's transaction commits, then overwrites it",
+        "It silently overwrites the first admin's changes",
+        "Rails merges both sets of changes",
+        "Its UPDATE includes `WHERE lock_version = <old value>`, matches zero rows, and Rails raises `ActiveRecord::StaleObjectError`"
+      ],
+      "correct": 3,
+      "explanation": "Optimistic locking adds the version to the WHERE clause and increments it on every update. The first submission bumps it, so the second one's UPDATE matches nothing and raises `StaleObjectError`. The app should show a conflict (409) and let the admin reload, as long as `lock_version` is sent back with the form."
+    },
+    {
+      "id": "q7",
+      "question": "Why is `validates :email, uniqueness: true` not enough to guarantee unique emails?",
+      "type": "mcq",
+      "options": [
+        "It checks with a SELECT before the INSERT, so two concurrent signups can both pass the check and both insert. Only a unique index makes it impossible",
+        "It only works in development",
+        "It doesn't check case",
+        "It checks only after the row has been inserted"
+      ],
+      "correct": 0,
+      "explanation": "The validation is a check-then-act in application code. Without a unique index, concurrent inserts both succeed. With one, the second raises `ActiveRecord::RecordNotUnique`, which you handle by retrying, showing an error, or using `create_or_find_by`. Case sensitivity is a separate concern (use `lower(email)` or `citext`)."
+    },
+    {
+      "id": "q8",
+      "question": "What does `create_or_find_by(email: e)` require to work correctly under concurrency?",
+      "type": "mcq",
+      "options": [
+        "A pessimistic lock on the table",
+        "Serializable isolation",
+        "A unique index or constraint on `email`, because it tries the INSERT first and relies on the database rejecting the duplicate before it does `find_by!`",
+        "Nothing, it uses a SELECT first like `find_or_create_by`"
+      ],
+      "correct": 2,
+      "explanation": "`create_or_find_by` inserts first inside a savepoint and treats `RecordNotUnique` as \"someone else created it\", then finds that row. Without a unique constraint, the INSERT simply succeeds and you get duplicates. Its costs: a wasted sequence value per conflict, and confusion if a different unique constraint is the one that fails."
+    },
+    {
+      "id": "q9",
+      "question": "What is the safe way to remove the `legacy_status` column from a large, busy `orders` table in a Rails app with rolling deploys?",
+      "type": "mcq",
+      "options": [
+        "A single migration with `remove_column`, since dropping a column is fast in PostgreSQL",
+        "Rename the column first, then drop it",
+        "Drop it in a migration inside `disable_ddl_transaction!`",
+        "Deploy `self.ignored_columns += [\"legacy_status\"]` first so no process references it, then remove the column in a later deploy"
+      ],
+      "correct": 3,
+      "explanation": "The DROP itself is quick, but running processes have cached the column list and keep naming the column in their INSERT and UPDATE statements, which start failing the moment it is gone. Ignoring the column first makes every process stop using it. Only then is the `remove_column` migration safe. `strong_migrations` enforces this order."
+    },
+    {
+      "id": "q10",
+      "question": "Why must `add_index ..., algorithm: :concurrently` be used together with `disable_ddl_transaction!`?",
+      "type": "mcq",
+      "options": [
+        "PostgreSQL does not allow `CREATE INDEX CONCURRENTLY` inside a transaction block, and Rails wraps each migration in a transaction by default",
+        "It makes the index unique",
+        "It speeds the migration up by skipping the schema dump",
+        "Rails only supports concurrent indexes on MySQL otherwise"
+      ],
+      "correct": 0,
+      "explanation": "`CREATE INDEX CONCURRENTLY` builds the index in several phases without blocking writes, and PostgreSQL refuses to run it inside a transaction. Rails runs migrations in a transaction unless you call `disable_ddl_transaction!`. If the concurrent build fails it leaves an INVALID index, which you drop before retrying."
+    }
+  ]
+}

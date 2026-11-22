@@ -1,0 +1,296 @@
+{
+  "id": "phase23_ruby-core-idioms",
+  "title": "Ruby Core Idioms",
+  "phase": 23,
+  "week": 65,
+  "icon": "code",
+  "tagline": "The value-level rules behind everyday Ruby: objects, mutability, blocks, equality and the gotchas interviewers probe",
+  "readTime": "~28 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "You write Ruby every day, so this chapter skips \"what is a block\" and goes straight to the parts interviewers use to separate people who *use* Ruby from people who *understand* it: why `@user ||= find_user` quietly re-runs a query, why a `proc` can return from the method that created it, why `1 == 1.0` but `{1 => :a}[1.0]` is `nil`, and what actually changed when Ruby 3.0 separated keyword arguments from positional Hashes.\n\nThe thread running through all of it is Ruby's object model at the value level. **Every value is an object**, every operation is a method call on a receiver, and objects have **identity** (`object_id`, `equal?`), **state** (instance variables, mutable unless frozen) and **behaviour** (methods found by lookup). Once you hold that model, most \"Ruby gotchas\" stop being trivia: `freeze` is shallow because it is a flag on *one* object; `&:name` works because `&` calls `to_proc` on whatever you hand it; `Enumerable` gives you 60+ methods because they are all written in terms of one method you supply, `each`.\n\nVersions matter in interviews, so this chapter names them. As of November 2026 the current stable release is **Ruby 4.0.x** (4.0.0 shipped on 25 December 2025), with **3.4.x** still maintained and 3.3 close to end of life. Code here runs on 3.x and 4.0; where a feature is newer than 2.7 the version that introduced it is called out. The object model and metaprogramming get their own chapter next, and threads, the GVL and Fibers the one after — this one stays at the level of everyday expressions."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  V[\"A Ruby value\"] --> I{\"Immediate or heap?\"}\n  I -->|\"immediate\"| IM[\"nil, true, false,<br/>small Integers, static Symbols, most Floats\"]\n  I -->|\"heap object\"| H[\"String, Array, Hash,<br/>your class instances\"]\n  IM --> F1[\"Always frozen<br/>one object per value\"]\n  H --> M{\"frozen?\"}\n  M -->|\"no\"| MUT[\"Mutable in place:<br/>every alias sees changes\"]\n  M -->|\"yes\"| FR[\"Shallow freeze:<br/>contents can still mutate\"]\n  H --> ID[\"Identity: object_id, equal?<br/>Value: ==, eql?, hash\"]",
+      "caption": "Every value is an object with a class and methods, but not every object lives on the heap. Immediates are encoded in the reference itself, so they are frozen and unique; heap objects have identity, and mutation is visible through every reference to them."
+    },
+    {
+      "type": "analogy",
+      "title": "A Workshop of Named Tools",
+      "content": "Think of a Ruby program as a workshop where every item — a number, a string, `nil`, a class — is a tool with a **tag** (its class) and a **drawer of skills** (its methods). You never \"apply an operator to data\"; you ask a tool to do something: `3 + 4` is really `3.+(4)`, asking the tool `3` to perform its `+` skill.\n\nSome tools are **stamped from metal** (immediates like `nil`, `42`, `:id`): there is exactly one of each, nobody can bend them, and two people holding `42` hold the *same* tool. Other tools are **made of clay** (strings, arrays, hashes): two lumps can look identical yet be different lumps, and if you hand your lump to a colleague and they squeeze it, *your* lump changes too, because it is the same lump. `freeze` is a coat of varnish on one lump — but varnishing a box does not varnish the lumps inside it.\n\nBlocks are **instructions you pin to a request** (\"sort these — and here is how to compare them\"). A lambda is a written instruction card that behaves like a mini-method; a plain proc is a sticky note that, when it says \"return\", walks out of the whole meeting it was written in."
+    },
+    {
+      "type": "explanation",
+      "title": "Everything Is an Object — and What Isn't",
+      "content": "In Ruby, `5.class` is `Integer`, `nil.class` is `NilClass`, `true.class` is `TrueClass`, and `Integer.class` is `Class`. There are no primitive types with special operator rules: `a + b` is `a.+(b)`, `arr[0]` is `arr.[](0)`, `x == y` is `x.==(y)`, and `!x` is `x.!`. That is why you can define `<=>`, `[]`, `+`, `==` or `to_proc` on your own classes and have Ruby syntax just work.\n\n**Immediate values.** CRuby does not heap-allocate `nil`, `true`, `false`, small Integers (that fit in a tagged machine word — the old `Fixnum`, unified into `Integer` in 2.4), static Symbols and, on 64-bit builds, most Floats (\"flonums\"). They are encoded directly in the reference, so they are always frozen, have one object per value (`5.equal?(5)` is true), and cost nothing to allocate. Big Integers (`2**100`) are heap objects but behave as frozen values too.\n\n**What is not an object:**\n- **Variables** are names bound to references, not objects. Assignment never copies an object; it copies the reference. This is why `b = a; b << \"x\"` changes `a`.\n- **Keywords and control flow** (`if`, `while`, `return`, `yield`) are syntax.\n- **Blocks** are not objects until you capture them (`&block`, `proc {}`), which is why `yield` is cheaper than `block.call`.\n- **Methods** are not objects until you ask for one with `method(:name)`, which returns a `Method` object.\n\n**Arguments are passed by object reference (\"pass by sharing\").** A method receives references to the caller's objects: it can *mutate* them (`str << \"!\"` is visible to the caller) but *rebinding* the parameter (`str = \"new\"`) is not. Interviewers love asking \"is Ruby pass-by-value or pass-by-reference?\" — the precise answer is \"pass by value, where every value is a reference to an object\", and then the mutation example."
+    },
+    {
+      "type": "explanation",
+      "title": "Symbols vs Strings",
+      "content": "A **Symbol** (`:status`) is an immutable, interned name: every occurrence of `:status` in the process is the same object, so comparing two symbols is a pointer comparison and using them as Hash keys is cheap. A **String** is a mutable byte buffer with an encoding; two `\"status\"` literals are (without frozen literals) two different objects.\n\nUse symbols for **identifiers the program knows at write time**: hash keys in your own code, method names (`send(:save)`), option names, states in a state machine. Use strings for **data**: anything from users, files, HTTP, the database.\n\nSenior-level details:\n- **Symbol GC (2.2+).** Symbols created dynamically (`\"user_#{id}\".to_sym`, `params[:x].to_sym`) are garbage-collected, so the old \"attacker exhausts memory with symbols\" DoS is largely historical. Symbols that appear as literals or become method names are still immortal. Converting user input to symbols is still a smell, because it lets input reach `send`.\n- **Mixed keys are a classic bug.** `{ \"id\" => 1 }[:id]` is `nil`. JSON parsing returns string keys unless you pass `symbolize_names: true`. Rails papers over this with `ActiveSupport::HashWithIndifferentAccess` (what `params` used to be; `ActionController::Parameters` today), which stores keys as strings internally.\n- **Strings can be deduplicated too.** `-\"status\"` (`String#-@`) returns a frozen, interned copy, and frozen string literals with the same content are deduplicated. That gives you most of the memory benefit of symbols while keeping the String API.\n- `Symbol#to_proc` is what powers `map(&:name)` (more below)."
+    },
+    {
+      "type": "explanation",
+      "title": "Mutability, freeze, dup and clone",
+      "content": "Ruby objects are mutable by default, and **mutation through an alias is the root of a whole class of bugs**: a method that does `name << \" (admin)\"` on an argument edits the caller's string; a constant `DEFAULTS = { retries: 3 }` that one request merges into with `merge!` changes it for every later request in the process.\n\n**`freeze`** sets a flag on one object so any mutating method raises `FrozenError`. It is **shallow**: freezing a Hash prevents adding or removing keys, but the Array stored under a key is a separate object and can still be pushed to. Deep immutability needs a recursive freeze (or Ractor's `Ractor.make_shareable`, which deep-freezes).\n\n**`dup` vs `clone`** — both are **shallow copies** (the new object points at the same nested objects):\n- `dup` copies instance variables, and **does not** copy the frozen state or singleton methods.\n- `clone` copies instance variables, the **frozen state** and **singleton methods**; `clone(freeze: false)` opts out of the frozen part.\n- Classes can customise copying with `initialize_copy`; Rails models override `dup` to produce a *new record* (no id).\n\n**Frozen string literals.** The magic comment `# frozen_string_literal: true` (Ruby 2.3+) freezes every string literal in that file, which removes an allocation per evaluation and makes accidental mutation an error. Ruby 3.4 took the next step: in files **without** the comment, string literals are **\"chilled\"** — mutating one still works but emits a deprecation warning when deprecation warnings are enabled (`-W:deprecated` or `Warning[:deprecated] = true`). The long-term plan is to make literals frozen by default; Ruby 4.0 did not flip that switch. When you need a mutable buffer in a frozen file, use `+\"\"` (`String#+@` returns an unfrozen copy), `String.new` or `\"\".dup`.\n\nWhy this matters in Rails: constants and class-level objects are shared by every thread in a Puma process. Freeze them, or use `deep_dup`/`dup` before modifying a default."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Mutability and copies",
+      "code": "# Mutability, identity and freezing\na = \"hello\"\nb = a            # same object, two names\nb << \" world\"    # mutates in place\nputs a                          # => hello world\nputs a.equal?(b)                # => true\n\nc = a.dup        # shallow copy, never frozen\nc << \"!\"\nputs a                          # => hello world\n\nf = \"const\".freeze\nputs f.frozen?                  # => true\nputs f.dup.frozen?              # => false  (dup drops frozen state)\nputs f.clone.frozen?            # => true   (clone keeps it, and singleton methods)\nputs f.clone(freeze: false).frozen?  # => false\n\n# freeze is shallow\nCONFIG = { hosts: [\"a\", \"b\"] }.freeze\nCONFIG[:hosts] << \"c\"           # allowed: the inner Array is not frozen\np CONFIG[:hosts]                # => [\"a\", \"b\", \"c\"]\nbegin\n  CONFIG[:port] = 80\nrescue => e\n  puts e.class                  # => FrozenError\nend\n\n# symbols are interned and immutable; equal strings are distinct objects\nputs :id.equal?(:id)            # => true\nputs \"id\".equal?(\"id\")          # => false (true with frozen_string_literal: true,\n                                #    because frozen literals are deduplicated)\nputs 42.frozen?, nil.frozen?, :id.frozen?   # => true true true",
+      "explanation": "`b = a` copies the reference, so `b << \" world\"` mutates the one String both names point to. `dup` gives an unfrozen shallow copy; `clone` preserves frozen state unless you pass `freeze: false`. Freezing `CONFIG` blocks new keys (`FrozenError`) but not `CONFIG[:hosts] << \"c\"`, because the inner Array was never frozen. Immediates like `42`, `nil` and symbols are always frozen and unique. (Output checked with CRuby.)"
+    },
+    {
+      "type": "explanation",
+      "title": "Truthiness: Only nil and false",
+      "content": "Ruby has exactly **two falsy values: `nil` and `false`**. Everything else is truthy — `0`, `\"\"`, `[]`, `{}`, `\"false\"`, `0.0`. Coming from JavaScript (where `0`, `\"\"` and `NaN` are falsy) this is the single most common cross-language slip.\n\nConsequences you use daily:\n- `if user` means \"if not nil (or false)\", not \"if non-empty\". `if params[:q]` is true for `\"\"`.\n- `x || default` only substitutes on `nil`/`false`. `count || 10` keeps `0`. That is usually what you want, and it is exactly what breaks memoization of falsy values (below).\n- `!!value` converts to a real boolean; predicate methods should return `true`/`false`, not \"truthy\".\n- ActiveSupport adds `blank?` (`nil`, `false`, empty, whitespace-only strings) and `present?` (its negation) and `presence` (`value.presence || default`), because \"empty means missing\" is a common need. `0.blank?` is still `false`.\n- `nil` is a real object with methods: `nil.to_a #=> []`, `nil.to_s #=> \"\"`, `nil.to_i #=> 0`. This is why `Array(value)` is a safe way to normalise \"nil, one item, or a list\".\n\n**Safe navigation `&.`** (2.3+) calls a method only if the receiver is not `nil`: `user&.profile&.avatar_url`. Two precise points: it only skips on **`nil`** (not on `false`), and unlike JavaScript's `?.` it does **not short-circuit the rest of the chain** — `user&.name.length` still calls `.length` on `nil` and raises `NoMethodError` when `user` is nil. Each link that may be nil needs its own `&.`. Long `&.` chains are a design smell (Law of Demeter); prefer `delegate :avatar_url, to: :profile, allow_nil: true` or a null object."
+    },
+    {
+      "type": "explanation",
+      "title": "Blocks, yield, Procs, Lambdas and Method Objects",
+      "content": "Every method call can take **one block**: an anonymous chunk of code passed alongside the arguments. Inside the method, `yield` runs it and `block_given?` checks for it. A block is a **closure**: it sees the local variables where it was written. Capturing it as an object needs an explicit `&block` parameter (or anonymous forwarding with `&` in 3.1+), which allocates a `Proc` — `yield` alone does not.\n\nA **Proc** is a block turned into an object. There are two flavours, and the differences are the classic interview question:\n\n| | `proc {}` / `Proc.new` | `lambda {}` / `-> {}` |\n|---|---|---|\n| Arity | Lenient: missing args are `nil`, extras dropped, a single Array argument is auto-splatted | Strict, like a method: wrong count raises `ArgumentError` |\n| `return` | Returns from the **method that defined the proc** | Returns from the **lambda itself** |\n| `proc.lambda?` | `false` | `true` |\n\nA plain block behaves like a proc: `return` inside `each { }` returns from the enclosing method, which is why it is a legitimate early exit. If the defining method has already returned, a proc's `return` has nowhere to go and raises `LocalJumpError`. To return a value from a block *without* leaving the method, use **`next value`**; `break value` stops the iteration and makes the yielding method return `value`.\n\n**Method objects.** `obj.method(:name)` returns a `Method` bound to its receiver; `unbind`/`bind` move it between instances; `to_proc` makes it a lambda. `Method#owner` and `#source_location` are invaluable when debugging \"where is this method defined?\".\n\n**`&` in a call** converts its operand with `to_proc` and passes it as the block. `map(&:upcase)` works because `Symbol#to_proc` builds a callable that sends that message to its first argument (it returns a lambda since 3.0). `map(&method(:Integer))` and `each(&logger.method(:info))` use the same mechanism. Ruby 3.4 also added `it` as the implicit single block parameter (`users.map { it.name }`), next to the numbered parameters `_1`, `_2` from 2.7."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  C[\"Callable needed\"] --> Q1{\"Need strict arity<br/>and local return?\"}\n  Q1 -->|\"yes\"| L[\"lambda or stabby lambda:<br/>behaves like a method\"]\n  Q1 -->|\"no, it is a block-style<br/>callback\"| P[\"proc / block:<br/>lenient args\"]\n  P --> R{\"Uses return?\"}\n  R -->|\"yes\"| RM[\"Returns from the DEFINING method<br/>LocalJumpError if it already returned\"]\n  R -->|\"no\"| N[\"Use next value to finish<br/>the block, break to stop iterating\"]\n  L --> RL[\"return exits only the lambda\"]\n  C --> M{\"Already have a method?\"}\n  M -->|\"yes\"| MO[\"Method object via obj.method<br/>pass it as a block\"]",
+      "caption": "Pick a lambda when the callable is a value you store and call later (strategy objects, validators, scopes); blocks and procs are for \"run this here, during this call\". Method objects let an existing method be passed anywhere a block is expected."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Proc vs lambda",
+      "code": "# Blocks, procs, lambdas and method objects\ndef twice\n  return enum_for(:twice) unless block_given?\n  yield 1\n  yield 2\nend\ntwice { |x| puts x * 10 }        # prints 10, then 20\n\nsq  = proc   { |a, b| [a, b] }\nlam = lambda { |a, b| [a, b] }\np sq.call(1)                     # => [1, nil]     procs pad missing args\np sq.call(1, 2, 3)               # => [1, 2]       ...and drop extras\np sq.call([1, 2])                # => [1, 2]       ...and splat a single array\np sq.arity, lam.arity            # => 2, 2\np proc { |*a| }.arity           # => -1      (negative = variable arity)\nbegin\n  lam.call(1)\nrescue ArgumentError => e\n  puts e.message                 # => wrong number of arguments (given 1, expected 2)\nend\n\n# return: lambda returns from itself; proc returns from the enclosing METHOD\ndef with_lambda\n  l = -> { return :from_lambda }\n  l.call\n  :after_lambda\nend\n\ndef with_proc\n  pr = proc { return :from_proc }\n  pr.call\n  :after_proc                    # never reached\nend\np with_lambda                    # => :after_lambda\np with_proc                      # => :from_proc\n\n# next is the \"return a value from this block\" keyword for both\np [1, 2, 3].map { |x| next 0 if x == 2; x }   # => [1, 0, 3]\n\ndef make_proc\n  proc { return 1 }\nend\nbegin\n  make_proc.call\nrescue LocalJumpError => e\n  puts e.class                   # => LocalJumpError\nend\n\n# Method objects and &:sym\nm = 5.method(:+)\np m.call(3)                      # => 8\np [1, 2, 3].map(&10.method(:*))  # => [10, 20, 30]\np %w[a b].map(&:upcase)          # => [\"A\", \"B\"]   Symbol#to_proc\np :upcase.to_proc.lambda?        # => true on Ruby 3.0+ (false on 2.7)\nup = method(:puts).to_proc\np up.lambda?                     # => true",
+      "explanation": "The proc pads missing arguments with `nil`, drops extras and splats a single Array; the lambda raises `ArgumentError` like a method. `return` inside the lambda leaves only the lambda, so `with_lambda` continues to `:after_lambda`; `return` inside the proc leaves `with_proc` itself. A proc whose defining method has already finished raises `LocalJumpError` on `return`. `&` converts Method objects and Symbols with `to_proc`. Output checked with CRuby; the `lambda?` result for `Symbol#to_proc` changed in 3.0."
+    },
+    {
+      "type": "explanation",
+      "title": "Enumerable, Comparable and Duck Typing",
+      "content": "**Duck typing** is Ruby's default contract: code depends on *which messages an object responds to*, not on its class. A method that calls `io.write(str)` works with a `File`, `StringIO`, a socket or a test double. `is_a?` checks are usually a smell; `respond_to?` is acceptable at boundaries, and the idiomatic way to accept \"anything string-like\" is to call a conversion method.\n\nRuby's conversion protocols come in two strengths, a detail that impresses interviewers:\n- **Explicit** conversions (`to_s`, `to_a`, `to_i`, `to_h`) — \"give me a representation if you can\"; almost everything has `to_s`.\n- **Implicit** conversions (`to_str`, `to_ary`, `to_int`, `to_hash`, `to_proc`) — \"I *am* one of these\"; Ruby's core calls them automatically (`\"a\" + obj` calls `obj.to_str`, `a, b = obj` calls `to_ary`, `**obj` calls `to_hash`). Only define them on objects that truly are that thing.\n\n**Enumerable** is the best example of the mixin contract: `include Enumerable` and define **`each`**, and you get `map`, `select`, `reject`, `find`, `reduce`, `group_by`, `partition`, `each_slice`, `each_with_object`, `tally` (2.7), `filter_map` (2.7), `sum`, `min_by`, `sort_by`, `zip`, `lazy`, and more. Define `<=>` on the elements and `sort`, `min`, `max` work too. Return `enum_for(:each)` when no block is given so callers can chain (`each.with_index`).\n\n**Comparable** is the same idea for ordering: define `<=>` (returning `-1`, `0`, `1`, or `nil` for \"not comparable\") and get `<`, `<=`, `==`, `>`, `>=`, `between?`, `clamp`.\n\n**Enumerators and laziness.** Every Enumerable method without a block returns an `Enumerator`, an object that can be chained or iterated externally with `next` (implemented with a Fiber). `.lazy` turns a chain into a pull-based pipeline: each element flows through `map → select → first` one at a time, so work stops as soon as the consumer has enough and infinite sources become usable. Lazy chains have per-element overhead, so they win only when you stop early or the source is huge/infinite; for a 100-element Array, eager is faster. Do not confuse this with Rails' `find_each`/`in_batches`, which page through the database in batches of 1,000 by primary key — a different tool for a different problem."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n  participant C as first 3\n  participant S as select n mod 3 is 0\n  participant M as map n squared\n  participant R as 1..Infinity\n  C->>S: need a value\n  S->>M: need a value\n  M->>R: next\n  R-->>M: 1\n  M-->>S: 1\n  Note over S: rejected, ask again\n  S->>M: need a value\n  M->>R: next\n  R-->>M: 3\n  M-->>S: 9\n  S-->>C: 9 (1 of 3)\n  Note over C,R: repeats until 3 values, then stops.<br/>Only 9 source elements are ever touched.",
+      "caption": "A lazy enumerator pulls one element at a time through the whole chain. An eager `map` over an infinite range would never return; the lazy version does exactly as much work as `first(3)` demands."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Enumerable, Comparable, lazy",
+      "code": "# Enumerable + Comparable from two small methods\nclass Version\n  include Comparable\n  attr_reader :parts\n\n  def initialize(str)\n    @parts = str.split(\".\").map(&:to_i)\n  end\n\n  def <=>(other)\n    return nil unless other.is_a?(Version)\n    parts <=> other.parts\n  end\n\n  def to_s\n    parts.join(\".\")\n  end\nend\n\nclass Releases\n  include Enumerable\n\n  def initialize(*versions)\n    @versions = versions.map { |v| Version.new(v) }\n  end\n\n  def each(&block)\n    return enum_for(:each) unless block\n    @versions.each(&block)\n    self\n  end\nend\n\nr = Releases.new(\"3.4.1\", \"3.10.0\", \"3.9.2\")\nputs r.max                              # => 3.10.0  (string compare would say 3.9.2)\nputs r.sort.map(&:to_s).inspect         # => [\"3.4.1\", \"3.9.2\", \"3.10.0\"]\nputs Version.new(\"3.4.1\").between?(Version.new(\"3.0\"), Version.new(\"4.0\"))  # => true\nputs Version.new(\"3.4.1\").clamp(Version.new(\"3.5\"), Version.new(\"4.0\"))     # => 3.5\nputs r.each_slice(2).to_a.length        # => 2\n\n# Lazy: infinite source, only as much work as the consumer asks for\ncalls = 0\nfirst = (1..Float::INFINITY).lazy\n  .map    { |n| calls += 1; n * n }\n  .select { |n| n % 3 == 0 }\n  .first(3)\np first                                 # => [9, 36, 81]\np calls                                 # => 9   (eager would never finish)",
+      "explanation": "`Version` defines only `<=>` and gets ordering, `between?` and `clamp` from Comparable. `Releases` defines only `each` and gets `max`, `sort`, `each_slice` and everything else from Enumerable; `max` uses `Version#<=>`, so `3.10.0` correctly beats `3.9.2` (a string compare would not). The lazy pipeline over an infinite Range computes only nine squares to find the first three divisible by 3. Output checked with CRuby."
+    },
+    {
+      "type": "explanation",
+      "title": "Keyword Arguments: the 2.7 → 3.0 Separation",
+      "content": "Before Ruby 3.0, keyword arguments were implemented on top of a trailing positional Hash, and Ruby converted between the two implicitly. That caused real bugs: a method with an optional positional parameter and keywords could swallow your Hash as keywords or vice versa, depending on its contents.\n\n**Ruby 2.7** kept the old behaviour but warned on every implicit conversion that would change in 3.0 (from 2.7.2 these deprecation warnings are off unless you enable them). **Ruby 3.0** completed the **separation**:\n- Passing a Hash *positionally* to a method that expects keywords no longer converts it: `notify(\"ana\", opts)` raises `ArgumentError`. Use `notify(\"ana\", **opts)`.\n- Keyword arguments passed to a method **without** keyword parameters are still collected into a positional Hash (`def legacy(h)` still accepts `legacy(a: 1)`), so most Rails-style `options = {}` APIs kept working.\n- `**nil` in a signature (`def m(**nil)`) declares \"accepts no keywords\".\n- Delegation must forward keywords explicitly. The fixes, best first: `def wrapper(...); target(...); end` (argument forwarding, 2.7+), `def wrapper(*args, **kwargs, &blk)`, or the transitional `ruby2_keywords` for code that must support 2.6 and 3.x at once. Anonymous forwarding also exists: `&` since 3.1 (`def m(&) = n(&)`), `*` and `**` since 3.2.\n\nWhy interviewers still ask this in 2026: upgrade stories. \"We moved a large app from 2.7 to 3.x\" is a common senior résumé line, and the strong answer explains running the test suite with `Warning[:deprecated] = true` on 2.7, fixing delegation helpers and `method_missing` proxies (which silently broke keyword passing), and auditing gems.\n\nKeywords also improve APIs: required keywords (`subject:`) are self-documenting and fail fast with `missing keyword: :subject`; Ruby 3.1 added **hash shorthand**, so `notify(user, subject:, urgent:)` passes local variables of the same names."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  CALL[\"call m with a Hash or keywords\"] --> K{\"Does m declare<br/>keyword params?\"}\n  K -->|\"no\"| POS[\"keywords collected into<br/>a positional Hash: works\"]\n  K -->|\"yes\"| HOW{\"How was it passed?\"}\n  HOW -->|\"m k: v or m **h\"| OK[\"bound as keywords: works\"]\n  HOW -->|\"m h positional\"| V{\"Ruby version\"}\n  V -->|\"2.7\"| W[\"converted + deprecation warning\"]\n  V -->|\"3.0+\"| E[\"ArgumentError:<br/>use **h\"]",
+      "caption": "After Ruby 3.0, keywords are only keywords when passed as keywords. A positional Hash is never silently reinterpreted for a method that declares keyword parameters."
+    },
+    {
+      "type": "code_concept",
+      "language": "ruby",
+      "label": "Modern syntax cheat sheet",
+      "code": "# --- Keyword arguments: separated from positional Hashes in Ruby 3.0 ---\ndef notify(user, subject:, urgent: false, **opts)\n  [user, subject, urgent, opts]\nend\n\nopts = { subject: \"hi\", urgent: true }\np notify(\"ana\", subject: \"hi\")   # => [\"ana\", \"hi\", false, {}]\np notify(\"ana\", **opts)          # => [\"ana\", \"hi\", true, {}]   explicit double splat\n# notify(\"ana\", opts)            # 2.7: works + deprecation warning\n#                                # 3.0+: ArgumentError (given 2, expected 1; required keyword: subject)\n\ndef delegate_all(...)            # argument forwarding (2.7+) keeps kwargs intact\n  notify(...)\nend\np delegate_all(\"ana\", subject: \"fwd\")   # => [\"ana\", \"fwd\", false, {}]\n\n# --- Safe navigation: &. stops only at nil, and only for that one call ---\nuser = nil\np user&.name                      # => nil\np user&.name&.length              # => nil\n# user&.name.length               # NoMethodError: unlike JS ?., Ruby does NOT\n#                                 # short-circuit the rest of the chain\n\n# --- Pattern matching (case/in): stable since 3.0, experimental in 2.7 ---\ndef handle(event)\n  case event\n  in { type: \"payment\", amount: Integer => cents } if cents > 100_000\n    \"manual review: #{cents}\"\n  in { type: \"payment\", amount: Integer => cents }   # hash patterns ignore extra keys\n    \"auto-approve: #{cents}\"\n  in { type: \"refund\", order: { id: } }              # `id:` binds a local named id\n    \"refund order #{id}\"\n  in [:error, String => msg]                         # array patterns match exact length\n    \"error: #{msg}\"\n  in nil\n    \"nothing\"\n  end                                                # no match -> NoMatchingPatternError\nend\n\np handle({ type: \"payment\", amount: 250_000 })            # => \"manual review: 250000\"\np handle({ type: \"payment\", amount: 900, currency: \"VND\" }) # => \"auto-approve: 900\"\np handle({ type: \"refund\", order: { id: 7 } })            # => \"refund order 7\"\np handle([:error, \"timeout\"])                             # => \"error: timeout\"\n\n# Ruby 3.0+ one-liners and find pattern:\n#   config => { db: { pool: } }          # rightward assignment, raises on mismatch\n#   if roles in [*, :admin, *]           # boolean test + find pattern (stable 3.1)",
+      "explanation": "`**opts` passes a Hash as keywords explicitly; `(...)` forwards positional, keyword and block arguments unchanged. `&.` returns `nil` only for that call, so each nil-able link needs its own `&.`. Hash patterns match a subset of keys and can bind values (`Integer => cents`, `id:`), guards (`if`) refine a branch, array patterns match an exact length, and an unmatched `case/in` raises `NoMatchingPatternError` (a `case/when` would return `nil`). Custom classes join pattern matching by defining `deconstruct` (array patterns) and `deconstruct_keys` (hash patterns); `Struct` and `Data` (3.2) already do. Tested on CRuby except the commented 3.0+ one-liners."
+    },
+    {
+      "type": "explanation",
+      "title": "Memoization and the ||= Trap",
+      "content": "`@user ||= User.find_by(email: email)` expands to `@user || (@user = User.find_by(...))`. When the lookup returns **`nil` or `false`**, the \"cached\" value is falsy, so the **next call runs the query again** — memoization silently does nothing for exactly the cases that are often the most common (no record, not an admin, feature off). On a hot path that is an N+1 you will not find by reading the call site.\n\nFixes:\n- Check for the instance variable instead of its value: `return @admin if defined?(@admin)` (or `instance_variable_defined?(:@admin)`), then assign.\n- For memoization **with arguments**, use a Hash with a default block: `@rates ||= Hash.new { |h, currency| h[currency] = fetch_rate(currency) }`. `Hash#key?` distinguishes \"cached nil\" from \"missing\".\n- Memoize on the right object. Instance-level memoization in a request-scoped object (a service, a model instance) is safe. **Class-level** memoization (`def self.client; @client ||= ...`) is shared across threads and requests — it must be thread-safe and must not hold per-request or per-tenant data (see the concurrency chapter)."
+    },
+    {
+      "type": "explanation",
+      "title": "Equality: equal?, ==, eql?, === and hash",
+      "content": "Ruby has four equality-ish methods, and each has a job:\n- **`equal?`** — identity: the same object. Never override it.\n- **`==`** — value equality, the one you override for value objects. Numeric `==` coerces: `1 == 1.0` is `true`.\n- **`eql?`** — stricter value equality used by **Hash and `uniq`**: no numeric coercion, so `1.eql?(1.0)` is `false`. For most classes it equals `==`.\n- **`===`** — \"case equality\", used by `case/when`: `Integer === 5`, `(1..10) === 5`, `/ab/ === \"cab\"`, `->(x) { x > 3 } === 4`. It reads as \"does the right side belong to the left side's category\" and is not symmetric.\n\nA Hash lookup computes `key.hash` to find a bucket, then confirms with `eql?`. So **if you override `==` for a value object, also alias `eql?` and override `hash`** (consistently: equal objects must have equal hashes), or the objects will be duplicates in `uniq`, `Set` and Hash keys. Also note that **mutating an object used as a Hash key** breaks lookup until `rehash`; Ruby protects you for String keys by duplicating and freezing them on insertion. Value objects are a good fit for `Data.define(:cents, :currency)` (Ruby 3.2+), which gives you immutable instances with `==`, `eql?`, `hash` and pattern matching for free."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  L[\"hash[key]\"] --> H[\"bucket = key.hash\"]\n  H --> B{\"any entry in bucket?\"}\n  B -->|\"no\"| MISS[\"miss: default or nil\"]\n  B -->|\"yes\"| E{\"stored_key.eql? key\"}\n  E -->|\"yes\"| HIT[\"return value\"]\n  E -->|\"no\"| MISS\n  N[\"1 vs 1.0: == true,<br/>eql? false\"] -.-> E\n  V[\"Value object: override ==,<br/>alias eql?, override hash\"] -.-> H",
+      "caption": "Hash lookup uses `hash` to pick a bucket and `eql?` to confirm. That is why `{1 => :a}[1.0]` misses, and why value objects must keep `==`, `eql?` and `hash` consistent."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Memoization and equality",
+      "code": "# Memoization pitfall, equality and hash keys\nclass Report\n  attr_reader :queries\n  def initialize; @queries = 0; end\n\n  def admin_bad\n    @admin_bad ||= lookup            # nil/false is \"not set\" -> re-runs every call\n  end\n\n  def admin\n    return @admin if defined?(@admin) # caches nil and false too\n    @admin = lookup\n  end\n\n  private\n\n  def lookup\n    @queries += 1\n    nil                              # e.g. find_by returned no row\n  end\nend\n\nr = Report.new\n3.times { r.admin_bad }\np r.queries                          # => 3\n3.times { r.admin }\np r.queries                          # => 4  (only one more query)\n\n# == vs eql? vs equal?\np 1 == 1.0, 1.eql?(1.0), 1.equal?(1)   # => true, false, true\na = \"x\"; b = \"x\"\np a == b, a.eql?(b), a.equal?(b)       # => true, true, false\nh = { 1 => :int }\np h[1.0]                               # => nil  (Hash uses #hash + #eql?)\n\n# Value object usable as a Hash key\nclass Money\n  attr_reader :cents, :currency\n  def initialize(cents, currency)\n    @cents, @currency = cents, currency\n  end\n\n  def ==(other)\n    other.is_a?(Money) && cents == other.cents && currency == other.currency\n  end\n  alias eql? ==\n\n  def hash\n    [self.class, cents, currency].hash\n  end\nend\n\nprices = { Money.new(500, \"USD\") => \"coffee\" }\np prices[Money.new(500, \"USD\")]        # => \"coffee\"\np [Money.new(1, \"VND\"), Money.new(1, \"VND\")].uniq.size   # => 1",
+      "explanation": "`admin_bad` hits the lookup on every call because the cached value is `nil`; the `defined?(@admin)` version caches the `nil` and runs one query. `1 == 1.0` coerces, `eql?` does not, so a Hash keyed by `1` misses `1.0`. `Money` overrides `==`, aliases `eql?` and defines `hash` from the same fields, so two equal instances find the same Hash entry and collapse in `uniq`. Output checked with CRuby."
+    },
+    {
+      "type": "explanation",
+      "title": "Common Mistakes",
+      "content": "- **Treating `0`, `\"\"` or `[]` as falsy.** Only `nil` and `false` are. Use `empty?`, `zero?` or ActiveSupport's `blank?` when that is what you mean.\n- **Memoizing falsy results with `||=`**, or memoizing per-request data at class level.\n- **Mutating arguments or defaults.** `def tag(name, opts = DEFAULTS); opts[:x] = 1` edits the shared constant. `merge` (new Hash) instead of `merge!`, `dup` before editing, freeze constants.\n- **Assuming `freeze`/`dup`/`clone` are deep.** All three act on one object.\n- **Using `return` inside a proc or block** expecting it to act like `next` — it leaves the enclosing method (or raises `LocalJumpError`).\n- **Overriding `==` without `eql?` and `hash`**, so value objects misbehave in Hash keys, `Set` and `uniq`.\n- **`rescue => e` around a whole method** to hide `NoMethodError` on nil instead of fixing the nil (or using `&.` deliberately).\n- **Delegation that drops keywords** after a 3.x upgrade (`def method_missing(name, *args)` without `**kwargs` / `...`).\n- **`&.` chains assumed to short-circuit like JavaScript `?.`.** Each link needs its own `&.`.\n- **Comparing strings to symbols** (`params[:status] == :active` is always false: params values are strings)."
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "content": "**Version traps worth naming in an interview:** keyword separation landed in **3.0**; pattern matching is stable from **3.0** (find pattern from **3.1**); hash shorthand `f(x:)` is **3.1**; `Data` is **3.2**; `it` and chilled string literals are **3.4**; `Hash#inspect` output changed in **3.4** (`{id: 1}` instead of `{:id=>1}`); and in **4.0** `Set` became a core class and `*nil` no longer calls `nil.to_a`. String literals are still not frozen by default in 4.0 — keep the magic comment (RuboCop's `Style/FrozenStringLiteralComment` enforces it)."
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "Ruby-specific rounds rarely ask for definitions. They show a snippet and ask \"what does this print, and why?\" or \"what is wrong with this code?\". Typical questions, with what a mid-level answer says and what a senior answer adds:\n\n**1. \"What's the difference between a proc and a lambda?\"**\nMid: lambdas check arity, procs don't; `return` differs. Senior: adds *where* `return` goes (the defining method, `LocalJumpError` when it is gone), that blocks behave like procs so `return` in `each` is an early exit from the method, `next`/`break` semantics, and when each is the right tool (lambdas for stored callables like scopes, `-> { where(active: true) }`).\n\n**2. \"Why does this memoized method keep hitting the database?\"** (`@x ||= find_by(...)`)\nMid: `nil` is falsy. Senior: shows the `defined?` fix, the Hash-with-default variant for arguments, and asks whether the memo is at instance or class level, because class level is shared across threads.\n\n**3. \"`==` vs `eql?` vs `equal?`?\"**\nMid: value vs identity. Senior: explains that Hash uses `hash` + `eql?`, the `1`/`1.0` case, `===` in `case/when`, and that value objects must override all three consistently (or use `Data`).\n\n**4. \"Symbols vs strings — when do you use each? Can symbols leak memory?\"**\nSenior: identifiers vs data, Symbol GC since 2.2 for dynamic symbols, frozen string literals and `-\"str\"` as the modern answer to string allocation.\n\n**5. \"What changed with keyword arguments in Ruby 3?\"**\nSenior: explains separation, the delegation fixes (`...`, `**kwargs`, `ruby2_keywords`) and how they found the breakages during an upgrade.\n\n**6. \"Is Ruby pass-by-reference?\"** Pass by value of references; demonstrate mutation vs rebinding.\n\n**7. \"Implement `each` so this class works with `map`, `select` and `sort`.\"** Include `Enumerable`, return `enum_for` without a block, define `<=>` for sorting.\n\n**8. \"What does `map(&:name)` actually do?\"** `&` calls `to_proc` on the Symbol; any object with `to_proc` works there.\n\nAnswer shape that works: state the rule in one sentence, show a 3-line example, name the failure mode you have actually seen in production, and give the fix."
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "content": "**Practice out loud:** take each snippet in this chapter, cover the output comments, and predict them. Then explain the *mechanism* (identity vs value, `to_proc`, `hash` + `eql?`, where `return` jumps) rather than the result. Interviewers score the mechanism; anyone can memorise that `1.eql?(1.0)` is false."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Every value is an object and every operator is a method** (`a + b` is `a.+(b)`). Immediates (`nil`, `true`, `false`, small Integers, static Symbols, most Floats) are unique and always frozen; Strings, Arrays and Hashes are heap objects with identity.",
+        "**Ruby passes references by value**: a method can mutate the caller's object but cannot rebind the caller's variable. Mutation through aliases and shared defaults is a top source of bugs.",
+        "**`freeze`, `dup` and `clone` are shallow.** `dup` drops frozen state and singleton methods; `clone` keeps both (`clone(freeze: false)` to opt out). Use `# frozen_string_literal: true`; 3.4 made unmarked literals \"chilled\" (warn on mutation), 4.0 still does not freeze them by default.",
+        "**Only `nil` and `false` are falsy.** `0`, `\"\"`, `[]` are truthy. `&.` skips only on nil and does not short-circuit the rest of the chain (unlike JS `?.`).",
+        "**Proc vs lambda:** procs (and blocks) have lenient arity and `return` exits the *defining method* (`LocalJumpError` if it has returned); lambdas check arity like methods and `return` exits the lambda. Use `next` to return a value from a block. `&obj` calls `obj.to_proc`, which is how `map(&:name)` and `&method(:foo)` work.",
+        "**Mixins as contracts:** `include Enumerable` + `each` gives 60+ collection methods; `include Comparable` + `<=>` gives ordering, `between?`, `clamp`. Return `enum_for` without a block. `.lazy` pulls one element at a time — use it for early exit or infinite sources, not small arrays.",
+        "**Keyword arguments were separated from positional Hashes in 3.0:** pass `**opts`, forward with `(...)` or `*args, **kwargs, &blk`. Hash shorthand `f(x:)` is 3.1.",
+        "**Pattern matching** (`case/in`, stable 3.0): hash patterns match key subsets, array patterns match length, `=> var` binds, guards with `if`, unmatched raises `NoMatchingPatternError`; classes opt in with `deconstruct`/`deconstruct_keys`.",
+        "**`@x ||= expensive` re-runs when the result is nil/false.** Use `defined?(@x)` or a Hash with a default block; never memoize per-request data at class level.",
+        "**Equality:** `equal?` = identity, `==` = value (coerces numerics), `eql?` = strict value used by Hash/`uniq`, `===` = case equality. Hash lookup uses `hash` then `eql?`, so value objects must define all consistently — or use `Data.define` (3.2)."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "Given `def run; [1, 2, 3].each { |x| return x * 10 if x == 2 }; :done; end`, what does `run` return?",
+      "type": "mcq",
+      "options": [
+        "`:done`",
+        "`20`",
+        "`[1, 2, 3]`",
+        "It raises `LocalJumpError`"
+      ],
+      "correct": 1,
+      "explanation": "A block behaves like a proc: `return` inside it returns from the method that defined the block (`run`), so `run` returns `20` as soon as `x == 2`. `LocalJumpError` only happens when the defining method has already returned."
+    },
+    {
+      "id": "q2",
+      "question": "A method memoizes `@account ||= Account.find_by(owner_id: id)`. In production most users have no account. What happens?",
+      "type": "mcq",
+      "options": [
+        "The first call caches `nil` and later calls return it without querying",
+        "Ruby raises because `||=` cannot assign `nil`",
+        "Every call for a user without an account runs the query again, because `nil` is falsy",
+        "The query runs once per process because instance variables are shared"
+      ],
+      "correct": 2,
+      "explanation": "`a ||= b` is `a || (a = b)`. When the cached value is `nil` (or `false`) the right-hand side runs again. Use `return @account if defined?(@account)` to cache falsy results."
+    },
+    {
+      "id": "q3",
+      "question": "Which statement about `lambda` and `proc` is correct?",
+      "type": "mcq",
+      "options": [
+        "A lambda checks arity strictly and `return` inside it exits only the lambda",
+        "Both raise `ArgumentError` when called with the wrong number of arguments",
+        "A proc's `return` exits only the proc, like a method",
+        "`->(x) {}` creates a proc, `lambda {}` creates a lambda"
+      ],
+      "correct": 0,
+      "explanation": "Lambdas behave like methods: strict arity and a local `return`. Procs pad or drop arguments and their `return` exits the defining method. `->` is lambda literal syntax."
+    },
+    {
+      "id": "q4",
+      "question": "What is `{ 1 => :int }[1.0]`?",
+      "type": "mcq",
+      "options": [
+        "`:int`, because `1 == 1.0`",
+        "It raises `TypeError`",
+        "`:int`, because Floats are converted to Integers for keys",
+        "`nil`, because Hash lookup uses `hash` and `eql?`, and `1.eql?(1.0)` is false"
+      ],
+      "correct": 3,
+      "explanation": "Hash lookup finds a bucket with `key.hash` and confirms with `eql?`. `eql?` does not coerce numerics, so `1.0` does not match the Integer key even though `1 == 1.0`."
+    },
+    {
+      "id": "q5",
+      "question": "`DEFAULTS = { tags: [] }.freeze` and later `DEFAULTS[:tags] << \"x\"` runs. What happens?",
+      "type": "mcq",
+      "options": [
+        "It succeeds and mutates the shared Array for everyone, because `freeze` is shallow",
+        "`FrozenError`, because the Hash is frozen",
+        "It succeeds but only changes a per-thread copy",
+        "It silently does nothing"
+      ],
+      "correct": 0,
+      "explanation": "`freeze` flags only the Hash itself: you cannot add or remove keys, but the Array stored under `:tags` is a separate, unfrozen object. Freeze nested values too, or `dup` before modifying."
+    },
+    {
+      "id": "q6",
+      "question": "On Ruby 3.x, `def notify(user, subject:, urgent: false)` is called as `notify(\"ana\", opts)` where `opts = { subject: \"hi\" }`. What happens?",
+      "type": "mcq",
+      "options": [
+        "It works: the Hash is converted to keywords",
+        "It works with a deprecation warning",
+        "`ArgumentError`, because a positional Hash is no longer converted to keywords — call `notify(\"ana\", **opts)`",
+        "`opts` is assigned to `user` and `\"ana\"` is ignored"
+      ],
+      "correct": 2,
+      "explanation": "Ruby 3.0 separated keyword and positional arguments. Implicit conversion of a trailing Hash to keywords was removed (2.7 only warned). Use the double splat."
+    },
+    {
+      "id": "q7",
+      "question": "Which values are falsy in Ruby?",
+      "type": "mcq",
+      "options": [
+        "`nil`, `false`, `0` and `\"\"`",
+        "`nil`, `false` and empty collections",
+        "`false` only — `nil` is an object so it is truthy",
+        "`nil` and `false` only"
+      ],
+      "correct": 3,
+      "explanation": "Ruby has exactly two falsy values. `0`, `\"\"`, `[]` and `{}` are truthy; ActiveSupport's `blank?` exists precisely because \"empty\" is not falsy."
+    },
+    {
+      "id": "q8",
+      "question": "When `user` is `nil`, what does `user&.profile.name` do?",
+      "type": "mcq",
+      "options": [
+        "Returns `nil` — `&.` short-circuits the whole chain like JavaScript `?.`",
+        "Raises `NoMethodError`, because `&.` only skips the `profile` call and `.name` is then called on `nil`",
+        "Returns `false`",
+        "Raises `SyntaxError`"
+      ],
+      "correct": 1,
+      "explanation": "Ruby's `&.` applies to one call. `user&.profile` is `nil`, then `.name` is sent to `nil` and raises. Write `user&.profile&.name`, or better, avoid deep chains with `delegate ... allow_nil: true`."
+    },
+    {
+      "id": "q9",
+      "question": "You define `Money#==` comparing cents and currency. Two equal Money objects still appear twice after `[a, b].uniq`. What is missing?",
+      "type": "mcq",
+      "options": [
+        "`Money#<=>`",
+        "`Money#equal?`",
+        "`Money#eql?` and a consistent `Money#hash`",
+        "`Money#to_s`"
+      ],
+      "correct": 2,
+      "explanation": "`uniq`, `Set` and Hash keys use `hash` to group and `eql?` to confirm. Alias `eql?` to `==` and derive `hash` from the same fields (or use `Data.define`). `equal?` is identity and should never be overridden."
+    },
+    {
+      "id": "q10",
+      "question": "A custom collection class defines `each` and includes `Enumerable`. Why should `each` return `enum_for(:each)` when no block is given?",
+      "type": "mcq",
+      "options": [
+        "So callers can chain external iteration and enumerator methods like `each.with_index` or `each.lazy`",
+        "It is required or `include Enumerable` raises",
+        "It makes `each` thread-safe",
+        "It prevents the collection from being mutated during iteration"
+      ],
+      "correct": 0,
+      "explanation": "Without a block, built-in collections return an Enumerator so calls like `each.with_index`, `each.lazy` and `next` work. Returning `enum_for(:each)` gives your class the same behaviour; Enumerable itself only needs `each` to yield."
+    }
+  ]
+}

@@ -1,0 +1,279 @@
+{
+  "id": "phase24_technical-debt-and-legacy-modernization",
+  "title": "Technical Debt & Legacy Modernization",
+  "phase": 24,
+  "week": 67,
+  "icon": "gear",
+  "tagline": "Find the debt that actually costs money, make the case to product, and modernise legacy Rails and Node systems in small reversible steps instead of a doomed rewrite.",
+  "readTime": "~26 min",
+  "sections": [
+    {
+      "type": "intro",
+      "content": "Every backend you join as a senior engineer will have debt: a 3,000-line `Order` model, a payment module nobody dares touch, a Node service pinned to an end-of-life runtime, a test suite that takes 40 minutes and fails randomly. Your job is not to make it all clean. It is to decide **which debt is costing the business the most, make that visible in terms a PM understands, and pay it down without stopping feature work or breaking production**.\n\nThis chapter covers kinds of debt (Fowler's quadrant), how to measure it and build a business case, how to prioritise with hotspots (change frequency × complexity), and the core legacy-modernisation techniques: **characterization tests** to pin down behaviour, **branch by abstraction** and **feature flags** to switch implementations safely inside the code, the **strangler fig** to replace a system route by route, safe **Rails and Node major upgrades**, and why big-bang rewrites so often fail. It finishes with how to negotiate time with product managers and how these topics show up in senior interviews.\n\nThe Refactoring Techniques chapter covers code smells and named refactorings; here the focus is the strategy around them."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n    D[\"Technical debt\"] --> DE[\"Deliberate\"]\n    D --> IN[\"Inadvertent\"]\n    DE --> RD[\"Reckless + deliberate:<br/>no time for tests,<br/>just ship it\"]\n    DE --> PD[\"Prudent + deliberate:<br/>ship now, pay back<br/>after launch, ticket filed\"]\n    IN --> RI[\"Reckless + inadvertent:<br/>what is a transaction?\"]\n    IN --> PI[\"Prudent + inadvertent:<br/>now we understand the domain,<br/>we know how it should look\"]",
+      "caption": "Martin Fowler's technical debt quadrant: debt is deliberate or inadvertent, prudent or reckless. Only prudent-deliberate debt is a real loan; the others call for skills, process or learning."
+    },
+    {
+      "type": "analogy",
+      "title": "Mortgage, Credit Card, Loan Shark",
+      "content": "A **mortgage** is good debt: you borrow on purpose, know the rate, and have a repayment plan. Shipping a launch with a known shortcut and a ticket to fix it next sprint is a mortgage.\n\nA **credit card** you forgot about is dangerous: small charges pile up, interest compounds, and one day the minimum payment eats your salary. That's the hundred tiny hacks nobody wrote down — each harmless alone, together making every change slow.\n\nA **loan shark** is debt taken recklessly: no tests on the payment code, no backups, a `TODO: fix security` in auth. The interest isn't just slowness; it's incidents and breaches.\n\nOne twist makes software different: **you only pay interest when you touch the code.** A messy module nobody changes costs almost nothing. The same mess in the checkout code that changes every week costs you on every PR. That's why you prioritise debt by *where change happens*, not by how ugly the code looks."
+    },
+    {
+      "type": "explanation",
+      "title": "What Technical Debt Is — and the Debt Quadrant",
+      "content": "Ward Cunningham coined the metaphor in 1992: shipping code that reflects your current, imperfect understanding is like borrowing money — fine if you pay it back by refactoring as you learn; ruinous if you never do. The **principal** is the work to fix it; the **interest** is the extra cost every change pays until you do.\n\nKinds you'll meet in a Node or Rails backend:\n- **Code debt** — god objects, duplicated logic, callbacks with hidden side effects.\n- **Architecture debt** — the wrong boundaries: everything in one `User` model, services sharing a database, synchronous chains of HTTP calls.\n- **Test debt** — missing tests on critical paths, slow or flaky suites (a flaky suite is debt with interest paid in re-runs and lost trust).\n- **Dependency and platform debt** — an end-of-life Ruby/Rails/Node version, unpatched gems or npm packages, a database major version out of support. This one has a deadline: security fixes stop.\n- **Data debt** — inconsistent records, missing constraints, a nullable column that's \"never null except for 2019 rows\".\n- **Knowledge debt** — one person understands billing; no runbooks, no ADRs.\n\n**Fowler's quadrant** (2009) sorts debt by two questions — *was it deliberate?* and *was it prudent?*:\n- **Prudent & deliberate**: \"We know this won't scale past 1k rps; we'll ship for the launch and revisit.\" A real, managed loan.\n- **Reckless & deliberate**: \"No time for design or tests.\" Sometimes forced on teams, rarely worth it.\n- **Reckless & inadvertent**: the team didn't know better (N+1 queries everywhere, no transactions around money moves). Fix with skills, review and mentoring.\n- **Prudent & inadvertent**: \"Now that we've built it, we know how it should have been designed.\" Inevitable and healthy — it's learning.\n\nNot everything you dislike is debt. Code in a style you wouldn't choose, that works and rarely changes, has no interest. Calling every preference \"tech debt\" is how engineers lose credibility with PMs."
+    },
+    {
+      "type": "explanation",
+      "title": "Measuring Debt and Making the Business Case",
+      "content": "\"The code is messy\" doesn't win roadmap time. **Cost, risk and speed** do. Collect evidence before you ask:\n\n**Speed signals (interest you can measure):**\n- **Lead time per area** — median days from first commit to production for PRs touching `app/services/billing` vs the rest. \"Billing changes take 12 days; others take 3.\"\n- **DORA metrics** — deployment frequency, lead time for changes, change failure rate, time to restore. A high change failure rate in one module is debt with a price tag.\n- **Estimates and padding** — how often the team says \"+1 week because it touches payments\".\n- **CI time and flakiness** — a 35-minute suite × 40 runs a day is ~23 engineer-hours of waiting a day if people wait on it.\n\n**Risk signals:**\n- Incidents and bugs linked to an area (tag postmortems by component).\n- **Dependency age**: EOL runtimes, open CVEs (`bundle audit`, `npm audit`), the \"libyear\" metric (how many years behind your dependencies are in total).\n- **Bus factor**: `git log` shows one author for 90% of changes in a critical file.\n\n**Turn it into money or dates:**\n> \"Billing changes take 9 extra days on average. We shipped 8 billing changes last quarter — that's ~72 engineer-days, roughly a third of an engineer every quarter. Two of last quarter's four SEV2 incidents started in this module. A 4-week refactor of invoice calculation, behind characterization tests, should halve that lead time. We'll measure it.\"\n\nKeep the case honest: state the estimate as a range, say what you'll measure afterwards, and report the result. Teams that report results get trusted with the next request."
+    },
+    {
+      "type": "explanation",
+      "title": "Prioritising: Hotspots, Change Frequency and Impact",
+      "content": "You can't fix everything, and you shouldn't. Prioritise by **interest rate**, which is roughly:\n\n**priority ≈ (how often the code changes) × (how painful each change is) × (business impact of the area)** — plus a separate lane for **deadline risks** (EOL runtimes, security).\n\nThe most useful tool is **hotspot analysis** (popularised by Adam Tornhill's *Your Code as a Crime Scene*): combine **change frequency** from version control with a **complexity** measure (lines of code, cyclomatic complexity, or indentation depth). In most codebases a small set of files gets most of the change — and when one of them is also complex, that's where debt charges the most interest.\n\nReading the quadrants:\n- **High churn + high complexity** → refactor now, in small steps, with characterization tests first. This is usually a handful of files (a god model, a checkout service).\n- **High churn + low complexity** → fine; keep it that way with review.\n- **Low churn + high complexity** → leave it alone unless it carries risk (security, correctness). Ugly but stable code is cheap debt.\n- **Low churn + low complexity** → ignore.\n\nAdd **temporal coupling** (files that always change together across modules — a sign of a wrong boundary) and **knowledge distribution** (one author = risk). And weigh business impact: a hotspot in the payments flow outranks the same score in an internal admin page."
+    },
+    {
+      "type": "code_example",
+      "language": "bash",
+      "label": "Find hotspots with git",
+      "code": "# Hotspots: files that change often AND are large (line count as a crude complexity proxy).\n# Run at the repo root. Top of the list = where debt costs you the most interest.\ngit log --since=\"12 months ago\" --name-only --format=\"\" -- app lib \\\n  | sort | uniq -c | sort -rn | head -50 \\\n  | while read -r commits file; do\n      [ -f \"$file\" ] && printf \"%d %d %s\\n\" \"$commits\" \"$(wc -l < \"$file\")\" \"$file\"\n    done \\\n  | awk '{ printf \"%8d %5d %6d  %s\\n\", $1 * $2, $1, $2, $3 }' \\\n  | sort -rn | head -15\n\n#  score commits  lines  file\n#  41850     93    450  app/models/order.rb\n#  27600     46    600  app/services/checkout/place_order.rb\n#   3960     36    110  app/controllers/api/v1/orders_controller.rb\n#\n# Also useful:\ngit log --since=\"12 months ago\" --format=\"%an\" -- app/models/order.rb | sort | uniq -c  # knowledge risk\n",
+      "explanation": "The pipeline counts how many commits touched each file in the last year, keeps the 50 most-changed, multiplies by line count, and sorts. It's crude — lines are a weak complexity proxy, and renames split history — but in a few seconds it usually confirms what the team suspects and gives you a number to put in the business case. The last command shows who knows a file; a single name on a critical hotspot is knowledge debt. For deeper analysis, tools like CodeScene, or a complexity metric from RuboCop / ESLint, refine the score."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n    F[\"A file or module\"] --> C{\"Changes often?\"}\n    C -->|\"yes\"| X{\"Complex or<br/>bug-prone?\"}\n    C -->|\"no\"| R{\"Security, correctness<br/>or EOL risk?\"}\n    X -->|\"yes\"| A[\"Hotspot: refactor now,<br/>characterization tests first\"]\n    X -->|\"no\"| B[\"Keep it simple<br/>through review\"]\n    R -->|\"yes\"| E[\"Fix the risk only,<br/>schedule it\"]\n    R -->|\"no\"| L[\"Leave it alone:<br/>ugly but cheap\"]",
+      "caption": "Prioritise debt by interest rate: change frequency × pain, plus a separate lane for risk. Most refactoring effort should go to the few files that are both busy and complex."
+    },
+    {
+      "type": "explanation",
+      "title": "Paying It Down: Where the Time Comes From",
+      "content": "Ways teams fund debt work, from most to least sustainable:\n\n1. **Continuous, attached to features.** When a feature touches a hotspot, include the cleanup in the estimate: \"3 days for the feature, +2 to extract the pricing logic first.\" Refactor *the code you are about to change* (make the change easy, then make the easy change). This is invisible to nobody and costs no special negotiation.\n2. **A standing allocation** — e.g. 15–20% of each sprint for engineering health, owned by the team, with a visible backlog. Simple to explain, and it survives busy quarters better than ad-hoc asks.\n3. **A scoped modernisation project** for big items (Rails major upgrade, extracting a module, replacing a queue) with a design doc, milestones and a metric. Treat it like a product project.\n4. **\"Debt sprints\" / \"cleanup weeks\"** — feel good, rarely work: the debt that gets fixed is whatever engineers find annoying, not what costs the most, and nothing changes in how new debt is created.\n\nAlso stop adding debt: definition-of-done items (tests on new code, no new Packwerk violations, no new deprecations), lint ratchets, and a **debt register** — a short list of known debts with the interest each charges, reviewed monthly with the PM."
+    },
+    {
+      "type": "explanation",
+      "title": "Characterization Tests: Pin the Behaviour Before You Touch It",
+      "content": "Michael Feathers (*Working Effectively with Legacy Code*, 2004) defines legacy code as **code without tests**. You can't safely refactor it, because you don't know what it does — including the bugs other code now depends on.\n\nA **characterization test** records what the code *actually does today*, not what it should do. The workflow:\n1. Pick the seam you'll change (a method, an endpoint).\n2. Write a test with a guessed expectation, run it, and let the failure tell you the real output. Put the real output in the test.\n3. Cover the input space that matters: boundaries (0, exactly-at-threshold, max), each branch, nil/blank, odd currencies or locales. Coverage tools (SimpleCov, c8/nyc) show which branches you haven't exercised yet.\n4. Mark surprising behaviour with a named test (\"coupon not applied at exactly 500\") — don't fix it yet. Fixing behaviour and refactoring structure are separate commits.\n5. Refactor with the tests green. When you later change behaviour on purpose, update the test in the same PR so the change is visible in review.\n\n**Golden master / approval testing** scales this up: run many generated inputs, store the outputs in a file, commit it, and compare future runs against it. For a Rails or Node API, the equivalent is recording real request/response pairs (anonymised production traffic or a broad request-spec sweep) and replaying them against the new code.\n\nCharacterization tests are scaffolding: once the code is clean, replace the brittle golden master with intention-revealing unit tests."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Characterization test (Minitest)",
+      "code": "# test/characterization/legacy_pricing_characterization_test.rb\nrequire \"minitest/autorun\"\nrequire \"json\"\n\n# The legacy code we must change (imagine 600 lines of this, no tests).\nmodule LegacyPricing\n  def self.total(subtotal_cents, coupon, country)\n    t = subtotal_cents\n    t -= 500 if coupon == \"FIVEOFF\" && t > 500    # quirk: not applied at exactly 500\n    t = (t * 0.9).round if coupon == \"TENPCT\"\n    tax = { \"VN\" => 0.1, \"US\" => 0.0725 }.fetch(country, 0)\n    (t + t * tax).floor                           # quirk: floors instead of rounding\n  end\nend\n\nclass LegacyPricingCharacterizationTest < Minitest::Test\n  GOLDEN = File.join(__dir__, \"legacy_pricing.golden.json\")\n  INPUTS = [0, 499, 500, 501, 1_999, 10_000]\n    .product([nil, \"FIVEOFF\", \"TENPCT\", \"BOGUS\"], %w[VN US SG])\n\n  def observed\n    INPUTS.to_h { |sub, coupon, country| [[sub, coupon, country].join(\"|\"), LegacyPricing.total(sub, coupon, country)] }\n  end\n\n  def test_behaviour_matches_golden_master\n    unless File.exist?(GOLDEN)\n      File.write(GOLDEN, JSON.pretty_generate(observed))\n      skip \"golden master recorded: review it, commit it, re-run\"\n    end\n    expected = JSON.parse(File.read(GOLDEN))\n    observed.each { |key, value| assert_equal expected.fetch(key), value, \"behaviour changed for #{key}\" }\n  end\n\n  # Pin the surprising cases by name, so whoever \"fixes\" them does it on purpose.\n  def test_known_quirks\n    assert_equal 500, LegacyPricing.total(500, \"FIVEOFF\", \"SG\")  # coupon ignored at exactly 500\n    assert_equal 2143, LegacyPricing.total(1_999, nil, \"US\")     # 2143.93 floored, not rounded\n  end\nend\n",
+      "explanation": "The first run records a golden master for 72 input combinations and skips; you review the file, commit it, and every later run compares against it — now any refactoring that changes a single output fails loudly with the exact input. The named quirk tests document behaviour someone may depend on (no discount at exactly 500 cents; flooring 2143.93 to 2143), so \"fixing\" them becomes a deliberate, reviewed product decision instead of an accident. Runs on plain Ruby 2.7+ with the bundled Minitest (in a Rails app, put it under `test/` and drop the `require \"minitest/autorun\"` in favour of `test_helper`)."
+    },
+    {
+      "type": "explanation",
+      "title": "Branch by Abstraction and Feature Flags",
+      "content": "**Branch by abstraction** (named by Paul Hammant around 2007) replaces an implementation *inside* a codebase without a long-lived branch:\n1. **Introduce an abstraction** (interface, port, or a Ruby module with one public method) in front of the old code. Route all callers through it. No behaviour change — ship it.\n2. **Build the new implementation** behind the same abstraction, merged to main continuously but switched off.\n3. **Shadow / compare**: run both on real traffic, return the old result, log differences. GitHub's open-source **Scientist** library (Ruby, with ports to other languages) packages exactly this experiment pattern.\n4. **Ramp** with a flag: 1% → 10% → 50% → 100% of customers, watching error rate and latency.\n5. **Delete** the old implementation, the flag and, if it adds nothing, the abstraction.\n\nThis is how you swap an ORM query layer, a payment provider, a search engine, or a hand-rolled tax calculation for a service — on main, with every step reversible.\n\n**Feature flags** make the switch safe. Know the types, because they have different lifetimes:\n- **Release flags** — hide unfinished work; remove within weeks.\n- **Ops flags / kill switches** — turn off an expensive or risky path during an incident; may live long.\n- **Experiment flags** — A/B tests; removed after the decision.\n- **Permission flags** — per-plan or per-customer features; effectively product config.\n\nTools: Flipper (Rails, open source), Unleash, LaunchDarkly, or a simple table plus a cache. Use **deterministic bucketing** (hash of the customer ID) so each customer stays on one side. And treat flags as debt: give each an owner and an expiry date, because 300 stale flags make code paths impossible to reason about."
+    },
+    {
+      "type": "code_concept",
+      "language": "typescript",
+      "label": "Branch by abstraction + shadow + ramp",
+      "code": "import { createHash } from \"node:crypto\";\n\ntype Order = { id: string; customerId: string; subtotalCents: number; country: string };\ninterface TaxCalculator { taxFor(order: Order): Promise<number> }\n\n// Old path: floors (a quirk callers may depend on).\nclass LegacyTax implements TaxCalculator {\n  async taxFor(o: Order) { return Math.floor(o.subtotalCents * (o.country === \"VN\" ? 0.1 : 0.0725)); }\n}\n// New path: e.g. a call to a tax service; rounds half-up.\nclass NewTax implements TaxCalculator {\n  async taxFor(o: Order) { return Math.round(o.subtotalCents * (o.country === \"VN\" ? 0.1 : 0.0725)); }\n}\n\n// Deterministic percentage rollout: the same customer always gets the same answer.\nconst inRollout = (flag: string, actorId: string, percent: number) =>\n  createHash(\"sha1\").update(flag + \":\" + actorId).digest().readUInt32BE(0) % 100 < percent;\n\ntype Config = { shadow: boolean; newPercent: number };\n\n// The abstraction every caller already uses. Steps: 1) wrap legacy, 2) shadow, 3) ramp, 4) delete legacy.\nclass SwitchingTax implements TaxCalculator {\n  private legacy: TaxCalculator; private next: TaxCalculator; private cfg: () => Config;\n  private report: (msg: string) => void;\n  constructor(legacy: TaxCalculator, next: TaxCalculator, cfg: () => Config, report: (m: string) => void) {\n    this.legacy = legacy; this.next = next; this.cfg = cfg; this.report = report;\n  }\n  async taxFor(order: Order): Promise<number> {\n    const { shadow, newPercent } = this.cfg();\n    if (inRollout(\"tax.new\", order.customerId, newPercent)) {\n      try { return await this.next.taxFor(order); }\n      catch (e) { this.report(\"new path failed, falling back: \" + (e as Error).message); }\n    }\n    const result = await this.legacy.taxFor(order);\n    if (shadow) {\n      // Fire-and-forget: never slows down or breaks the real request.\n      this.next.taxFor(order)\n        .then((n) => { if (n !== result) this.report(\"mismatch \" + order.id + \": legacy=\" + result + \" new=\" + n); })\n        .catch((e) => this.report(\"shadow error: \" + e.message));\n    }\n    return result;\n  }\n}\n\nlet config: Config = { shadow: true, newPercent: 0 };   // in real life: a flag service\nconst tax = new SwitchingTax(new LegacyTax(), new NewTax(), () => config, (m) => console.log(\"[tax]\", m));\n\nconst orders: Order[] = [\n  { id: \"o1\", customerId: \"c1\", subtotalCents: 1000, country: \"VN\" },\n  { id: \"o2\", customerId: \"c2\", subtotalCents: 1999, country: \"US\" },\n];\nfor (const o of orders) console.log(o.id, await tax.taxFor(o));\n// o1 100\n// [tax] mismatch o2: legacy=144 new=145   <- found before any customer saw it\n// o2 144\n\nconfig = { shadow: false, newPercent: 100 };          // after the mismatch is understood and accepted\nconsole.log(\"o2\", await tax.taxFor(orders[1]));     // o2 145\n",
+      "explanation": "Callers only know `TaxCalculator`. Step by step: wrap the legacy code (no change), turn on **shadow** mode to run the new path in the background and report mismatches — here it finds that the new code rounds 144.93 to 145 while the legacy floors to 144 — then **ramp** by percentage with deterministic bucketing, with an automatic fallback to the legacy path if the new one throws. Each step is a config change, so it's reversible in seconds. Once at 100% for a while, delete `LegacyTax`, the shadow code and the flag. Runs with Node 23+."
+    },
+    {
+      "type": "explanation",
+      "title": "The Strangler Fig: Replacing a System Route by Route",
+      "content": "Martin Fowler named the pattern in 2004 after strangler fig vines, which grow around a host tree until they can stand on their own. You build the new system **around the edges of the old one**, moving one capability at a time, until the old one can be switched off.\n\n**How it works for a web backend:**\n1. **Put a routing layer in front** — the load balancer, nginx/Envoy, an API gateway, or the old app itself acting as a proxy. At first it sends 100% to the legacy system.\n2. **Pick a thin, valuable slice** — one endpoint group, one page, one job type. Good first slices are read-heavy, well-understood, and have clear ownership (e.g. `GET /api/orders/:id`, not \"payments\").\n3. **Build it in the new system**, with characterization tests against the legacy behaviour and shadow traffic to compare responses.\n4. **Switch the route** for a small percentage of traffic, then all of it. Keep the old route as the rollback.\n5. **Repeat**, and finally **decommission** the legacy piece — the step teams skip, leaving two systems forever.\n\n**The hard part is data.** Early on, the new system usually reads the legacy database through an **anti-corruption layer** (a repository that translates the legacy schema into the new model). Later it owns its own tables, and you need a sync strategy during the transition: change-data-capture (Debezium) from the old DB, events from the old app, or dual writes with a reconciliation job. Pick a **single writer** per piece of data at any moment to avoid conflicts.\n\nTypical uses: a legacy PHP/Java app being replaced by Rails or Node; a Rails monolith extracting a context into a service; an old v1 API being replaced by v2. Compared with branch by abstraction: the strangler fig works at the **system edge** (HTTP routes, messages); branch by abstraction works **inside one codebase**. Large migrations use both."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n    U[\"Clients\"] --> R[\"Router: load balancer,<br/>gateway or nginx\"]\n    R -->|\"/api/orders/* — moved\"| N[\"New service<br/>Node or Rails\"]\n    R -->|\"everything else\"| L[\"Legacy app\"]\n    N --> ACL[\"ACL / repository<br/>translating legacy schema\"]\n    ACL --> LDB[(\"Legacy DB\")]\n    L --> LDB\n    N --> NDB[(\"New DB: owned<br/>after migration\")]\n    LDB -.->|\"CDC or events<br/>during transition\"| NDB",
+      "caption": "Strangler fig: a router moves traffic one slice at a time. The new code first reads legacy data through an anti-corruption layer, then owns its own data with a sync during the transition — always one writer per record."
+    },
+    {
+      "type": "explanation",
+      "title": "Why Big Rewrites Fail",
+      "content": "Joel Spolsky's 2000 essay \"Things You Should Never Do\" used Netscape as the cautionary tale: the team rewrote the browser from scratch, shipped nothing new for about three years, and lost the market. The failure modes repeat in every rewrite:\n\n- **Hidden requirements.** The old code encodes years of bug fixes and edge cases (\"VAT for Northern Ireland\", \"retry the bank callback twice\") that nobody documented. The rewrite rediscovers them one production incident at a time.\n- **A moving target.** The business doesn't stop. Every feature added to the old system during the rewrite must also be built in the new one, or the rewrite falls further behind.\n- **No value until the end.** Nothing reaches users for months, so the project is a giant one-way door with no feedback, and it's the first thing cut when priorities change.\n- **The second-system effect** (Fred Brooks): the replacement tries to fix everything at once and becomes over-engineered.\n- **Two systems, half the team each.** The legacy team feels abandoned, the rewrite team is under pressure, and both systems need on-call.\n- **The cut-over is a big bang** — data migration, every feature at once, no gradual rollback.\n\n**When a rewrite can make sense:** the system is small (weeks, not years, of work); the platform is truly dead (unsupported language/runtime with no upgrade path); or the business itself has changed so much that the old behaviour isn't needed. Even then, structure it as a strangler fig: slices that reach production early.\n\nIn interviews, \"we should rewrite it\" is a red flag unless followed by \"…incrementally, starting with this slice, and here's how we'd know it's working\"."
+    },
+    {
+      "type": "explanation",
+      "title": "Upgrading Rails and Node Safely",
+      "content": "Framework upgrades are the most common modernisation project, and they have a deadline: when security support ends, every unpatched CVE is yours. Per the Rails maintenance announcements, Rails 8.0's security support ended on 7 November 2026, and 8.1 gets security fixes until October 2027. For Node, Node 20 reached end-of-life in April 2026, Node 22 is in maintenance until April 2027, and 24 and 26 are the LTS lines to be on. From Node 27, the project moves to one major release a year, with every release becoming LTS.\n\n**Rails playbook:**\n1. **Be on the latest patch of your current minor**, with a green suite, and **fix all deprecation warnings first** — they are the next version's breaking changes, announced in advance. Make new ones fail CI (`config.active_support.deprecation = :raise` in test).\n2. **One minor version at a time** (7.1 → 7.2 → 8.0 → 8.1), as the Rails upgrade guide recommends. Each hop is smaller and easier to debug.\n3. **Dual boot** the app (a `Gemfile.next`, via the `next_rails` gem or Shopify's `bootboot`) so CI runs on both versions, and fixes land on main continuously instead of on a branch that rots.\n4. Run `bin/rails app:update`, review each config diff, and flip the new defaults in `config/initializers/new_framework_defaults_8_1.rb` **one at a time** (some, like cookie or cache formats, need a deploy in between to stay rollback-safe). Then set `config.load_defaults 8.1`.\n5. **Upgrade Ruby separately** from Rails, and upgrade key gems (Sidekiq, Devise, RSpec) in their own PRs.\n6. Deploy with a **canary** (a share of servers or traffic on the new version), watch error rates and latency, keep the previous release ready to roll back.\n\n**Node playbook:**\n1. Move **LTS to LTS** (e.g. 22 → 24); read the release notes for removed APIs and changed defaults.\n2. Run tests with `--trace-deprecation` / `--throw-deprecation` to surface deprecated API use.\n3. Rebuild or update **native addons** (bcrypt, sharp, database drivers) — the usual source of breakage.\n4. Run CI on both versions (a matrix), pin the version in `.nvmrc` / `engines` / the Docker base image, and canary the deploy.\n\n**Keep dependencies moving continuously** with Renovate or Dependabot: small weekly bumps are boring; a three-year jump is a project."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n    A[\"Latest patch of current Rails minor,<br/>green suite\"] --> B[\"Fix every deprecation warning,<br/>make new ones fail CI\"]\n    B --> C[\"Dual boot: Gemfile.next<br/>CI runs both versions\"]\n    C --> D[\"Fix incompatibilities<br/>in small PRs on main\"]\n    D --> E[\"Canary deploy on next version,<br/>watch errors and latency\"]\n    E --> F[\"Flip new framework defaults<br/>one at a time, then load_defaults\"]\n    F --> G{\"Target version reached?\"}\n    G -->|\"no: next minor\"| B\n    G -->|\"yes\"| H[\"Remove dual boot and<br/>version branches\"]",
+      "caption": "A Rails major upgrade is a loop of small, reversible hops — one minor version at a time — with work landing on main through dual boot instead of on a long-lived branch."
+    },
+    {
+      "type": "code_example",
+      "language": "ruby",
+      "label": "Dual boot for a Rails upgrade",
+      "code": "# Gemfile — dual boot: one Gemfile, two lockfiles, two Rails versions.\n# Setup once: ln -s Gemfile Gemfile.next   (the next_rails gem automates this)\ndef next?\n  File.basename(__FILE__) == \"Gemfile.next\"\nend\n\nsource \"https://rubygems.org\"\n\nif next?\n  gem \"rails\", \"~> 8.1.0\"\nelse\n  gem \"rails\", \"~> 8.0.0\"\nend\n\n# BUNDLE_GEMFILE=Gemfile.next bundle install     -> writes Gemfile.next.lock\n# BUNDLE_GEMFILE=Gemfile.next bin/rails test     -> CI runs the suite on both versions\n#\n# In app code, branch only where behaviour differs, and delete it after the switch:\n#   if Rails.gem_version >= Gem::Version.new(\"8.1\") then ... end\n#\n# config/environments/test.rb — make new deprecations fail the build:\n#   config.active_support.deprecation = :raise\n",
+      "explanation": "Dual booting means the same branch can boot on both the current and the next Rails version. CI runs both, the team fixes incompatibilities in small PRs on main, and the final switch is a one-line change of which Gemfile production uses — instead of a months-long upgrade branch that conflicts with everything. Keep `next?` / version branches rare and delete them right after the switch. The `next_rails` gem also ships a deprecation tracker and helpers that automate this setup."
+    },
+    {
+      "type": "explanation",
+      "title": "Negotiating Time with Product Managers",
+      "content": "PMs aren't against quality; they're against unclear trade-offs. Make it a product decision with data:\n\n- **Speak their outcomes.** Not \"the billing module is a mess\" but \"billing features take 3× longer than others, and 2 of our 4 SEV2s last quarter started there\".\n- **Offer options, not ultimatums:** (a) keep going, accepting ~9 extra days per billing feature; (b) 2 weeks of focused refactoring before the Q3 billing roadmap; (c) refactor incrementally as part of each billing feature, +30% on those estimates.\n- **Tie it to their roadmap.** \"The usage-based pricing project next quarter touches exactly this code. Cleaning it first makes that project ~4 weeks faster, by our estimate.\"\n- **Use deadlines that are real.** EOL dates, compliance audits, a vendor API sunset. These aren't negotiable, and saying so early avoids a panic later.\n- **Use the error budget.** If you run SLOs (see the SRE chapter), a burned budget is an agreed signal to shift effort to reliability.\n- **Report back.** \"Lead time for billing PRs went from 12 to 5 days.\" The next request gets approved faster.\n\nExample phrasing: *\"I'm not asking to stop features. I'm asking for 20% of the next two sprints on the checkout code, because the Black Friday changes all go through it. If we skip it, I expect each of those changes to take a week longer and carry more incident risk. Here's the data. Can we decide together which option fits the roadmap?\"*"
+    },
+    {
+      "type": "explanation",
+      "title": "How This Comes Up in Interviews",
+      "content": "**\"How do you handle technical debt on your team?\"**\n- *Mid-level:* \"We do refactoring sprints\" or \"I refactor when I can.\"\n- *Senior:* debt register with interest estimates, hotspot analysis to prioritise, refactoring attached to features that touch hotspots, a standing allocation, a deadline lane for EOL and security, guardrails against new debt, and metrics reported to the PM.\n\n**\"You inherit a legacy Rails app with no tests and an EOL Rails version. First 90 days?\"**\n- Strong answer shape: (1) understand — talk to people, map hotspots, read incidents; (2) stop the bleeding — CI, error tracking, characterization tests on the riskiest flows, security patches; (3) plan the upgrade — fix deprecations, dual boot, one minor at a time, canary deploys; (4) refactor hotspots incrementally as features arrive; (5) measure lead time and incidents to show progress.\n\n**\"Would you rewrite this service?\"**\n- Probe first (what's the pain, how big, is the platform dead?). Default to strangler fig or branch by abstraction, explain the rewrite failure modes, and describe the first slice and how you'd verify it.\n\n**\"Tell me about a time you convinced a PM to invest in tech debt.\"** (STAR)\n- Situation with numbers, the options you offered, how you tied it to the roadmap, what was agreed, the measured result, and what you'd do differently.\n\n**\"How do you replace a component in production without downtime?\"**\n- Branch by abstraction + shadow comparison + flag ramp + fallback, or strangler fig at the routing layer; characterization tests first; one writer per piece of data during migration; delete the old path at the end."
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "content": "**Modernisation traps:**\n- **Prioritising by ugliness** instead of by change frequency and business impact.\n- **Refactoring without characterization tests** — and \"fixing\" quirks other code depends on in the same commit.\n- **Long-lived upgrade or rewrite branches** that conflict with everything — dual boot and branch by abstraction exist to avoid them.\n- **Skipping Rails minor versions** or ignoring deprecation warnings until the upgrade.\n- **Never finishing the strangler fig** — two systems in production for years, both on call.\n- **Flags without owners or expiry dates** — dead code paths nobody dares remove.\n- **\"Tech debt\" as a vague complaint** — no numbers, no options, no follow-up report."
+    },
+    {
+      "type": "key_takeaways",
+      "items": [
+        "**Debt = principal (work to fix) + interest (extra cost on every change).** You only pay interest where code changes, so ugly-but-stable code is cheap debt.",
+        "**Fowler's quadrant:** deliberate/inadvertent × prudent/reckless. Prudent-deliberate debt is a real loan with a payback plan; reckless debt needs skills and process, not just cleanup.",
+        "**Make the business case with numbers:** lead time per area, change failure rate, incidents per module, CI time and flakiness, EOL dates and CVEs — converted into engineer-days, risk and dates. Report results afterwards.",
+        "**Prioritise with hotspots:** change frequency (`git log`) × complexity × business impact, plus a separate lane for security/EOL deadlines. A few files usually carry most of the interest.",
+        "**Fund it sustainably:** refactor the code each feature touches, a standing ~15–20% allocation, and scoped projects for big items — not one-off cleanup weeks.",
+        "**Characterization tests** (Feathers) pin current behaviour, quirks included, before refactoring; golden-master tests scale this. Fix behaviour and restructure in separate commits.",
+        "**Branch by abstraction:** abstraction → new implementation on main → shadow compare → flag ramp with fallback → delete the old path and the flag. **Strangler fig:** a router moves traffic slice by slice to the new system; one writer per piece of data; finish by decommissioning.",
+        "**Big rewrites fail** from hidden requirements, a moving target, no value until the end and a big-bang cut-over. If you must replace, do it incrementally with early production slices.",
+        "**Framework upgrades:** fix deprecations first, one Rails minor at a time, dual boot in CI, flip new defaults one by one, canary deploys; Node LTS to LTS with native addons checked. Rails 8.0 security support ended Nov 2026; Node 24/26 are the LTS lines.",
+        "**With PMs:** speak in their outcomes, offer options with costs, tie cleanup to the roadmap, use real deadlines and error budgets, and report measured improvements."
+      ]
+    }
+  ],
+  "visualizer": {
+    "type": "none",
+    "caption": ""
+  },
+  "quiz": [
+    {
+      "id": "q1",
+      "question": "A team knowingly ships a launch with a simplified pricing engine, files a ticket, and plans to replace it the following month. In Fowler's quadrant this is:",
+      "type": "mcq",
+      "options": [
+        "Reckless and inadvertent",
+        "Prudent and inadvertent",
+        "Reckless and deliberate",
+        "Prudent and deliberate"
+      ],
+      "correct": 3,
+      "explanation": "The shortcut was chosen on purpose (deliberate) with a repayment plan and an understanding of the consequences (prudent). Inadvertent debt is debt the team didn't know it was taking on; reckless debt ignores the consequences."
+    },
+    {
+      "id": "q2",
+      "question": "Which piece of code is the best candidate for refactoring first?",
+      "type": "mcq",
+      "options": [
+        "A 2,000-line report generator last changed three years ago that works correctly",
+        "A 600-line checkout service changed in 46 commits over the last year and linked to two recent incidents",
+        "A small, simple helper file changed in 80 commits last year",
+        "The oldest file in the repository"
+      ],
+      "correct": 1,
+      "explanation": "Interest is paid where code changes. High change frequency plus complexity plus business impact (checkout, incidents) makes it a hotspot. Stable complex code is cheap debt; busy simple code is fine; age alone means nothing."
+    },
+    {
+      "id": "q3",
+      "question": "What is the main purpose of a characterization test?",
+      "type": "mcq",
+      "options": [
+        "To record what legacy code currently does — including quirks — so refactoring can be checked against it",
+        "To specify the correct behaviour from the product requirements",
+        "To measure the performance of legacy code before optimising it",
+        "To replace all unit tests once the code is refactored"
+      ],
+      "correct": 0,
+      "explanation": "Characterization tests pin actual behaviour, not intended behaviour, so structural changes that alter any output are caught. Quirks are marked and fixed later on purpose. They are scaffolding, usually replaced by intention-revealing tests after the refactor."
+    },
+    {
+      "id": "q4",
+      "question": "In branch by abstraction, what is the purpose of running the new implementation in \"shadow\" mode?",
+      "type": "mcq",
+      "options": [
+        "To serve new-path results to a random half of users",
+        "To keep the old implementation as dead code indefinitely",
+        "To run the new path on real traffic while still returning the old result, logging any differences before users see them",
+        "To test the new path only in a staging environment"
+      ],
+      "correct": 2,
+      "explanation": "Shadowing compares both implementations on real production inputs without affecting responses, surfacing mismatches (like floor vs round) safely. Ramping a percentage of users is the next step; staging traffic doesn't capture production's variety."
+    },
+    {
+      "id": "q5",
+      "question": "What distinguishes the strangler fig pattern from branch by abstraction?",
+      "type": "mcq",
+      "options": [
+        "The strangler fig requires a full rewrite before any traffic moves",
+        "The strangler fig moves capabilities at the system edge (routes, messages) via a routing layer; branch by abstraction swaps implementations inside one codebase",
+        "Branch by abstraction needs a long-lived Git branch; the strangler fig works on main",
+        "They are the same pattern under different names"
+      ],
+      "correct": 1,
+      "explanation": "The strangler fig places a router in front of old and new systems and moves slices of traffic. Branch by abstraction introduces an interface within a codebase and swaps the implementation behind it. Neither needs a long-lived branch — avoiding that is the point of both."
+    },
+    {
+      "id": "q6",
+      "question": "During a strangler-fig migration, both the legacy app and the new service can update customer addresses. What principle avoids data conflicts?",
+      "type": "mcq",
+      "options": [
+        "Let both write and resolve conflicts with last-write-wins timestamps",
+        "Copy the database nightly from old to new",
+        "Lock the customers table during business hours",
+        "Have a single writer for each piece of data at any time, syncing to the other side via CDC or events"
+      ],
+      "correct": 3,
+      "explanation": "A single writer per record (with change-data-capture or events syncing to the other side) avoids conflicting concurrent updates. Last-write-wins silently loses data, nightly copies leave a day of drift, and table locks hurt availability."
+    },
+    {
+      "id": "q7",
+      "question": "What is the recommended way to upgrade a Rails 7.1 app to 8.1?",
+      "type": "mcq",
+      "options": [
+        "Fix deprecations, then go 7.1 → 7.2 → 8.0 → 8.1, dual-booting in CI and flipping new framework defaults one at a time",
+        "Jump straight to 8.1 on a long-lived branch and fix everything at once",
+        "Upgrade Ruby, Rails and all gems in a single PR to save time",
+        "Set config.load_defaults 8.1 first, then upgrade the gem"
+      ],
+      "correct": 0,
+      "explanation": "Deprecation warnings preview the next version's breaking changes; one minor at a time keeps each step small; dual booting keeps work on main; flipping new defaults individually keeps each change rollback-safe. load_defaults should come after the defaults are verified."
+    },
+    {
+      "id": "q8",
+      "question": "Which is NOT a typical reason big-bang rewrites fail?",
+      "type": "mcq",
+      "options": [
+        "Undocumented behaviour in the old system is rediscovered as production bugs",
+        "Features keep being added to the old system, so the new one chases a moving target",
+        "Rewrites deliver value to users continuously from the first week",
+        "The cut-over migrates everything at once with no gradual rollback"
+      ],
+      "correct": 2,
+      "explanation": "The opposite is true: big rewrites deliver no user value until the end, which is one of their main risks. Hidden requirements, a moving target and a big-bang cut-over are classic failure modes."
+    },
+    {
+      "id": "q9",
+      "question": "Your PM pushes back on a refactoring request. Which argument is most likely to work?",
+      "type": "mcq",
+      "options": [
+        "The code doesn't follow SOLID principles and is embarrassing",
+        "Billing PRs take 12 days vs 3 elsewhere, the Q3 pricing project touches this code, and two options with costs are on the table",
+        "All good teams spend 50% of their time on refactoring",
+        "If we don't refactor, the engineers will be unhappy"
+      ],
+      "correct": 1,
+      "explanation": "Measured cost (lead time), a link to the PM's roadmap and concrete options turn it into a product trade-off. Appeals to principles, made-up norms or morale don't give the PM anything to weigh."
+    },
+    {
+      "id": "q10",
+      "question": "Why should feature flags have an owner and an expiry date?",
+      "type": "mcq",
+      "options": [
+        "Flag services charge per flag per month",
+        "Flags stop working after 90 days",
+        "Owners are required to turn flags on in production",
+        "Stale flags accumulate dead code paths and combinations nobody understands, which is itself technical debt"
+      ],
+      "correct": 3,
+      "explanation": "Release and experiment flags are meant to be temporary; left in place they multiply code paths and make behaviour hard to reason about or test. Cost and expiry mechanics vary by tool and aren't the main reason."
+    }
+  ]
+}
