@@ -9,7 +9,7 @@ const filters = process.argv.slice(2);
 
 // Must match the renderer: section types, shiki languages, precached mermaid types.
 const SECTION_TYPES = new Set(['intro', 'analogy', 'explanation', 'diagram', 'code_example', 'code_concept', 'callout', 'key_takeaways']);
-const CODE_LANGS = new Set(['javascript', 'js', 'typescript', 'ts', 'json', 'bash', 'sh', 'shell', 'sql', 'yaml', 'yml', 'proto', 'protobuf', 'dockerfile', 'hcl', 'html', 'markdown', 'python', 'text']);
+const CODE_LANGS = new Set(['javascript', 'js', 'typescript', 'ts', 'json', 'bash', 'sh', 'shell', 'sql', 'yaml', 'yml', 'proto', 'protobuf', 'dockerfile', 'hcl', 'html', 'markdown', 'python', 'ruby', 'rb', 'text']);
 const MERMAID_TYPES = new Set(['flowchart', 'graph', 'sequenceDiagram', 'stateDiagram-v2', 'stateDiagram', 'classDiagram']);
 const CALLOUT_VARIANTS = new Set(['tip', 'warning', 'info']);
 

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { HighlighterCore } from 'shiki/core';
+import type { HighlighterCore, LanguageRegistration } from 'shiki/core';
 import { useT } from '@/lib/ui-strings';
 
 // Lazy singleton highlighter — fine-grained bundle with only the languages the
@@ -28,6 +28,8 @@ function getHighlighter(): Promise<HighlighterCore> {
           import('shiki/langs/html.mjs'),
           import('shiki/langs/markdown.mjs'),
           import('shiki/langs/python.mjs'),
+          // Vendored without its embedded heredoc languages (C++, CSS, Lua… ~750 KB)
+          import('@/lib/shiki-ruby-grammar-without-embedded-languages.json').then((m) => m.default as unknown as LanguageRegistration),
         ],
         engine: createJavaScriptRegexEngine(),
       }),
@@ -44,6 +46,7 @@ const LANG_ALIASES: Record<string, string> = {
   sh: 'bash',
   shell: 'bash',
   yml: 'yaml',
+  rb: 'ruby',
 };
 
 interface SyntaxHighlightedCodeBlockProps {
