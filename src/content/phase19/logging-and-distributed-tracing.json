@@ -54,6 +54,309 @@
       "caption": "The trace tree reveals that the DB INSERT inside Payment Service (110ms) is the dominant bottleneck. The inventory check (35ms) runs first and is on the critical path too, but it is short; shaving time off the DB INSERT is the highest-leverage fix."
     },
     {
+      "type": "walkthrough",
+      "title": "One trace, step by step",
+      "caption": "Blue dots are requests, green dots are responses, dashed lines carry spans to the Collector. Step through how trace abc123 is built across the checkout services.",
+      "nodes": [
+        {
+          "id": "client",
+          "label": "Client",
+          "x": 60,
+          "y": 40
+        },
+        {
+          "id": "gw",
+          "label": "API Gateway",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "col",
+          "label": "Collector",
+          "sub": "OTLP :4317",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "order",
+          "label": "Order Service",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "pay",
+          "label": "Payment",
+          "x": 340,
+          "y": 120
+        },
+        {
+          "id": "inv",
+          "label": "Inventory",
+          "x": 200,
+          "y": 200
+        },
+        {
+          "id": "db",
+          "label": "Database",
+          "kind": "db",
+          "x": 340,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "The request enters, a trace begins",
+          "content": "`POST /checkout` arrives at the gateway with no trace context, so the gateway generates trace ID `abc123` and starts the **root span**. Every later span in this request will carry the same trace ID.",
+          "show": [
+            "client",
+            "gw",
+            "order",
+            "pay",
+            "inv",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "gw",
+              "flow": "forward",
+              "label": "POST /checkout"
+            }
+          ],
+          "state": {
+            "gw": "hot"
+          },
+          "tags": {
+            "gw": "root span"
+          }
+        },
+        {
+          "title": "Context rides in a header",
+          "content": "When the gateway calls Order Service it injects `traceparent: 00-abc123-<gateway span id>-01`. Order Service extracts it and starts its own span as a **child** of the gateway span. With an OTel SDK on both sides this happens without hand-written code.",
+          "show": [
+            "client",
+            "gw",
+            "order",
+            "pay",
+            "inv",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "gw"
+            },
+            {
+              "from": "gw",
+              "to": "order",
+              "flow": "forward",
+              "label": "traceparent"
+            }
+          ],
+          "state": {
+            "order": "hot"
+          },
+          "tags": {
+            "order": "parent: gateway"
+          }
+        },
+        {
+          "title": "Inventory check first",
+          "content": "Order Service checks stock before charging. Inventory gets the same `traceparent` treatment and records a child span of the order span, from 20 to 55 ms on the trace timeline.",
+          "show": [
+            "client",
+            "gw",
+            "order",
+            "pay",
+            "inv",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "gw"
+            },
+            {
+              "from": "gw",
+              "to": "order"
+            },
+            {
+              "from": "order",
+              "to": "inv",
+              "flow": "both"
+            }
+          ],
+          "state": {
+            "inv": "hot"
+          },
+          "tags": {
+            "inv": "20–55 ms"
+          }
+        },
+        {
+          "title": "Then payment, sequentially",
+          "content": "Only after stock is confirmed does Order call Payment, so the two spans sit end to end, not in parallel. Payment's `INSERT` is recorded as a client span inside Payment; the database itself does not emit spans.",
+          "show": [
+            "client",
+            "gw",
+            "order",
+            "pay",
+            "inv",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "gw"
+            },
+            {
+              "from": "gw",
+              "to": "order"
+            },
+            {
+              "from": "order",
+              "to": "pay",
+              "flow": "forward"
+            },
+            {
+              "from": "pay",
+              "to": "db",
+              "flow": "both"
+            }
+          ],
+          "state": {
+            "pay": "hot"
+          },
+          "tags": {
+            "pay": "60–240 ms",
+            "db": "INSERT 110 ms"
+          }
+        },
+        {
+          "title": "Responses unwind, spans end",
+          "content": "Each span ends when its work returns: Payment, then Order, then the root span when the gateway sends `201 Created`. The whole request took 280 ms.",
+          "show": [
+            "client",
+            "gw",
+            "order",
+            "pay",
+            "inv",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "gw",
+              "flow": "back",
+              "label": "201"
+            },
+            {
+              "from": "gw",
+              "to": "order",
+              "flow": "back"
+            },
+            {
+              "from": "order",
+              "to": "pay",
+              "flow": "back"
+            }
+          ],
+          "tags": {
+            "gw": "280 ms total"
+          }
+        },
+        {
+          "title": "Spans flow to the Collector",
+          "content": "Every service exports its own spans over OTLP. The backend joins them into one tree by trace ID and parent span ID, and the flame graph makes the bottleneck obvious: the `INSERT` is 110 ms, about 40% of the request.",
+          "show": [
+            "client",
+            "gw",
+            "order",
+            "pay",
+            "inv",
+            "db",
+            "col"
+          ],
+          "edges": [
+            {
+              "from": "gw",
+              "to": "col",
+              "flow": "forward",
+              "dashed": true,
+              "label": "OTLP"
+            },
+            {
+              "from": "order",
+              "to": "col",
+              "flow": "forward",
+              "dashed": true
+            },
+            {
+              "from": "pay",
+              "to": "col",
+              "flow": "forward",
+              "dashed": true
+            },
+            {
+              "from": "inv",
+              "to": "col",
+              "flow": "forward",
+              "dashed": true
+            }
+          ],
+          "state": {
+            "col": "hot"
+          },
+          "tags": {
+            "col": "5 spans, abc123",
+            "db": "bottleneck"
+          }
+        },
+        {
+          "title": "One hop drops the context",
+          "content": "If a hop loses the header (an uninstrumented client, or a message published to a queue without trace headers), Payment sees no parent and starts a **new trace**. The checkout trace now has a hole exactly where the slow work happened.",
+          "show": [
+            "client",
+            "gw",
+            "order",
+            "pay",
+            "inv",
+            "db",
+            "col"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "gw"
+            },
+            {
+              "from": "gw",
+              "to": "order"
+            },
+            {
+              "from": "order",
+              "to": "pay",
+              "flow": "forward",
+              "label": "no traceparent"
+            },
+            {
+              "from": "pay",
+              "to": "col",
+              "flow": "forward",
+              "dashed": true
+            }
+          ],
+          "state": {
+            "pay": "hot"
+          },
+          "tags": {
+            "pay": "new trace id",
+            "col": "2 broken traces"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "OpenTelemetry: The Unified Observability Standard",
       "content": "Before OpenTelemetry, every observability vendor provided its own proprietary agent and SDK: Datadog's `dd-trace`, New Relic's agent, Zipkin's instrumentation, Jaeger's client libraries. Switching backends meant rewriting instrumentation code. Mixing vendors was painful. The community was fragmented.\n\n**OpenTelemetry (OTel)** emerged from the merger of two earlier projects — OpenCensus (started at Google) and OpenTracing (a CNCF project led by LightStep, Uber, and others) — and is now the second-most-active CNCF project after Kubernetes. It provides:\n\n**APIs**: Language-specific interfaces for creating spans, recording metrics, and emitting logs. The API is stable and intentionally minimal — enough to instrument your code without taking a dependency on any vendor implementation.\n\n**SDKs**: The concrete implementations of the APIs, including sampling logic, context propagation, and exporters. You configure the SDK at startup; your instrumentation code only calls the API.\n\n**Automatic instrumentation**: For many frameworks and libraries (Express, Django, Spring, gRPC, Kafka clients, database drivers), OTel provides auto-instrumentation that patches the library to emit spans and metrics without any code changes in your application. You add a package, configure it, and your dependencies are automatically traced.\n\n**The OTel Collector**: A vendor-agnostic proxy daemon, deployed as a sidecar or a standalone service, that receives telemetry via the OTLP protocol, applies processing (sampling, attribute redaction, batching), and exports to one or more backends. The Collector decouples your application code from your backend choice — you always export to `localhost:4317` (the Collector), and the Collector fans out to Datadog, Jaeger, Tempo, or any combination simultaneously.\n\n**OTLP (OpenTelemetry Protocol)**: The wire protocol used between SDKs and the Collector, and between the Collector and backends. Based on Protocol Buffers and supports gRPC and HTTP transports.\n\n**Context propagation**: The mechanism for transmitting trace context across service boundaries. OTel defines propagators that inject and extract context from HTTP headers, Kafka message metadata, gRPC metadata, and other transports. The default propagator implements the W3C Trace Context standard (`traceparent` header), but Baggage propagation (for user-defined key-value pairs) and B3 (Zipkin's legacy format) are also supported.\n\n**Sampling** is a critical operational concern. In a high-throughput system, recording every span for every request would be prohibitively expensive. OTel supports:\n- **Head-based sampling**: The decision to sample a trace is made at the root span, before any downstream spans are created. Simple and low-overhead, but cannot make decisions based on what happens later in the trace (e.g. sample all traces that resulted in an error).\n- **Tail-based sampling**: The Collector buffers all spans for a trace and makes the sampling decision after the root span completes, allowing \"keep all errors\" or \"keep traces slower than 1 second\" policies. More complex but more useful. Requires the Collector to hold spans in memory briefly."

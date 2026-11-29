@@ -1,5 +1,5 @@
 {
-  "sourceHash": "cf608b2ee6d2",
+  "sourceHash": "20b526799b33",
   "title": "Replication và Partitioning",
   "tagline": "Database phân tán trải dữ liệu ra nhiều node để chịu lỗi và scale như thế nào — các chiến lược replication và pattern sharding.",
   "sections": [
@@ -29,6 +29,41 @@
       "type": "explanation",
       "title": "Replication lag và consistency model",
       "content": "Ngay cả khi asynchronous replication chạy trơn tru, luôn có một khoảng thời gian ngắn mà follower chưa áp dụng các lần ghi mới nhất từ leader. Đọc từ follower trong khoảng này trả về dữ liệu cũ — vi phạm **read-your-own-writes consistency**. Đây là một trong những bug phổ biến nhất trong hệ phân tán: người dùng gửi một form, lần ghi đi tới leader, nhưng lần tải trang tiếp theo đọc từ một follower bị trễ và người dùng thấy dữ liệu cũ, kết luận rằng cập nhật của họ đã mất.\n\nCó ba consistency model hữu ích trong thực tế nằm trên phổ giữa strong và eventual:\n\n**Read-your-own-writes (read-after-write consistency)**: client luôn đọc được tác động của các lần ghi trước đó của chính mình. Đạt được bằng cách định tuyến lần đọc của người dùng tới leader trong một khoảng thời gian ngắn sau khi họ ghi (ví dụ một giây), hoặc theo dõi timestamp logic của lần ghi và chỉ định tuyến tới follower đã bắt kịp timestamp đó. `pg_wal_lsn_diff` của PostgreSQL và GTID của MySQL có thể cài đặt điều này.\n\n**Monotonic reads**: một khi client đã đọc một giá trị tại thời điểm T, nó sẽ không bao giờ thấy giá trị cũ hơn ở các lần đọc sau. Không có điều này, một client refresh trang có thể thấy phiên bản mới nhất, rồi thấy phiên bản cũ hơn (nếu bị định tuyến tới một replica trễ hơn), tạo ra trải nghiệm du hành thời gian khó hiểu. Cài đặt bằng cách định tuyến cố định (sticky) các lần đọc của một người dùng tới cùng một replica.\n\n**Consistent prefix reads**: nếu một chuỗi lần ghi diễn ra theo thứ tự, bất kỳ người đọc nào cũng thấy chúng theo cùng thứ tự đó. Vi phạm điều này nghĩa là người đọc có thể thấy câu trả lời trước khi thấy câu hỏi — quan hệ nhân quả bị phá vỡ. Đặc biệt có vấn đề trong hệ thống được partition, nơi các partition khác nhau có thể có replication lag khác nhau.\n\nCác tính chất này cùng nhau xấp xỉ **causal consistency**: các thao tác có quan hệ nhân quả xuất hiện theo thứ tự nhân quả, kể cả trên replica. Strong consistency thật sự (linearizability) đòi hỏi lần đọc luôn đi tới leader hoặc dùng quorum read — tốn kém nhưng đôi khi cần thiết cho hệ thống tài chính hay tồn kho."
+    },
+    {
+      "type": "walkthrough",
+      "title": "Leader-follower replication qua từng bước",
+      "caption": "Chấm xanh dương là thao tác ghi và log entry, chấm xanh lá là phản hồi. Bấm qua từng bước để xem một lần ghi semi-synchronous, một follower bị lag trả về dữ liệu cũ, và failover sang follower đã bắt kịp.",
+      "steps": [
+        {
+          "title": "Chỉ leader nhận ghi",
+          "content": "Client gửi `name=Alice` tới leader, node duy nhất nhận lệnh ghi. Leader áp dụng nó và ghi lại thành entry #42 trong replication log (WAL trong PostgreSQL, binlog trong MySQL)."
+        },
+        {
+          "title": "Follower sync phải xác nhận",
+          "content": "Trong cấu hình **semi-synchronous**, leader gửi #42 tới Follower 1 và chờ ACK rồi mới báo client là ghi thành công. Nếu leader chết ngay sau đó, một bản sao bền vững đã nằm ở nơi khác."
+        },
+        {
+          "title": "Follower async bị tụt lại",
+          "content": "Follower 2 nhận cùng entry đó ở chế độ chạy nền. Leader không chờ nó, nên nó có thể chậm vài giây, và khoảng chênh đó là **replication lag**."
+        },
+        {
+          "title": "Đọc lại thứ mình vừa ghi từ follower bị lag",
+          "content": "Lần tải lại trang được route tới Follower 2, nơi chưa áp dụng #42. User thấy tên cũ và kết luận bản cập nhật đã mất. Đây là vi phạm tính nhất quán **read-your-own-writes**."
+        },
+        {
+          "title": "Cách sửa: đưa người vừa ghi về leader",
+          "content": "Trong một khoảng ngắn sau khi user ghi (ví dụ một giây), gửi các lần đọc của user đó về leader, hoặc chỉ tới follower đã bắt kịp vị trí của lần ghi. Sticky-routing mỗi user về một replica cố định còn cho bạn **monotonic reads**."
+        },
+        {
+          "title": "Leader chết",
+          "content": "Heartbeat từ leader ngừng đến. Sau một khoảng timeout, failover bắt đầu. Follower được promote là follower cập nhật nhất: Follower 1, nơi giữ mọi lần ghi đã được xác nhận."
+        },
+        {
+          "title": "Promote, fence, đổi route",
+          "content": "Follower 1 trở thành leader, Follower 2 giờ replicate từ nó, và client gửi lệnh ghi tới địa chỉ mới. Leader cũ bị **fence** trước (STONITH, thu hồi lease hoặc fencing token), để nếu nó chỉ bị cô lập rồi quay lại thì cũng không thể nhận ghi song song và gây split-brain."
+        }
+      ]
     },
     {
       "type": "explanation",

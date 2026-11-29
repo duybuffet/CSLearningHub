@@ -81,6 +81,281 @@
       "caption": "A disk read that misses the page cache. The CPU only sets up the transfer and handles one interrupt at the end. The SSD moves the data into RAM by DMA while the waiting thread sleeps and the core runs other work."
     },
     {
+      "type": "walkthrough",
+      "title": "A blocking read, step by step",
+      "caption": "Blue dots are calls and commands, green dots are completions coming back. Step through one blocking read() that misses the page cache: syscall, DMA, interrupt, wake-up, return.",
+      "nodes": [
+        {
+          "id": "app",
+          "label": "Your thread",
+          "sub": "ring 3",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "kernel",
+          "label": "Kernel",
+          "sub": "ring 0",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "ssd",
+          "label": "NVMe SSD",
+          "x": 340,
+          "y": 120
+        },
+        {
+          "id": "cache",
+          "label": "Page cache",
+          "sub": "in RAM",
+          "kind": "db",
+          "x": 340,
+          "y": 200
+        },
+        {
+          "id": "other",
+          "label": "Other thread",
+          "x": 60,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "read() enters the kernel",
+          "content": "Your thread calls `read(fd, buf, 128 KB)`. The libc wrapper puts the syscall number and arguments in registers and executes `syscall`. The CPU switches to ring 0 and jumps to the kernel's fixed entry point.",
+          "show": [
+            "app",
+            "kernel",
+            "ssd",
+            "cache"
+          ],
+          "edges": [
+            {
+              "from": "app",
+              "to": "kernel",
+              "flow": "forward",
+              "label": "syscall"
+            }
+          ],
+          "state": {
+            "kernel": "hot",
+            "ssd": "dim",
+            "cache": "dim"
+          },
+          "tags": {
+            "app": "read(fd, buf, n)"
+          }
+        },
+        {
+          "title": "Validate, then check the page cache",
+          "content": "The kernel checks that the fd is open and readable and that `buf` really lies in user memory. Then it looks in the page cache. On a hit it would copy the bytes and return right away. Here it is a miss.",
+          "show": [
+            "app",
+            "kernel",
+            "ssd",
+            "cache"
+          ],
+          "edges": [
+            {
+              "from": "app",
+              "to": "kernel"
+            },
+            {
+              "from": "kernel",
+              "to": "cache",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "cache": "hot",
+            "ssd": "dim"
+          },
+          "tags": {
+            "cache": "miss"
+          }
+        },
+        {
+          "title": "Hand the read to the SSD",
+          "content": "The driver writes a descriptor into the device's submission ring (\"read 128 KB from LBA 4096 into this address\") and rings the **doorbell**, a single write to a device register. The CPU will not copy the data itself.",
+          "show": [
+            "app",
+            "kernel",
+            "ssd",
+            "cache"
+          ],
+          "edges": [
+            {
+              "from": "app",
+              "to": "kernel"
+            },
+            {
+              "from": "kernel",
+              "to": "ssd",
+              "flow": "forward",
+              "label": "doorbell"
+            }
+          ],
+          "state": {
+            "ssd": "hot"
+          },
+          "tags": {
+            "ssd": "read 128 KB"
+          }
+        },
+        {
+          "title": "The thread sleeps, the core moves on",
+          "content": "The kernel puts your thread on a wait queue and the scheduler switches the core to another runnable thread. A blocking `read()` does not burn CPU while it waits; it just parks the thread.",
+          "show": [
+            "app",
+            "kernel",
+            "ssd",
+            "cache",
+            "other"
+          ],
+          "edges": [
+            {
+              "from": "kernel",
+              "to": "other",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "app": "dim",
+            "other": "hot"
+          },
+          "tags": {
+            "app": "sleeping",
+            "other": "running"
+          }
+        },
+        {
+          "title": "DMA: the device writes RAM itself",
+          "content": "The SSD becomes a bus master and moves the 128 KB over PCIe straight into page-cache pages. No CPU instruction touches those bytes, so the other thread keeps running the whole time.",
+          "show": [
+            "app",
+            "kernel",
+            "ssd",
+            "cache",
+            "other"
+          ],
+          "edges": [
+            {
+              "from": "ssd",
+              "to": "cache",
+              "flow": "forward",
+              "label": "DMA"
+            }
+          ],
+          "state": {
+            "app": "dim",
+            "kernel": "dim",
+            "ssd": "hot",
+            "other": "hot"
+          },
+          "tags": {
+            "app": "sleeping",
+            "other": "running"
+          }
+        },
+        {
+          "title": "Completion and an interrupt",
+          "content": "When it is done, the SSD writes a completion entry and raises an **MSI-X interrupt**. The other thread is paused and the **top half** runs: acknowledge the device, note the completion, schedule the rest. Ideally that takes microseconds.",
+          "show": [
+            "app",
+            "kernel",
+            "ssd",
+            "cache",
+            "other"
+          ],
+          "edges": [
+            {
+              "from": "kernel",
+              "to": "ssd",
+              "flow": "back",
+              "label": "MSI-X"
+            }
+          ],
+          "state": {
+            "kernel": "hot",
+            "app": "dim",
+            "other": "dim"
+          },
+          "tags": {
+            "kernel": "top half",
+            "other": "interrupted",
+            "app": "sleeping"
+          }
+        },
+        {
+          "title": "The bottom half wakes the thread",
+          "content": "Deferred work then marks the pages up to date and wakes your thread: it moves from the wait queue back to runnable. It continues when the scheduler next picks it.",
+          "show": [
+            "app",
+            "kernel",
+            "ssd",
+            "cache",
+            "other"
+          ],
+          "edges": [
+            {
+              "from": "kernel",
+              "to": "cache",
+              "flow": "forward"
+            },
+            {
+              "from": "app",
+              "to": "kernel",
+              "flow": "back",
+              "label": "wake"
+            }
+          ],
+          "state": {
+            "kernel": "hot",
+            "ssd": "dim",
+            "other": "dim"
+          },
+          "tags": {
+            "kernel": "bottom half",
+            "cache": "up to date",
+            "app": "runnable"
+          }
+        },
+        {
+          "title": "Copy out and return to ring 3",
+          "content": "Back in the kernel on your thread's behalf, the read copies the bytes from the page cache into `buf`, puts the result in `rax` and drops back to ring 3 with `sysret`. Your code sees `read()` return 131072, or -1 with `errno` set if something failed.",
+          "show": [
+            "app",
+            "kernel",
+            "ssd",
+            "cache",
+            "other"
+          ],
+          "edges": [
+            {
+              "from": "kernel",
+              "to": "cache",
+              "flow": "back"
+            },
+            {
+              "from": "app",
+              "to": "kernel",
+              "flow": "back",
+              "label": "sysret"
+            }
+          ],
+          "state": {
+            "app": "hot",
+            "ssd": "dim",
+            "other": "dim"
+          },
+          "tags": {
+            "app": "returns 131072"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "Blocking vs Non-Blocking I/O",
       "content": "By default, I/O syscalls are **blocking**. `read()` on a socket with no data puts the calling thread to sleep on a wait queue. The scheduler runs something else, and when a packet arrives the interrupt, then the softirq, then the protocol stack wakes the thread. That makes programming simple (code reads top to bottom), and it's how classic servers worked: **one thread (or process) per connection**.\n\nThe cost shows up at scale. Ten thousand idle keep-alive connections means ten thousand threads, each with a kernel task, a stack (8 MB of virtual address space by default with glibc, at least a few pages actually used), and scheduler bookkeeping, plus a context switch every time one of them wakes. This was the **C10K problem** (Dan Kegel, 1999). The answer was to stop parking one thread per socket.\n\n**Non-blocking I/O**: set `O_NONBLOCK` on the fd (`fcntl(fd, F_SETFL, O_NONBLOCK)`, or `setblocking(False)` in Python). Now `read()` with no data returns immediately with **`EAGAIN`/`EWOULDBLOCK`**, and `write()` to a full socket buffer writes what fits and returns a short count. The thread never sleeps inside an I/O call. But on its own this is useless: you'd spin re-trying every socket. You need a way to ask the kernel *which* fds are ready. That's **I/O multiplexing**, covered next.\n\nTwo models of async I/O exist, and the difference matters:\n- **Readiness-based** (`select`, `poll`, `epoll`, `kqueue`): the kernel says \"fd 7 is readable now.\" You then make the `read()` call yourself, which won't block.\n- **Completion-based** (Windows IOCP, `io_uring`): you say \"read into this buffer,\" and the kernel later says \"done, 512 bytes.\" The data is already in your buffer.\n\n**The regular-file trap**: readiness APIs consider regular files *always ready*. `select`/`poll` report them readable, and `epoll_ctl` refuses them with `EPERM`. But a `read()` that misses the page cache still blocks the thread while the disk works. There has never been a portable, reliable non-blocking `read()` for files. This single fact explains why Node.js uses a thread pool for `fs`, and why `io_uring` was such a big deal."

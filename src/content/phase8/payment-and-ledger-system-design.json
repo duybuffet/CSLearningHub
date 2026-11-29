@@ -64,6 +64,263 @@
       "content": "\"Exactly once\" in payments is an **effect**, built from at-least-once delivery plus deduplication at every hop:\n\n1. **Client → our API:** the `Idempotency-Key` header. Stored with a request hash and the final response. Same key + same body → replay the response. Same key + different body → `422`. Same key while the first request is still running → `409` (the client retries later).\n2. **Our service → PSP:** a key **derived deterministically** from our own ids (`pay_123:authorize`, `pay_123:capture`, `refund_77`). Because it is derived, a retry after a crash or timeout sends the *same* key and the PSP returns the original result instead of charging again. Stripe, for example, keeps idempotency keys for at least 24 hours and replays the first response for the same key.\n3. **PSP → our webhooks:** deduplicate by the provider's event id.\n4. **Our DB writes:** unique constraints — `payments.order_id`, `journal_transactions(source_type, source_id)`, `refunds.psp_refund_id` — so a duplicate effect fails at the database even if every layer above has a bug.\n5. **Outbox → consumers:** each event has an id; consumers record processed ids (or make their effect an upsert).\n\n**The scenario every interviewer asks about: the PSP call times out.** The card may or may not have been charged. Wrong answers: \"mark it failed and let the user try again\" (the user retries with a new attempt → **double charge**), or \"retry with a new key\" (same result). Right answer:\n- Record the payment as **`unknown`** (sometimes called `pending`/`processing`), not failed.\n- Retry with the **same derived key** — safe by construction — or query the PSP for the payment by your reference.\n- If neither resolves it quickly, tell the user \"we're confirming your payment\", and let the **webhook or an intraday reconciliation job** settle it. Block a new payment for the same `order_id` while one is `unknown`.\n\n**Idempotency records need care too:** store them in the same database as the payment so \"result stored\" and \"payment updated\" commit together; give `in_progress` rows a lease (`locked_until`) so a crashed request does not block the key forever; expire keys after a window (24 hours to a few days) that is longer than any client retry policy."
     },
     {
+      "type": "walkthrough",
+      "title": "A payment that times out, step by step",
+      "caption": "Blue dots are requests, green dots are responses. Follow one checkout through a PSP timeout, a safe retry, a duplicate webhook and the outbox.",
+      "nodes": [
+        {
+          "id": "client",
+          "label": "Browser",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "pay",
+          "label": "Payment svc",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "psp",
+          "label": "PSP",
+          "sub": "Stripe, Adyen",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "wh",
+          "label": "Webhook rcvr",
+          "x": 340,
+          "y": 120
+        },
+        {
+          "id": "db",
+          "label": "Postgres",
+          "sub": "payments, ledger",
+          "kind": "db",
+          "x": 200,
+          "y": 200
+        },
+        {
+          "id": "relay",
+          "label": "Outbox relay",
+          "sub": "to Kafka",
+          "x": 60,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "Start with an Idempotency-Key",
+          "content": "Card details went straight from the PSP's hosted fields to the PSP; the browser only holds a token. It calls `POST /v1/payments` with an `Idempotency-Key`, and the service claims the key and creates the payment in `created`.",
+          "show": [
+            "client",
+            "pay",
+            "psp",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "psp",
+              "dashed": true,
+              "label": "card data"
+            },
+            {
+              "from": "client",
+              "to": "pay",
+              "flow": "forward",
+              "label": "POST, key K"
+            },
+            {
+              "from": "pay",
+              "to": "db",
+              "flow": "forward",
+              "label": "K in_progress"
+            }
+          ],
+          "tags": {
+            "pay": "created"
+          }
+        },
+        {
+          "title": "Call the PSP with a derived key",
+          "content": "The service authorizes with a key **derived** from its own ids, `pay_123:authorize`. Because it is derived, any retry after a crash or timeout sends the exact same key.",
+          "show": [
+            "client",
+            "pay",
+            "psp",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "pay"
+            },
+            {
+              "from": "pay",
+              "to": "psp",
+              "flow": "forward",
+              "label": "pay_123:authorize"
+            }
+          ]
+        },
+        {
+          "title": "Timeout: the outcome is unknown",
+          "content": "The PSP does not answer in time. The card may or may not be charged. Marking it failed invites the user to pay again, which is a **double charge**, so the payment is recorded as `unknown` instead.",
+          "show": [
+            "client",
+            "pay",
+            "psp",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "pay"
+            },
+            {
+              "from": "pay",
+              "to": "psp",
+              "dashed": true,
+              "label": "timeout"
+            },
+            {
+              "from": "pay",
+              "to": "db",
+              "flow": "forward",
+              "label": "status unknown"
+            }
+          ],
+          "state": {
+            "pay": "hot"
+          },
+          "tags": {
+            "pay": "unknown"
+          }
+        },
+        {
+          "title": "Retry with the same key",
+          "content": "The client retries with the same key K, and the service calls the PSP again with `pay_123:authorize`. The PSP recognises the key and returns the original authorization: no second charge.",
+          "show": [
+            "client",
+            "pay",
+            "psp",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "pay",
+              "flow": "forward",
+              "label": "retry, key K"
+            },
+            {
+              "from": "pay",
+              "to": "psp",
+              "flow": "both",
+              "label": "same key"
+            }
+          ],
+          "tags": {
+            "psp": "same auth"
+          }
+        },
+        {
+          "title": "One transaction for everything",
+          "content": "Status `authorized`, the ledger entries, the outbox event and the stored response for key K commit in **one** Postgres transaction. The browser gets `201 authorized`.",
+          "show": [
+            "client",
+            "pay",
+            "psp",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "pay",
+              "flow": "back",
+              "label": "201"
+            },
+            {
+              "from": "pay",
+              "to": "db",
+              "flow": "forward",
+              "label": "one transaction"
+            }
+          ],
+          "state": {
+            "db": "hot"
+          },
+          "tags": {
+            "pay": "authorized",
+            "db": "ledger + outbox"
+          }
+        },
+        {
+          "title": "The webhook arrives, twice",
+          "content": "The PSP also sends `payment_intent.succeeded`, and retries it. The receiver verifies the signature over the raw body, inserts the event by id with `ON CONFLICT DO NOTHING` and returns 2xx fast. The duplicate changes nothing.",
+          "show": [
+            "pay",
+            "psp",
+            "wh",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "psp",
+              "to": "wh",
+              "flow": "forward",
+              "label": "evt_9 x2"
+            },
+            {
+              "from": "wh",
+              "to": "db",
+              "flow": "forward"
+            }
+          ],
+          "tags": {
+            "wh": "signature OK",
+            "db": "dup ignored"
+          }
+        },
+        {
+          "title": "The outbox relay tells everyone",
+          "content": "A relay reads the outbox table and publishes the event to Kafka **at least once**; order, email and analytics consumers deduplicate by event id. At-least-once delivery plus idempotent receivers is the \"exactly-once effect\".",
+          "show": [
+            "client",
+            "pay",
+            "psp",
+            "wh",
+            "db",
+            "relay"
+          ],
+          "edges": [
+            {
+              "from": "db",
+              "to": "relay",
+              "flow": "forward",
+              "label": "outbox rows"
+            },
+            {
+              "from": "pay",
+              "to": "db"
+            },
+            {
+              "from": "wh",
+              "to": "db"
+            }
+          ],
+          "state": {
+            "relay": "hot"
+          },
+          "tags": {
+            "relay": "at least once"
+          }
+        }
+      ]
+    },
+    {
       "type": "code_example",
       "language": "typescript",
       "label": "Idempotency key handling with a derived downstream key",

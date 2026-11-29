@@ -86,6 +86,351 @@
       "content": "**Know the providers' shape.**\n- **APNs** (iOS): HTTP/2 to `api.push.apple.com`, one request per device token, many multiplexed streams per connection. Authenticate with a token (JWT signed by a `.p8` key) or a certificate. Keep connections open and reuse them. Payload limit 4 KB (5 KB for VoIP). Headers you will mention: `apns-priority` (10 = immediate, 5 = power-friendly), `apns-expiration` (how long APNs stores it if the device is offline), `apns-collapse-id`. A `410 Unregistered` means the token is dead: delete it.\n- **FCM** (Android, also iOS and web): the **HTTP v1 API** with short-lived OAuth2 tokens; the legacy APIs were shut down in 2024. One message per request (use HTTP/2 concurrency; the Admin SDK's `sendEach` does this for you), 4 KB payload, topics for broadcast. `UNREGISTERED` → delete the token; `QUOTA_EXCEEDED`/`UNAVAILABLE` → back off and retry.\n- **Email (SES, SendGrid, …):** per-account sending quota and max send rate; bounces and complaints come back as events. Keep bounce and complaint rates low (AWS reviews or pauses accounts with high rates) and put hard bounces on the suppression list immediately.\n- **SMS (Twilio and other aggregators):** priced per segment, throughput limited per sender number and by carrier registration rules; delivery status arrives via status callbacks (`queued`, `sent`, `delivered`, `undelivered`, `failed`).\n\n**Retry only what can succeed.** Retryable: timeouts, connection errors, `429`, `5xx`. Not retryable: `400` bad payload, invalid phone number, unregistered token — retrying wastes capacity and money. Honor `Retry-After` when the provider sends it.\n\n**Exponential backoff with jitter.** Delay = random between 0 and `min(cap, base × 2^attempt)` (\"full jitter\"). Without jitter, thousands of workers that failed together retry together and knock the provider over again.\n\n**Short retries in-process, long retries in the queue.** Retry a couple of times within ~1 second inside the worker. After that, re-publish the job to a **delay/retry queue** (for example `sms.retry.1m`, `sms.retry.10m`) instead of sleeping, so workers are not tied up. After N attempts, send to a **dead-letter queue** with the error, alert, and let operators replay it.\n\n**Failover — where it exists.** For SMS and email you can run two providers: a **circuit breaker** per provider (see Microservice Patterns) opens after repeated failures, and traffic shifts to the secondary until a probe succeeds. Some teams also route by cost and quality per country. For **push there is no failover**: APNs is the only way to reach an iPhone, and FCM the only way onto most Android phones. When APNs is degraded, the right move is to queue and retry with backoff, let `apns-expiration` drop stale messages, and for truly critical messages **fall back to another channel** (an OTP by SMS, a fraud alert by email). Saying \"failover to another channel, not another provider\" for push is a strong answer."
     },
     {
+      "type": "walkthrough",
+      "title": "An OTP through the pipeline, step by step",
+      "caption": "Blue dots are messages moving forward, green dots are acknowledgements. Follow a one-time password through priority queues, a provider outage and failover.",
+      "nodes": [
+        {
+          "id": "auth",
+          "label": "Auth service",
+          "sub": "sends OTP",
+          "x": 60,
+          "y": 40
+        },
+        {
+          "id": "notif",
+          "label": "Notif service",
+          "sub": "API + policy",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "campaign",
+          "label": "Campaign",
+          "sub": "20M users",
+          "x": 60,
+          "y": 200
+        },
+        {
+          "id": "qshared",
+          "label": "SMS queue",
+          "kind": "db",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "qcrit",
+          "label": "sms.critical",
+          "kind": "db",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "qmkt",
+          "label": "sms.marketing",
+          "kind": "db",
+          "x": 200,
+          "y": 200
+        },
+        {
+          "id": "twilio",
+          "label": "Twilio",
+          "sub": "primary SMS",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "tracking",
+          "label": "Tracking",
+          "x": 340,
+          "y": 120
+        },
+        {
+          "id": "backup",
+          "label": "Backup SMS",
+          "sub": "secondary",
+          "x": 340,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "Ingest: 202 and done",
+          "content": "The auth service asks for an OTP. The Notification API validates it, records the idempotency key, writes it to a durable queue and returns `202`. Policy then expands it into a per-user SMS job carrying a **dedup key**.",
+          "show": [
+            "auth",
+            "notif",
+            "qshared"
+          ],
+          "edges": [
+            {
+              "from": "auth",
+              "to": "notif",
+              "flow": "both"
+            },
+            {
+              "from": "notif",
+              "to": "qshared",
+              "flow": "forward"
+            }
+          ],
+          "tags": {
+            "notif": "202 Accepted"
+          }
+        },
+        {
+          "title": "One queue for everything",
+          "content": "A marketing campaign to 20 million users lands in the same SMS queue a moment earlier. A FIFO queue cannot let the OTP jump ahead, so it waits behind millions of promotions and expires before it arrives.",
+          "show": [
+            "auth",
+            "notif",
+            "campaign",
+            "qshared",
+            "twilio"
+          ],
+          "edges": [
+            {
+              "from": "auth",
+              "to": "notif",
+              "flow": "forward"
+            },
+            {
+              "from": "campaign",
+              "to": "notif",
+              "flow": "forward"
+            },
+            {
+              "from": "notif",
+              "to": "qshared",
+              "flow": "forward"
+            },
+            {
+              "from": "qshared",
+              "to": "twilio",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "qshared": "hot"
+          },
+          "tags": {
+            "qshared": "20M ahead of OTP"
+          }
+        },
+        {
+          "title": "Separate queues, separate workers",
+          "content": "Split by priority: `sms.critical` has its own **dedicated worker pool** that never touches marketing, while `sms.marketing` is rate-shaped to stay under provider limits. The campaign can no longer delay the OTP.",
+          "show": [
+            "auth",
+            "notif",
+            "campaign",
+            "qcrit",
+            "qmkt",
+            "twilio"
+          ],
+          "edges": [
+            {
+              "from": "auth",
+              "to": "notif",
+              "flow": "forward"
+            },
+            {
+              "from": "campaign",
+              "to": "notif",
+              "flow": "forward"
+            },
+            {
+              "from": "notif",
+              "to": "qcrit",
+              "flow": "forward"
+            },
+            {
+              "from": "notif",
+              "to": "qmkt",
+              "flow": "forward"
+            },
+            {
+              "from": "qcrit",
+              "to": "twilio",
+              "flow": "forward"
+            },
+            {
+              "from": "qmkt",
+              "to": "twilio",
+              "flow": "forward"
+            }
+          ],
+          "tags": {
+            "qcrit": "dedicated workers",
+            "qmkt": "rate-shaped"
+          }
+        },
+        {
+          "title": "The provider starts failing",
+          "content": "Twilio returns timeouts and `5xx`. These are retryable, so the worker backs off with **full jitter** (random between 0 and `min(cap, base × 2^attempt)`) and moves longer waits to a delay queue instead of sleeping.",
+          "show": [
+            "auth",
+            "notif",
+            "qcrit",
+            "qmkt",
+            "twilio"
+          ],
+          "edges": [
+            {
+              "from": "auth",
+              "to": "notif",
+              "flow": "forward"
+            },
+            {
+              "from": "notif",
+              "to": "qcrit",
+              "flow": "forward"
+            },
+            {
+              "from": "qcrit",
+              "to": "twilio",
+              "dashed": true,
+              "label": "retry"
+            },
+            {
+              "from": "qmkt",
+              "to": "twilio",
+              "dashed": true
+            }
+          ],
+          "state": {
+            "twilio": "down"
+          },
+          "tags": {
+            "twilio": "5xx, timeouts",
+            "qcrit": "backoff + jitter"
+          }
+        },
+        {
+          "title": "Circuit opens, fail over",
+          "content": "After repeated failures the **circuit breaker** for Twilio opens and SMS traffic shifts to the secondary provider. For SMS and email this is possible; for push it is not, so there the fallback is another channel.",
+          "show": [
+            "auth",
+            "notif",
+            "qcrit",
+            "qmkt",
+            "twilio",
+            "backup"
+          ],
+          "edges": [
+            {
+              "from": "auth",
+              "to": "notif",
+              "flow": "forward"
+            },
+            {
+              "from": "notif",
+              "to": "qcrit",
+              "flow": "forward"
+            },
+            {
+              "from": "qcrit",
+              "to": "backup",
+              "flow": "forward"
+            },
+            {
+              "from": "qmkt",
+              "to": "backup",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "twilio": "down",
+            "backup": "hot"
+          },
+          "tags": {
+            "twilio": "circuit open"
+          }
+        },
+        {
+          "title": "Track what really happened",
+          "content": "\"Sent\" only means the provider accepted the message. The provider later calls back with `delivered` or `undelivered`, and the tracking service updates the notification log with the real outcome.",
+          "show": [
+            "qcrit",
+            "twilio",
+            "backup",
+            "tracking"
+          ],
+          "edges": [
+            {
+              "from": "qcrit",
+              "to": "backup",
+              "flow": "forward"
+            },
+            {
+              "from": "backup",
+              "to": "tracking",
+              "flow": "forward",
+              "label": "status callback"
+            }
+          ],
+          "state": {
+            "twilio": "down",
+            "tracking": "hot"
+          },
+          "tags": {
+            "tracking": "delivered"
+          }
+        },
+        {
+          "title": "Probe succeeds, circuit closes",
+          "content": "A probe to Twilio succeeds, the circuit closes and traffic returns to the primary. Both providers report to the same tracking service, so the log stays complete whichever path a message took.",
+          "show": [
+            "auth",
+            "notif",
+            "campaign",
+            "qcrit",
+            "qmkt",
+            "twilio",
+            "backup",
+            "tracking"
+          ],
+          "edges": [
+            {
+              "from": "notif",
+              "to": "qcrit",
+              "flow": "forward"
+            },
+            {
+              "from": "notif",
+              "to": "qmkt",
+              "flow": "forward"
+            },
+            {
+              "from": "qcrit",
+              "to": "twilio",
+              "flow": "forward"
+            },
+            {
+              "from": "qmkt",
+              "to": "twilio",
+              "flow": "forward"
+            },
+            {
+              "from": "twilio",
+              "to": "tracking",
+              "flow": "forward"
+            },
+            {
+              "from": "backup",
+              "to": "tracking"
+            }
+          ],
+          "state": {
+            "backup": "dim"
+          },
+          "tags": {
+            "twilio": "probe OK"
+          }
+        }
+      ]
+    },
+    {
       "type": "code_example",
       "language": "typescript",
       "label": "Retry with full jitter and provider failover",

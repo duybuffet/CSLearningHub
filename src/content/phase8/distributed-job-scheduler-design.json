@@ -47,6 +47,261 @@
       "caption": "Lifecycle of a job. Every path out of \"running\" is guarded by the lease: complete and fail only succeed for the current lease holder, and an expired lease sends the job back to be claimed again."
     },
     {
+      "type": "walkthrough",
+      "title": "A job and its lease, step by step",
+      "caption": "Blue dots are requests and jobs moving forward, green dots are responses. Follow job 42 from creation through a claim, a paused worker and a fenced write.",
+      "nodes": [
+        {
+          "id": "api",
+          "label": "Job API",
+          "x": 60,
+          "y": 40
+        },
+        {
+          "id": "store",
+          "label": "Job store",
+          "sub": "run_at index",
+          "kind": "db",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "dlq",
+          "label": "DLQ",
+          "kind": "db",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "s1",
+          "label": "Scheduler 1",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "s2",
+          "label": "Scheduler 2",
+          "x": 60,
+          "y": 200
+        },
+        {
+          "id": "queue",
+          "label": "Ready queue",
+          "kind": "db",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "wa",
+          "label": "Worker A",
+          "x": 340,
+          "y": 120
+        },
+        {
+          "id": "wb",
+          "label": "Worker B",
+          "x": 340,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "Create: durable before the reply",
+          "content": "The API validates the job, converts its cron expression in the job's time zone into a UTC `run_at`, and inserts the row. The response is sent only after the insert commits: that is the durability promise.",
+          "show": [
+            "api",
+            "store"
+          ],
+          "edges": [
+            {
+              "from": "api",
+              "to": "store",
+              "flow": "forward",
+              "label": "INSERT run_at"
+            }
+          ],
+          "tags": {
+            "store": "job 42 scheduled"
+          }
+        },
+        {
+          "title": "Two schedulers, no double claim",
+          "content": "Both schedulers poll for `run_at <= now()` in batches with `FOR UPDATE SKIP LOCKED`. The second one skips rows the first has locked and takes the next ones, so nobody blocks and no job is claimed twice.",
+          "show": [
+            "store",
+            "s1",
+            "s2",
+            "queue"
+          ],
+          "edges": [
+            {
+              "from": "s1",
+              "to": "store",
+              "flow": "both",
+              "label": "SKIP LOCKED"
+            },
+            {
+              "from": "s2",
+              "to": "store",
+              "flow": "both"
+            }
+          ],
+          "tags": {
+            "s1": "jobs 1-100",
+            "s2": "jobs 101-200"
+          }
+        },
+        {
+          "title": "Enqueue, run under a lease",
+          "content": "Job 42 is marked `running` with a lease and pushed to the ready queue. Worker A takes it with **token 33** and heartbeats to extend the lease while the job runs.",
+          "show": [
+            "store",
+            "s1",
+            "queue",
+            "wa"
+          ],
+          "edges": [
+            {
+              "from": "s1",
+              "to": "queue",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "wa",
+              "flow": "forward"
+            },
+            {
+              "from": "wa",
+              "to": "store",
+              "dashed": true,
+              "label": "heartbeat"
+            }
+          ],
+          "state": {
+            "wa": "hot"
+          },
+          "tags": {
+            "wa": "token 33",
+            "store": "job 42 running"
+          }
+        },
+        {
+          "title": "Worker A pauses",
+          "content": "A long GC pause freezes Worker A for longer than the lease. No heartbeat arrives, the lease expires, and the reaper returns job 42 to `scheduled`. A lease, unlike a lock, does not stay held by a stuck process forever.",
+          "show": [
+            "store",
+            "s1",
+            "queue",
+            "wa"
+          ],
+          "edges": [
+            {
+              "from": "wa",
+              "to": "store",
+              "dashed": true
+            }
+          ],
+          "state": {
+            "wa": "dim"
+          },
+          "tags": {
+            "wa": "GC pause",
+            "store": "lease expired"
+          }
+        },
+        {
+          "title": "Worker B takes over",
+          "content": "Job 42 is claimed again and Worker B gets it with **token 34**, a higher number. B runs the job and completes it; the store now remembers 34 as the highest token for this job.",
+          "show": [
+            "store",
+            "s1",
+            "queue",
+            "wa",
+            "wb"
+          ],
+          "edges": [
+            {
+              "from": "s1",
+              "to": "queue",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "wb",
+              "flow": "forward"
+            },
+            {
+              "from": "wb",
+              "to": "store",
+              "flow": "both"
+            }
+          ],
+          "state": {
+            "wa": "dim"
+          },
+          "tags": {
+            "wb": "token 34",
+            "store": "highest token 34"
+          }
+        },
+        {
+          "title": "Fencing rejects the late write",
+          "content": "A wakes up still believing it holds the lease and tries to complete with token 33. The store rejects the **stale token**. Checking \"do I still hold it?\" first would not help, since A could pause right after the check.",
+          "show": [
+            "store",
+            "queue",
+            "wa",
+            "wb"
+          ],
+          "edges": [
+            {
+              "from": "wa",
+              "to": "store",
+              "flow": "both",
+              "label": "complete, 33"
+            }
+          ],
+          "state": {
+            "wa": "hot"
+          },
+          "tags": {
+            "store": "rejected: stale"
+          }
+        },
+        {
+          "title": "Retries, then the DLQ",
+          "content": "Both workers may have run the job, so the job itself must be **idempotent**. A failing job is retried with jittered exponential backoff (a new `run_at`); after `max_attempts` it moves to the DLQ for alerting and replay.",
+          "show": [
+            "store",
+            "queue",
+            "wa",
+            "dlq"
+          ],
+          "edges": [
+            {
+              "from": "wa",
+              "to": "store",
+              "flow": "forward",
+              "label": "run_at + backoff"
+            },
+            {
+              "from": "wa",
+              "to": "dlq",
+              "flow": "forward",
+              "label": "max_attempts"
+            }
+          ],
+          "state": {
+            "dlq": "hot"
+          },
+          "tags": {
+            "wa": "job 77: 5xx"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "Deep Dive 1 — Finding Due Jobs: Polling and SKIP LOCKED",
       "content": "The simplest correct design is **polling a due-time index**. Every poll interval (say 1 s), each scheduler runs \"give me up to N jobs with `run_at <= now()`, oldest first\". With a B-tree on `run_at` (or the partial index above), that is a short range scan at the head of the index regardless of table size.\n\n**The concurrency problem**: if five schedulers run the same query, they all see the same rows. Options:\n- `SELECT … FOR UPDATE` alone: the second scheduler **blocks** on rows the first has locked — safe but serialised.\n- `SELECT … FOR UPDATE SKIP LOCKED` (PostgreSQL 9.5+, MySQL 8.0+): the second scheduler **skips** rows already locked and takes the next ones. Many claimers can work the same queue without blocking or double-claiming. This is how Postgres-backed queues such as Rails 8's default Active Job backend **Solid Queue**, GoodJob and Que work.\n- **Partitioning**: give each scheduler its own partitions, so they never compete — but then you need partition ownership (see Deep Dive 3).\n\n**Redis-based alternative**: keep due times in a **sorted set** (score = Unix timestamp). Sidekiq does exactly this for scheduled jobs and retries: it polls the sorted set every few seconds and moves due entries onto the ready list. To claim atomically, use a Lua script (`ZRANGE … BYSCORE` + `ZREM` + `LPUSH` in one step) so two pollers cannot move the same entry. Fast, but durability depends on Redis persistence settings — acceptable for many app-level jobs, not for \"an accepted job must never be lost\".\n\n**Precision vs load**: a 1 s poll gives up to ~1 s of lateness and one cheap query per second per partition. Polling every 10 ms gives better precision and 100× the queries. If you need tighter timing, keep polling the DB coarsely and fire precisely from memory with a timing wheel."

@@ -49,6 +49,291 @@
       "caption": "Hybrid fan-out: normal users receive posts via pre-computed Redis sorted sets (push). Celebrity posts are pulled from the Posts DB at read time and merged in memory — capping write amplification without sacrificing read speed."
     },
     {
+      "type": "walkthrough",
+      "title": "Feed fan-out, step by step",
+      "caption": "Blue dots are writes and requests, green dots are responses. Step through push, pull and the hybrid that production feeds use.",
+      "nodes": [
+        {
+          "id": "author",
+          "label": "Alice",
+          "sub": "300 followers",
+          "x": 60,
+          "y": 40
+        },
+        {
+          "id": "celeb",
+          "label": "Celebrity",
+          "sub": "10M followers",
+          "x": 60,
+          "y": 40
+        },
+        {
+          "id": "fanout",
+          "label": "Fan-out svc",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "feeds",
+          "label": "Feed cache",
+          "sub": "Redis ZSETs",
+          "kind": "db",
+          "x": 340,
+          "y": 120
+        },
+        {
+          "id": "postsdb",
+          "label": "Posts DB",
+          "kind": "db",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "reader",
+          "label": "Bob",
+          "sub": "opens the app",
+          "x": 60,
+          "y": 200
+        },
+        {
+          "id": "feedsvc",
+          "label": "Feed service",
+          "x": 200,
+          "y": 200
+        },
+        {
+          "id": "postcache",
+          "label": "Post cache",
+          "kind": "db",
+          "x": 340,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "A post is one row",
+          "content": "Alice posts. The post itself is written once to the `posts` table. So far this is cheap: at 5 million posts a day that is only about 58 writes per second.",
+          "show": [
+            "author",
+            "fanout",
+            "postsdb"
+          ],
+          "edges": [
+            {
+              "from": "author",
+              "to": "fanout",
+              "flow": "forward"
+            },
+            {
+              "from": "fanout",
+              "to": "postsdb",
+              "flow": "forward",
+              "label": "INSERT"
+            }
+          ]
+        },
+        {
+          "title": "Fan-out on write (push)",
+          "content": "Now copy the post ID into every follower's feed: one `ZADD feed:{userId}` per follower, 300 in total. The work is done once, at write time, so that reads later are trivial.",
+          "show": [
+            "author",
+            "fanout",
+            "postsdb",
+            "feeds"
+          ],
+          "edges": [
+            {
+              "from": "author",
+              "to": "fanout",
+              "flow": "forward"
+            },
+            {
+              "from": "fanout",
+              "to": "postsdb"
+            },
+            {
+              "from": "fanout",
+              "to": "feeds",
+              "flow": "forward",
+              "label": "ZADD x300"
+            }
+          ],
+          "state": {
+            "feeds": "hot"
+          },
+          "tags": {
+            "feeds": "300 writes"
+          }
+        },
+        {
+          "title": "Reading is one lookup",
+          "content": "Bob opens the app. The feed service reads his sorted set with `ZRANGE feed:{userId} 0 19 REV` (sub-millisecond, no joins), then hydrates the 20 post IDs from the post cache.",
+          "show": [
+            "reader",
+            "feedsvc",
+            "feeds",
+            "postcache"
+          ],
+          "edges": [
+            {
+              "from": "reader",
+              "to": "feedsvc",
+              "flow": "both"
+            },
+            {
+              "from": "feedsvc",
+              "to": "feeds",
+              "flow": "both",
+              "label": "ZRANGE 0 19"
+            },
+            {
+              "from": "feedsvc",
+              "to": "postcache",
+              "flow": "both",
+              "label": "hydrate"
+            }
+          ],
+          "tags": {
+            "feeds": "sub-ms"
+          }
+        },
+        {
+          "title": "A celebrity breaks push",
+          "content": "A celebrity with 10 million followers posts once, and push turns it into 10 million Redis writes. This **write amplification** spikes CPU and network on the Redis cluster and causes latency spikes for everyone.",
+          "show": [
+            "celeb",
+            "fanout",
+            "postsdb",
+            "feeds"
+          ],
+          "edges": [
+            {
+              "from": "celeb",
+              "to": "fanout",
+              "flow": "forward"
+            },
+            {
+              "from": "fanout",
+              "to": "postsdb"
+            },
+            {
+              "from": "fanout",
+              "to": "feeds",
+              "flow": "forward",
+              "label": "ZADD x10M"
+            }
+          ],
+          "state": {
+            "feeds": "hot"
+          },
+          "tags": {
+            "feeds": "10M writes"
+          }
+        },
+        {
+          "title": "Fan-out on read (pull)",
+          "content": "The opposite: precompute nothing. On every feed open, look up who Bob follows, query recent posts from each, then merge and sort. Posting is cheap, but at ~57,900 feed reads per second this scatter-gather collapses.",
+          "show": [
+            "reader",
+            "feedsvc",
+            "postsdb",
+            "feeds"
+          ],
+          "edges": [
+            {
+              "from": "reader",
+              "to": "feedsvc",
+              "flow": "both"
+            },
+            {
+              "from": "feedsvc",
+              "to": "postsdb",
+              "flow": "both",
+              "label": "scatter-gather"
+            }
+          ],
+          "state": {
+            "postsdb": "hot",
+            "feeds": "dim"
+          },
+          "tags": {
+            "postsdb": "100s of queries"
+          }
+        },
+        {
+          "title": "Hybrid: skip push for celebrities",
+          "content": "Production feeds mix the two. Accounts above a threshold (say 1 million followers) are **not** fanned out: their post is only stored. Normal users like Alice are still pushed into follower feeds as before.",
+          "show": [
+            "celeb",
+            "fanout",
+            "postsdb",
+            "feeds"
+          ],
+          "edges": [
+            {
+              "from": "celeb",
+              "to": "fanout",
+              "flow": "forward"
+            },
+            {
+              "from": "fanout",
+              "to": "postsdb",
+              "flow": "forward",
+              "label": "INSERT"
+            }
+          ],
+          "state": {
+            "feeds": "dim"
+          },
+          "tags": {
+            "celeb": "> 1M: no push"
+          }
+        },
+        {
+          "title": "Hybrid read: merge in memory",
+          "content": "Bob's feed read takes his precomputed sorted set, fetches recent posts from the few celebrities he follows, merges both lists in memory and hydrates the result. Write amplification is capped and reads stay fast.",
+          "show": [
+            "reader",
+            "feedsvc",
+            "feeds",
+            "postsdb",
+            "postcache"
+          ],
+          "edges": [
+            {
+              "from": "reader",
+              "to": "feedsvc",
+              "flow": "both"
+            },
+            {
+              "from": "feedsvc",
+              "to": "feeds",
+              "flow": "both",
+              "label": "post IDs"
+            },
+            {
+              "from": "feedsvc",
+              "to": "postsdb",
+              "flow": "both",
+              "label": "celeb posts"
+            },
+            {
+              "from": "feedsvc",
+              "to": "postcache",
+              "flow": "both",
+              "label": "hydrate"
+            }
+          ],
+          "state": {
+            "feedsvc": "hot"
+          },
+          "tags": {
+            "feedsvc": "merge in memory"
+          }
+        }
+      ]
+    },
+    {
       "type": "code_example",
       "language": "javascript",
       "label": "Example",

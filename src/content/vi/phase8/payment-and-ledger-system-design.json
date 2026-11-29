@@ -1,5 +1,5 @@
 {
-  "sourceHash": "1c556b5cd550",
+  "sourceHash": "f61ddfd7f85b",
   "title": "Thiết kế: Thanh toán và sổ cái (Payments & Ledger)",
   "tagline": "Trừ tiền thẻ qua PSP mà không trừ hai lần hay thất thoát một cent nào — idempotency key xuyên suốt, sổ cái bút toán kép, state machine cho payment, webhook và đối soát.",
   "sections": [
@@ -54,6 +54,41 @@
       "type": "explanation",
       "title": "Deep dive 1 — Idempotency xuyên suốt, và kết quả \"unknown\"",
       "content": "\"Exactly once\" trong thanh toán là một **hiệu ứng**, được xây từ at-least-once delivery cộng khử trùng ở mọi chặng:\n\n1. **Client → API của ta:** header `Idempotency-Key`. Được lưu kèm hash của request và response cuối cùng. Cùng key + cùng body → phát lại response. Cùng key + body khác → `422`. Cùng key trong lúc request đầu vẫn đang chạy → `409` (client retry sau).\n2. **Service của ta → PSP:** một key **dẫn xuất tất định** từ id của chính ta (`pay_123:authorize`, `pay_123:capture`, `refund_77`). Vì là dẫn xuất, lần retry sau crash hay timeout gửi *cùng* key và PSP trả kết quả cũ thay vì trừ tiền lần nữa. Ví dụ Stripe giữ idempotency key ít nhất 24 giờ và phát lại response đầu tiên cho cùng key.\n3. **PSP → webhook của ta:** khử trùng theo event id của provider.\n4. **Lần ghi DB của ta:** unique constraint — `payments.order_id`, `journal_transactions(source_type, source_id)`, `refunds.psp_refund_id` — nên hiệu ứng trùng sẽ thất bại ở database kể cả khi mọi lớp phía trên đều có bug.\n5. **Outbox → consumer:** mỗi event có id; consumer ghi lại các id đã xử lý (hoặc biến hiệu ứng thành upsert).\n\n**Tình huống interviewer nào cũng hỏi: lời gọi PSP bị timeout.** Thẻ có thể đã bị trừ hoặc chưa. Câu trả lời sai: \"đánh dấu failed và để user thử lại\" (user thử lại bằng một lần mới → **trừ tiền hai lần**), hoặc \"retry bằng key mới\" (kết quả y như vậy). Câu trả lời đúng:\n- Ghi payment ở trạng thái **`unknown`** (đôi khi gọi là `pending`/`processing`), không phải failed.\n- Retry bằng **cùng key dẫn xuất** — an toàn theo thiết kế — hoặc hỏi PSP về payment đó bằng mã tham chiếu của bạn.\n- Nếu không giải quyết nhanh được, báo user \"chúng tôi đang xác nhận thanh toán của bạn\", và để **webhook hoặc job đối soát trong ngày** chốt lại. Chặn payment mới cho cùng `order_id` khi đang có một payment `unknown`.\n\n**Bản ghi idempotency cũng cần cẩn thận:** lưu chúng cùng database với payment để \"đã lưu kết quả\" và \"đã cập nhật payment\" commit cùng nhau; cho dòng `in_progress` một lease (`locked_until`) để request bị crash không khóa key mãi mãi; cho key hết hạn sau một khoảng (24 giờ tới vài ngày) dài hơn mọi chính sách retry của client."
+    },
+    {
+      "type": "walkthrough",
+      "title": "Một payment bị timeout, từng bước",
+      "caption": "Chấm xanh dương là request, chấm xanh lá là response. Theo một lần checkout qua một lần PSP timeout, một lần retry an toàn, một webhook trùng và outbox.",
+      "steps": [
+        {
+          "title": "Bắt đầu bằng một Idempotency-Key",
+          "content": "Thông tin thẻ đi thẳng từ hosted fields của PSP tới PSP; browser chỉ giữ một token. Nó gọi `POST /v1/payments` kèm `Idempotency-Key`, và service nhận key đó rồi tạo payment ở trạng thái `created`."
+        },
+        {
+          "title": "Gọi PSP với key được suy ra",
+          "content": "Service authorize với một key **suy ra** từ id của chính mình, `pay_123:authorize`. Vì key được suy ra, mọi lần retry sau crash hay timeout đều gửi đúng cùng một key."
+        },
+        {
+          "title": "Timeout: không biết kết quả",
+          "content": "PSP không trả lời kịp. Thẻ có thể đã bị trừ tiền hoặc chưa. Đánh dấu failed sẽ khiến user trả tiền lần nữa, tức là **trừ tiền hai lần**, nên payment được ghi là `unknown`."
+        },
+        {
+          "title": "Retry với cùng key",
+          "content": "Client retry với cùng key K, và service gọi lại PSP với `pay_123:authorize`. PSP nhận ra key và trả lại authorization ban đầu: không có lần trừ tiền thứ hai."
+        },
+        {
+          "title": "Một transaction cho tất cả",
+          "content": "Trạng thái `authorized`, các bút toán ledger, event trong outbox và response lưu cho key K được commit trong **một** transaction Postgres. Browser nhận `201 authorized`."
+        },
+        {
+          "title": "Webhook tới, hai lần",
+          "content": "PSP cũng gửi `payment_intent.succeeded`, và gửi lại thêm lần nữa. Receiver xác minh chữ ký trên raw body, insert event theo id với `ON CONFLICT DO NOTHING` rồi trả 2xx thật nhanh. Bản trùng không thay đổi gì."
+        },
+        {
+          "title": "Outbox relay báo cho mọi người",
+          "content": "Một relay đọc bảng outbox và publish event lên Kafka **ít nhất một lần**; các consumer order, email và analytics dedup theo event id. At-least-once delivery cộng với receiver idempotent chính là \"exactly-once effect\"."
+        }
+      ]
     },
     {
       "type": "code_example",

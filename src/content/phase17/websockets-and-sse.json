@@ -93,6 +93,224 @@
       "content": "A single server can maintain a limited number of persistent connections before hitting OS-level file descriptor limits or memory constraints. A Node.js process on a modest server can realistically handle tens of thousands of concurrent WebSocket connections. But as your application grows, you need multiple server instances — and this introduces a distribution problem.\n\n**The sticky session problem**: When a user connects to server A and then sends a message, that message is handled by server A. But if the user's `POST /messages` request is routed to server B by the load balancer, server B does not have the WebSocket connection to server A's other clients. There are two standard solutions:\n\n1. **Sticky sessions** (session affinity): the load balancer consistently routes a given user to the same server based on IP, session cookie, or a hash. This is simple but uneven — a popular user can overload one server. And if that server goes down, all its connections are lost simultaneously.\n\n2. **Pub/Sub message bus**: each server subscribes to a shared message broker (Redis Pub/Sub, NATS, Kafka). When a message should be broadcast to user X, any server can publish it to the broker, and the server that holds user X's WebSocket connection will receive it from the broker and forward it. This is the horizontal-scaling pattern used by chat systems like Slack and Discord.\n\n**The thundering herd on reconnect**: When a server restarts or crashes, all N connected clients notice at roughly the same time (close code 1006) and attempt to reconnect simultaneously. If they all use the same fixed delay before reconnecting, the server gets hit with N connection attempts at once — potentially crashing it again before it can fully start. **Exponential backoff with jitter** breaks the synchrony. Starting at 1 second, doubling each attempt, capped at 30 seconds, with up to 0.5 seconds of random jitter added, client reconnections spread out over time and the server recovers gracefully.\n\n**SSE scaling considerations**: SSE streams over HTTP, so they benefit from all standard HTTP infrastructure — CDN edge servers, HTTP/2 connection multiplexing, existing load balancers. The key insight is that an HTTP/2 connection multiplexes streams over a single TCP connection, so a user can subscribe to five SSE endpoints and the browser makes only one TCP connection. This is a significant advantage over WebSockets, where each subscription requires a separate WebSocket connection unless your application-level protocol multiplexes subscriptions over a single socket."
     },
     {
+      "type": "walkthrough",
+      "title": "Scaling a chat over WebSockets, step by step",
+      "caption": "Blue dots go towards the servers, green dots back to the users. Alice and Bob are in the same chat room but connected to different server instances.",
+      "nodes": [
+        {
+          "id": "alice",
+          "label": "Alice",
+          "sub": "browser",
+          "x": 60,
+          "y": 40
+        },
+        {
+          "id": "bob",
+          "label": "Bob",
+          "sub": "browser",
+          "x": 60,
+          "y": 200
+        },
+        {
+          "id": "sa",
+          "label": "Server A",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "sb",
+          "label": "Server B",
+          "x": 200,
+          "y": 200
+        },
+        {
+          "id": "redis",
+          "label": "Redis",
+          "sub": "Pub/Sub",
+          "kind": "db",
+          "x": 340,
+          "y": 120
+        }
+      ],
+      "steps": [
+        {
+          "title": "Upgrade: HTTP becomes a WebSocket",
+          "content": "Alice's browser sends `GET /chat` with `Upgrade: websocket` and a random `Sec-WebSocket-Key`. Server A answers `101 Switching Protocols` with the matching `Sec-WebSocket-Accept`, and from now on that TCP connection carries WebSocket frames, not HTTP.",
+          "show": [
+            "alice",
+            "sa"
+          ],
+          "edges": [
+            {
+              "from": "alice",
+              "to": "sa",
+              "flow": "both",
+              "label": "Upgrade"
+            }
+          ],
+          "tags": {
+            "sa": "101 Switching"
+          }
+        },
+        {
+          "title": "Two users, two servers",
+          "content": "The load balancer sent Bob to Server B. Each connection is full-duplex and long-lived: either side can send a frame at any time with only 2–14 bytes of overhead, and periodic ping/pong frames keep NAT and proxies from closing it.",
+          "show": [
+            "alice",
+            "bob",
+            "sa",
+            "sb"
+          ],
+          "edges": [
+            {
+              "from": "alice",
+              "to": "sa",
+              "flow": "both"
+            },
+            {
+              "from": "bob",
+              "to": "sb",
+              "flow": "both"
+            }
+          ],
+          "tags": {
+            "sa": "holds Alice",
+            "sb": "holds Bob"
+          }
+        },
+        {
+          "title": "The problem: Bob's socket is elsewhere",
+          "content": "Alice sends \"hi\" to the room. The frame arrives at Server A, but Bob's connection lives in Server B's memory. Server A has no way to write to it, so on its own the message never reaches Bob.",
+          "show": [
+            "alice",
+            "bob",
+            "sa",
+            "sb"
+          ],
+          "edges": [
+            {
+              "from": "alice",
+              "to": "sa",
+              "flow": "forward"
+            },
+            {
+              "from": "bob",
+              "to": "sb"
+            }
+          ],
+          "state": {
+            "sa": "hot"
+          },
+          "tags": {
+            "sa": "Bob not here"
+          }
+        },
+        {
+          "title": "A Pub/Sub bus connects the servers",
+          "content": "Every server subscribes to a shared broker. Server A **publishes** the message to the room's channel, Redis delivers it to every subscriber, and Server B, which holds Bob's socket, forwards it down to him. Any server can now reach any user.",
+          "show": [
+            "alice",
+            "bob",
+            "sa",
+            "sb",
+            "redis"
+          ],
+          "edges": [
+            {
+              "from": "alice",
+              "to": "sa",
+              "flow": "forward"
+            },
+            {
+              "from": "sa",
+              "to": "redis",
+              "flow": "forward",
+              "label": "PUBLISH"
+            },
+            {
+              "from": "redis",
+              "to": "sb",
+              "flow": "forward"
+            },
+            {
+              "from": "bob",
+              "to": "sb",
+              "flow": "back"
+            }
+          ],
+          "state": {
+            "redis": "hot"
+          },
+          "tags": {
+            "redis": "room:42"
+          }
+        },
+        {
+          "title": "Server A crashes",
+          "content": "Server A dies without a close handshake. Alice's browser reports close code `1006`, and so do the thousands of other clients that were on Server A, all at nearly the same moment.",
+          "show": [
+            "alice",
+            "bob",
+            "sa",
+            "sb",
+            "redis"
+          ],
+          "edges": [
+            {
+              "from": "bob",
+              "to": "sb",
+              "flow": "both"
+            },
+            {
+              "from": "sb",
+              "to": "redis"
+            }
+          ],
+          "state": {
+            "sa": "down"
+          },
+          "tags": {
+            "alice": "closed 1006"
+          }
+        },
+        {
+          "title": "Reconnect with backoff and jitter",
+          "content": "If every client retried after the same fixed delay, the herd would knock the next server over too. Each waits 1 s, then 2 s, 4 s and so on up to 30 s, plus random jitter, so reconnections spread out and Server B absorbs them.",
+          "show": [
+            "alice",
+            "bob",
+            "sa",
+            "sb",
+            "redis"
+          ],
+          "edges": [
+            {
+              "from": "alice",
+              "to": "sb",
+              "flow": "both",
+              "dashed": true
+            },
+            {
+              "from": "bob",
+              "to": "sb",
+              "flow": "both"
+            },
+            {
+              "from": "sb",
+              "to": "redis"
+            }
+          ],
+          "state": {
+            "sa": "down",
+            "sb": "hot"
+          },
+          "tags": {
+            "alice": "retry in 2.3 s"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "Real-World Architecture Patterns",
       "content": "**Pattern 1: SSE for notifications, REST for actions**\nThe most common production pattern. The client maintains one SSE connection to receive server-pushed updates (order status changes, incoming chat messages, system alerts, background job progress). All client-to-server communication goes over ordinary `POST`/`PUT`/`DELETE` requests. The server processes the action, writes to the database, and publishes an event to a message bus. The SSE handler subscribed to that bus picks up the event and sends it down the SSE stream to the relevant client. This keeps the server stateless for writes while providing real-time push for reads.\n\n**Pattern 2: WebSocket with sub-protocol negotiation**\nFor applications where the client genuinely sends high-frequency data, WebSockets with a defined sub-protocol are common. The client includes `Sec-WebSocket-Protocol: json-rpc` (or another name) in the upgrade request, and the server echoes the agreed protocol in the response. The sub-protocol defines the message schema — typically a JSON envelope with `type`, `id`, and `payload` fields. The `id` enables request-response semantics over the connectionless frame stream (a client can send a request with id 42 and the server responds with id 42, allowing the client to correlate response to request — WebSocket itself is just a stream of messages with no built-in request/response pairing).\n\n**Pattern 3: WebSocket gateway with microservices backend**\nA dedicated WebSocket gateway service handles all client connections. It is responsible for auth, rate limiting, and routing. It translates incoming WebSocket frames into HTTP requests or queue messages for downstream microservices, and translates downstream events (from a message bus) back into WebSocket frames for the client. This keeps each microservice stateless and HTTP-native while the gateway owns all real-time connection state.\n\n**Brief history**: Long-polling was the primary real-time technique from the mid-2000s, popularised by Comet and libraries like Bayeux/CometD. SSE grew out of a 2004 WHATWG proposal; Opera experimented with it in 2006, and Chrome, Safari, and Firefox shipped `EventSource` in 2010–2011 (Microsoft only gained it when Edge moved to Chromium in 2020). The WebSocket protocol was specified as RFC 6455 in December 2011 and shipped in all major browsers by 2012. Before WebSockets, Flash sockets or Java applets were used for bidirectional real-time. WebSockets made those approaches obsolete."

@@ -71,6 +71,309 @@
       "caption": "Seat lifecycle. Expired holds return to Available lazily (in the hold query) and eagerly (sweeper or TTL); only the current hold owner can move a seat to Sold."
     },
     {
+      "type": "walkthrough",
+      "title": "One seat, two buyers, step by step",
+      "caption": "Blue dots are requests, green dots are responses. Follow seat A-12-07 through a race, an expired hold and the hold-authorize-confirm-capture saga.",
+      "nodes": [
+        {
+          "id": "a",
+          "label": "Buyer A",
+          "x": 60,
+          "y": 40
+        },
+        {
+          "id": "b",
+          "label": "Buyer B",
+          "x": 60,
+          "y": 200
+        },
+        {
+          "id": "inv",
+          "label": "Inventory",
+          "sub": "holds, bookings",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "db",
+          "label": "Postgres",
+          "sub": "seats",
+          "kind": "db",
+          "x": 340,
+          "y": 120
+        },
+        {
+          "id": "psp",
+          "label": "PSP",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "sweeper",
+          "label": "Sweeper",
+          "sub": "every few sec",
+          "x": 340,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "Both click the same seat",
+          "content": "Buyers A and B ask to hold seat A-12-07 at the same moment. Each request becomes a **conditional update**: set the seat to held only `WHERE` it is still available (or its hold has expired).",
+          "show": [
+            "a",
+            "b",
+            "inv",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "a",
+              "to": "inv",
+              "flow": "forward",
+              "label": "POST /holds"
+            },
+            {
+              "from": "b",
+              "to": "inv",
+              "flow": "forward",
+              "label": "POST /holds"
+            },
+            {
+              "from": "inv",
+              "to": "db",
+              "flow": "forward",
+              "label": "conditional UPDATE"
+            }
+          ],
+          "tags": {
+            "a": "A-12-07",
+            "b": "A-12-07"
+          }
+        },
+        {
+          "title": "One row wins",
+          "content": "The database re-checks the condition after the first writer commits, so only one update matches. A gets `201` with hold `h_91f`; B gets `409 seats_unavailable`. No lock is held between read and write, and there is no retry storm.",
+          "show": [
+            "a",
+            "b",
+            "inv",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "a",
+              "to": "inv",
+              "flow": "back",
+              "label": "201 h_91f"
+            },
+            {
+              "from": "b",
+              "to": "inv",
+              "flow": "back",
+              "label": "409"
+            },
+            {
+              "from": "inv",
+              "to": "db"
+            }
+          ],
+          "state": {
+            "db": "hot"
+          },
+          "tags": {
+            "db": "held by A"
+          }
+        },
+        {
+          "title": "A hold is a lease",
+          "content": "The seat is A's until `hold_expires_at`, typically 5 to 10 minutes with a visible countdown. Too short and buyers lose seats while typing card details; too long and abandoned carts lock up inventory.",
+          "show": [
+            "a",
+            "b",
+            "inv",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "inv",
+              "to": "db"
+            }
+          ],
+          "state": {
+            "b": "dim"
+          },
+          "tags": {
+            "a": "typing card...",
+            "db": "held, 10 min"
+          }
+        },
+        {
+          "title": "Abandoned hold expires",
+          "content": "A closes the tab. Correctness does not wait for a job: the hold query already treats an expired hold as available. The sweeper then resets the row and publishes a change event so the cached seat map shows the seat again.",
+          "show": [
+            "a",
+            "b",
+            "inv",
+            "db",
+            "sweeper"
+          ],
+          "edges": [
+            {
+              "from": "sweeper",
+              "to": "db",
+              "flow": "forward",
+              "label": "release expired"
+            }
+          ],
+          "state": {
+            "a": "dim",
+            "b": "dim"
+          },
+          "tags": {
+            "a": "left checkout",
+            "db": "available"
+          }
+        },
+        {
+          "title": "B tries again and wins",
+          "content": "B refreshes the map, sees the seat has reappeared and holds it with the same conditional update. Released and expired holds are why seats reappear a few minutes into a sale.",
+          "show": [
+            "a",
+            "b",
+            "inv",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "b",
+              "to": "inv",
+              "flow": "both",
+              "label": "POST /holds"
+            },
+            {
+              "from": "inv",
+              "to": "db",
+              "flow": "forward",
+              "label": "conditional UPDATE"
+            }
+          ],
+          "state": {
+            "a": "dim"
+          },
+          "tags": {
+            "db": "held by B"
+          }
+        },
+        {
+          "title": "Pay: extend once, authorize",
+          "content": "B clicks Pay. The hold moves to `payment_pending` and is extended once, and the payment is **authorized** (money reserved, not charged) with a key derived from the hold, so a double click never authorizes twice.",
+          "show": [
+            "b",
+            "inv",
+            "db",
+            "psp"
+          ],
+          "edges": [
+            {
+              "from": "b",
+              "to": "inv",
+              "flow": "forward",
+              "label": "Pay"
+            },
+            {
+              "from": "inv",
+              "to": "db",
+              "flow": "forward",
+              "label": "extend hold"
+            },
+            {
+              "from": "inv",
+              "to": "psp",
+              "flow": "both",
+              "label": "authorize"
+            }
+          ],
+          "tags": {
+            "db": "payment_pending",
+            "psp": "authorized"
+          }
+        },
+        {
+          "title": "The pivot: confirm, then capture",
+          "content": "Only the current hold owner can turn the seat into `sold`; this confirm is the **pivot** of the saga. After it, capture and ticket issuing are not undone but retried until they succeed.",
+          "show": [
+            "b",
+            "inv",
+            "db",
+            "psp"
+          ],
+          "edges": [
+            {
+              "from": "b",
+              "to": "inv",
+              "flow": "back",
+              "label": "tickets"
+            },
+            {
+              "from": "inv",
+              "to": "db",
+              "flow": "forward",
+              "label": "confirm as owner"
+            },
+            {
+              "from": "inv",
+              "to": "psp",
+              "flow": "forward",
+              "label": "capture"
+            }
+          ],
+          "state": {
+            "db": "hot"
+          },
+          "tags": {
+            "db": "sold"
+          }
+        },
+        {
+          "title": "If confirm fails: void",
+          "content": "The other ending: B's extension ran out and the confirm matched 0 rows. The compensation is a **void** of the authorization, free and immediate, and B is told the seat was lost. Never sell the seat twice to fix the UX.",
+          "show": [
+            "b",
+            "inv",
+            "db",
+            "psp"
+          ],
+          "edges": [
+            {
+              "from": "b",
+              "to": "inv",
+              "flow": "back",
+              "label": "seat lost"
+            },
+            {
+              "from": "inv",
+              "to": "db",
+              "flow": "forward",
+              "label": "confirm: 0 rows"
+            },
+            {
+              "from": "inv",
+              "to": "psp",
+              "flow": "forward",
+              "label": "void"
+            }
+          ],
+          "state": {
+            "b": "hot"
+          },
+          "tags": {
+            "psp": "auth voided"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "Deep Dive 3 — Flash Sales: Virtual Waiting Room, Rate Limits and Bots",
       "content": "The most important architectural decision for an on-sale is to **not let the spike reach the inventory system**.\n\n**Virtual waiting room.**\n- Before the on-sale, users land on a lightweight, mostly static queue page (served from the CDN). Everyone who arrives in the pre-queue window gets a **random position** when the sale opens — so having the fastest script at 10:00:00.000 doesn't win; people arriving after the opening are appended in order (first come, first served). This is how commercial waiting rooms such as Queue-it work.\n- A queue service keeps positions in Redis (a counter for arrival order, a sorted set for the randomized pre-queue) and an **admission pointer** that advances at a configured rate — for example 5,000 users per minute — tuned to what checkout and inventory can actually serve, and adjusted live (slow down if holds fail or latency rises; speed up if inventory is still plentiful).\n- When a user's turn comes, they receive a **signed admission token** (JWT/HMAC: user id, event id, expiry, maybe a device binding). The gateway rejects inventory calls without a valid token, so bypassing the queue page doesn't help.\n- The queue page polls a status endpoint every 15–30 s (or holds an SSE connection); responses are tiny and served from a horizontally scaled stateless tier.\n\n**Rate limiting and abuse controls** (algorithms are in the Rate Limiting chapter):\n- Per-user, per-IP and per-device limits on hold attempts at the gateway; a bounded number of active holds per user.\n- **Per-user ticket caps** enforced in the database (`user_event_quota`), not just in the UI.\n- **Bot defenses**: CAPTCHA or proof-of-work at queue entry, device fingerprinting, **verified-fan/presale registration** with codes tied to accounts, phone verification, and cancelling orders that violate limits after the fact.\n\n**Prepare, don't react.** On-sale times are known in advance: pre-scale servers and caches before the sale (autoscaling reacts too slowly to a 100× step), pre-warm the seat map cache, run a load test against the queue, and give mega events their own database shard."

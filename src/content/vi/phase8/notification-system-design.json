@@ -1,5 +1,5 @@
 {
-  "sourceHash": "8bea94f6d3da",
+  "sourceHash": "e1bd1526a429",
   "title": "Thiết kế: Hệ thống thông báo (Notification System)",
   "tagline": "Push, SMS, email và in-app ở quy mô một tỷ tin mỗi ngày — fan-out, preference, priority queue, retry và failover provider, dedup key và theo dõi trạng thái gửi.",
   "sections": [
@@ -73,6 +73,41 @@
       "type": "explanation",
       "title": "Deep dive 3 — Provider: retry, backoff và failover",
       "content": "**Nắm rõ đặc điểm của từng provider.**\n- **APNs** (iOS): HTTP/2 tới `api.push.apple.com`, mỗi request một device token, nhiều stream multiplex trên một kết nối. Xác thực bằng token (JWT ký bằng key `.p8`) hoặc certificate. Giữ kết nối mở và dùng lại. Giới hạn payload 4 KB (5 KB với VoIP). Các header bạn sẽ nhắc tới: `apns-priority` (10 = gửi ngay, 5 = tiết kiệm pin), `apns-expiration` (APNs giữ tin bao lâu nếu thiết bị offline), `apns-collapse-id`. `410 Unregistered` nghĩa là token đã chết: xóa nó.\n- **FCM** (Android, cả iOS và web): **HTTP v1 API** với OAuth2 token sống ngắn; các API legacy đã bị tắt từ 2024. Mỗi request một tin (dùng concurrency của HTTP/2; `sendEach` của Admin SDK làm sẵn việc này), payload 4 KB, topic cho broadcast. `UNREGISTERED` → xóa token; `QUOTA_EXCEEDED`/`UNAVAILABLE` → backoff và retry.\n- **Email (SES, SendGrid, …):** sending quota và tốc độ gửi tối đa theo account; bounce và complaint quay về dưới dạng event. Giữ tỷ lệ bounce và complaint thấp (AWS sẽ xem xét hoặc tạm dừng account có tỷ lệ cao) và đưa hard bounce vào danh sách suppression ngay lập tức.\n- **SMS (Twilio và các aggregator khác):** tính tiền theo segment, throughput bị giới hạn theo số gửi và theo quy định đăng ký với nhà mạng; trạng thái gửi đến qua status callback (`queued`, `sent`, `delivered`, `undelivered`, `failed`).\n\n**Chỉ retry những gì có thể thành công.** Retry được: timeout, lỗi kết nối, `429`, `5xx`. Không retry: `400` payload sai, số điện thoại không hợp lệ, token đã hủy đăng ký — retry chỉ tốn năng lực và tiền. Tôn trọng `Retry-After` khi provider gửi về.\n\n**Exponential backoff có jitter.** Độ trễ = ngẫu nhiên trong khoảng 0 đến `min(cap, base × 2^attempt)` (\"full jitter\"). Không có jitter, hàng nghìn worker lỗi cùng lúc sẽ retry cùng lúc và đánh sập provider lần nữa.\n\n**Retry ngắn trong process, retry dài qua queue.** Retry vài lần trong khoảng ~1 giây ngay trong worker. Sau đó, publish lại job vào **delay/retry queue** (ví dụ `sms.retry.1m`, `sms.retry.10m`) thay vì sleep, để worker không bị giữ chân. Sau N lần, đưa vào **dead-letter queue** kèm lỗi, bắn cảnh báo, và để người vận hành phát lại.\n\n**Failover — ở chỗ có thể.** Với SMS và email bạn có thể chạy hai provider: một **circuit breaker** cho mỗi provider (xem Microservice Patterns) mở ra sau nhiều lỗi liên tiếp, và traffic chuyển sang provider phụ cho tới khi một lần thăm dò thành công. Một số team còn định tuyến theo chi phí và chất lượng từng nước. Với **push thì không có failover**: APNs là con đường duy nhất tới iPhone, FCM là con đường duy nhất tới phần lớn điện thoại Android. Khi APNs suy giảm, cách đúng là xếp hàng và retry với backoff, để `apns-expiration` loại bỏ tin cũ, và với tin thực sự critical thì **chuyển sang kênh khác** (OTP qua SMS, cảnh báo gian lận qua email). Nói được \"với push thì failover sang kênh khác, không phải provider khác\" là một câu trả lời mạnh."
+    },
+    {
+      "type": "walkthrough",
+      "title": "Một OTP đi qua pipeline, từng bước",
+      "caption": "Chấm xanh dương là message đi tới, chấm xanh lá là phản hồi xác nhận. Theo một mã OTP đi qua priority queue, một lần provider sập và failover.",
+      "steps": [
+        {
+          "title": "Ingest: 202 là xong",
+          "content": "Auth service yêu cầu gửi OTP. Notification API kiểm tra request, ghi lại idempotency key, ghi vào một queue bền vững rồi trả `202`. Sau đó tầng policy mở nó ra thành một SMS job cho từng user, mang theo một **dedup key**."
+        },
+        {
+          "title": "Một queue cho tất cả",
+          "content": "Một chiến dịch marketing tới 20 triệu user vừa đổ vào cùng SMS queue đó trước một chút. FIFO queue không cho OTP chen lên trước, nên nó phải chờ sau hàng triệu tin khuyến mãi và hết hạn trước khi tới nơi."
+        },
+        {
+          "title": "Tách queue, tách worker",
+          "content": "Tách theo độ ưu tiên: `sms.critical` có **worker pool riêng** không bao giờ đụng tới marketing, còn `sms.marketing` được rate-shape để nằm dưới giới hạn của provider. Chiến dịch không còn làm OTP chậm lại được nữa."
+        },
+        {
+          "title": "Provider bắt đầu lỗi",
+          "content": "Twilio trả về timeout và `5xx`. Đây là lỗi retry được, nên worker backoff với **full jitter** (ngẫu nhiên từ 0 tới `min(cap, base × 2^attempt)`) và đẩy các lần chờ dài sang delay queue thay vì ngủ tại chỗ."
+        },
+        {
+          "title": "Circuit mở, chuyển provider",
+          "content": "Sau nhiều lần lỗi liên tiếp, **circuit breaker** của Twilio mở và traffic SMS chuyển sang provider dự phòng. Với SMS và email thì làm được; với push thì không, nên ở đó phương án dự phòng là một kênh khác."
+        },
+        {
+          "title": "Theo dõi chuyện gì thật sự xảy ra",
+          "content": "\"Sent\" chỉ có nghĩa là provider đã nhận message. Sau đó provider gọi callback báo `delivered` hoặc `undelivered`, và tracking service cập nhật notification log với kết quả thật."
+        },
+        {
+          "title": "Probe thành công, circuit đóng",
+          "content": "Một probe tới Twilio thành công, circuit đóng lại và traffic quay về provider chính. Cả hai provider đều báo về cùng một tracking service, nên log luôn đầy đủ dù message đi đường nào."
+        }
+      ]
     },
     {
       "type": "code_example",

@@ -67,6 +67,234 @@
       "content": "**Durability** — the D in ACID — means that once a transaction is committed, its changes survive any subsequent crash. But data pages live in the buffer pool in RAM, and RAM is volatile. If the machine crashes before dirty pages are written to disk, those changes are lost.\n\nThe solution is the **Write-Ahead Log (WAL)**, also called the **redo log** in MySQL or the **commit log** in Cassandra. The rule is simple: **a dirty data page may not be written to disk until the WAL records describing its changes are on disk** (each page carries the LSN of its latest change, and the engine flushes the WAL up to that LSN first). Pages can be modified freely in RAM; it is the *order of disk writes* that the WAL protocol controls. The WAL is written sequentially — always appending to the end of the current segment file — which is fast on both spinning disks (no head seeks) and SSDs.\n\nWhen a transaction commits, PostgreSQL ensures the WAL records for that transaction are **fsynced** to disk before returning success to the client. Only then is the commit truly durable. The actual data pages may still be dirty in the buffer pool — they will be written to disk later at a checkpoint.\n\n**Crash recovery** procedure:\n1. Find the most recent **checkpoint record** in the WAL. A checkpoint is a point where all dirty pages up to that moment were guaranteed to be on disk.\n2. Starting from the checkpoint LSN, **replay every WAL record forward** (redo phase), applying each change to the data pages. Since WAL records are idempotent (each is tagged with the page LSN it targets), replaying a record that was already written to disk is harmless.\n3. **Undo uncommitted transactions** (InnoDB and other ARIES-style engines) — roll back any transactions that were in progress at crash time by applying their undo records. PostgreSQL has no undo phase: row versions written by unfinished transactions simply stay invisible, because those transactions never recorded a commit.\n\nThe WAL also enables **replication**: a standby server can receive WAL records from the primary and replay them continuously, staying seconds behind the primary (streaming replication). Point-in-time recovery (PITR) archives WAL segments so you can restore a database to any second in its history.\n\n**LSN (Log Sequence Number)** is the unique monotonically increasing identifier for each WAL record. Every page in a PostgreSQL data file stores the LSN of the last WAL record that modified it. During recovery, if a page's LSN is already >= the replayed WAL record's LSN, the record is skipped (it was already flushed before the crash)."
     },
     {
+      "type": "walkthrough",
+      "title": "Write-ahead logging, step by step",
+      "caption": "Blue dots are writes and log records, green dots are replies. Step through one UPDATE: it changes a page in RAM, is logged before commit, survives a crash, and is replayed on restart.",
+      "nodes": [
+        {
+          "id": "client",
+          "label": "Client",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "pool",
+          "label": "Buffer pool",
+          "sub": "RAM",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "wal",
+          "label": "WAL",
+          "sub": "append-only",
+          "kind": "db",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "data",
+          "label": "Data files",
+          "sub": "8 KB pages",
+          "kind": "db",
+          "x": 340,
+          "y": 200
+        },
+        {
+          "id": "standby",
+          "label": "Standby",
+          "sub": "replays WAL",
+          "x": 200,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "An UPDATE lands in RAM",
+          "content": "The engine finds the page that holds the row in the **buffer pool** (reading it from disk on a miss) and changes it in RAM. The page is now **dirty**: RAM holds the new version, the data file on disk still holds the old one.",
+          "show": [
+            "client",
+            "pool",
+            "wal",
+            "data"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "pool",
+              "flow": "forward",
+              "label": "UPDATE"
+            }
+          ],
+          "state": {
+            "pool": "hot"
+          },
+          "tags": {
+            "pool": "page 42 dirty",
+            "data": "old page 42"
+          }
+        },
+        {
+          "title": "Describe the change in the WAL",
+          "content": "The change is also written as a WAL record, appended to the end of the log and stamped with a **LSN**. Appending is sequential, so it is cheap on spinning disks and SSDs alike. The page remembers the LSN of its latest change.",
+          "show": [
+            "client",
+            "pool",
+            "wal",
+            "data"
+          ],
+          "edges": [
+            {
+              "from": "pool",
+              "to": "wal",
+              "flow": "forward",
+              "label": "WAL record"
+            }
+          ],
+          "tags": {
+            "pool": "page LSN 1001",
+            "wal": "LSN 1001",
+            "data": "old page 42"
+          }
+        },
+        {
+          "title": "COMMIT waits for fsync",
+          "content": "On `COMMIT`, PostgreSQL fsyncs the WAL up to the commit record and only then tells the client it succeeded. The data page is still dirty in RAM. That is fine: the log on disk is enough to rebuild it.",
+          "show": [
+            "client",
+            "pool",
+            "wal",
+            "data"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "wal",
+              "flow": "back",
+              "label": "COMMIT ok"
+            }
+          ],
+          "state": {
+            "wal": "hot"
+          },
+          "tags": {
+            "pool": "still dirty",
+            "wal": "fsynced to 1001",
+            "data": "old page 42"
+          }
+        },
+        {
+          "title": "Crash: RAM is gone",
+          "content": "The power fails before the dirty page reaches the data file. The new version of page 42 is lost with the buffer pool, but the committed change is not, because its WAL record was already on disk.",
+          "show": [
+            "client",
+            "pool",
+            "wal",
+            "data"
+          ],
+          "edges": [],
+          "state": {
+            "client": "dim",
+            "pool": "down"
+          },
+          "tags": {
+            "pool": "RAM lost",
+            "wal": "LSN 1001 on disk",
+            "data": "old page 42"
+          }
+        },
+        {
+          "title": "Redo from the last checkpoint",
+          "content": "On restart, recovery finds the latest checkpoint record and replays every WAL record after it, in order. A record is skipped when the page's LSN is already at or past it, so replaying is harmless. PostgreSQL needs no undo phase: rows from unfinished transactions simply stay invisible.",
+          "show": [
+            "client",
+            "pool",
+            "wal",
+            "data"
+          ],
+          "edges": [
+            {
+              "from": "wal",
+              "to": "data",
+              "flow": "forward",
+              "label": "replay"
+            }
+          ],
+          "state": {
+            "client": "dim",
+            "pool": "dim",
+            "data": "hot"
+          },
+          "tags": {
+            "wal": "from checkpoint",
+            "data": "page LSN 1001"
+          }
+        },
+        {
+          "title": "Checkpoints bound the replay",
+          "content": "In normal operation a **checkpoint** flushes all dirty pages at intervals set by `checkpoint_timeout` and `max_wal_size`. The WAL rule still holds: a page is written only after the WAL up to its LSN is on disk. After a checkpoint, a crash only has to replay what came later.",
+          "show": [
+            "client",
+            "pool",
+            "wal",
+            "data"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "pool",
+              "flow": "forward"
+            },
+            {
+              "from": "pool",
+              "to": "data",
+              "flow": "forward",
+              "label": "flush dirty"
+            }
+          ],
+          "tags": {
+            "wal": "checkpoint",
+            "data": "page 42 new"
+          }
+        },
+        {
+          "title": "The same log feeds a standby",
+          "content": "Because the WAL describes every change, a standby server can receive it and replay it continuously, staying seconds behind the primary (streaming replication). Archiving WAL segments also gives you point-in-time recovery.",
+          "show": [
+            "client",
+            "pool",
+            "wal",
+            "data",
+            "standby"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "pool",
+              "flow": "forward"
+            },
+            {
+              "from": "pool",
+              "to": "wal",
+              "flow": "forward"
+            },
+            {
+              "from": "wal",
+              "to": "standby",
+              "flow": "forward",
+              "label": "stream"
+            }
+          ],
+          "state": {
+            "standby": "hot"
+          },
+          "tags": {
+            "standby": "seconds behind"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "Torn Pages: Full-Page Writes and the Doublewrite Buffer",
       "content": "There is a hidden assumption in \"replay the WAL onto the data page\": that the page on disk is intact. But an 8 KB (or 16 KB) database page spans several 4 KB disk sectors, and storage only guarantees atomicity per sector. If power fails mid-write, the page on disk can be **torn** — half new, half old — and a WAL record that says \"change bytes 320–340\" cannot repair a page whose other half is garbage.\n\nEngines solve this two ways:\n\n- **PostgreSQL — full-page writes** (`full_page_writes = on`, the default): the *first* time a page is modified after each checkpoint, the WAL record includes a complete image of the page. Recovery starts from that image, so a torn page is simply overwritten. This is why WAL volume spikes right after a checkpoint, and why very frequent checkpoints inflate WAL size.\n- **MySQL InnoDB — the doublewrite buffer**: before writing dirty pages to their real locations, InnoDB writes them sequentially to a separate doublewrite area and fsyncs it. If a page is torn during the real write, recovery copies the intact version from the doublewrite area.\n\nBoth cost extra I/O, and both can be turned off only when the filesystem or storage guarantees atomic page-sized writes (for example ZFS, or devices with atomic 16 KB writes). Turning them off on ordinary hardware risks silent, unrecoverable corruption."

@@ -52,6 +52,270 @@
       "content": "A **context switch** is the mechanism by which the OS pauses one task and resumes another. It is triggered either by a **timer interrupt** (the time slice expired) or by the running process voluntarily yielding (calling `sleep()`, `wait()`, or blocking on I/O). Here is the step-by-step:\n\n**Step 1 — Save the outgoing task's state**: The kernel saves all CPU registers — including the program counter (where we are in the code), the stack pointer (top of the call stack), and all general-purpose registers — into the outgoing PCB or thread control block.\n\n**Step 2 — Run the scheduler**: The OS scheduler algorithm selects the next task to run from the ready queue. This is a brief piece of kernel code that runs in privileged mode.\n\n**Step 3 — Restore the incoming task's state**: The saved registers are loaded from the incoming task's PCB. The program counter is set to where that task left off. Execution resumes as if it never stopped.\n\n**For process context switches**, two extra steps are required:\n- **Switch the memory map**: The CPU's Memory Management Unit (MMU) is pointed at the new process's page table, so virtual addresses now resolve to the new process's physical RAM.\n- **Invalidate stale TLB entries** (Translation Lookaside Buffer): The TLB is a fast cache of recent virtual-to-physical address translations. After a process switch, those cached mappings belong to the old process and are wrong for the new one. Without tagged entries the kernel must flush the TLB, so the first hundreds of memory accesses after the switch are TLB misses.\n\n**For thread context switches within the same process**, those two extra steps are skipped. The address space is identical, so the page-table pointer stays put and the TLB entries remain valid. Only registers, the stack pointer and the thread-local-storage base change.\n\n**How much does a switch cost?** On a modern Linux x86-64 machine the *direct* cost — entering the kernel, saving and restoring registers (including large SIMD state), running the scheduler — is roughly **1–5 µs**. The *indirect* cost often dominates: the incoming task finds the L1/L2 caches and TLB full of someone else's data and pays for misses for a while afterwards. Same-process thread switches avoid the page-table change and keep the TLB warm, so they are cheaper, but on modern hardware the gap is usually tens of percent, not an order of magnitude. Both are far more expensive than switching between user-space coroutines or goroutines (tens to hundreds of nanoseconds), which never enter the kernel.\n\n**Modern optimisation — PCID (Process-Context Identifiers)**: x86-64 CPUs (since ~2010, used by Linux since 4.14) let the kernel tag TLB entries with a small address-space ID — 12 bits assigned by the kernel, not the PID — and ARM has the equivalent ASID. Entries from several processes can coexist, which eliminates most full TLB flushes on context switches and narrows the gap between process and thread switches."
     },
     {
+      "type": "walkthrough",
+      "title": "A context switch, step by step",
+      "caption": "Blue dots show state or control moving on each step. Follow one CPU core as the kernel pauses Task A, runs Task B, and switches back when B blocks on I/O.",
+      "nodes": [
+        {
+          "id": "a",
+          "label": "Task A",
+          "sub": "PCB",
+          "x": 60,
+          "y": 40
+        },
+        {
+          "id": "b",
+          "label": "Task B",
+          "sub": "PCB",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "cpu",
+          "label": "CPU core",
+          "sub": "registers",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "timer",
+          "label": "Timer",
+          "sub": "APIC",
+          "x": 60,
+          "y": 200
+        },
+        {
+          "id": "kernel",
+          "label": "Scheduler",
+          "sub": "kernel",
+          "x": 200,
+          "y": 200
+        },
+        {
+          "id": "disk",
+          "label": "Disk",
+          "x": 340,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "Task A is running",
+          "content": "The core's registers (program counter, stack pointer, general-purpose registers) hold Task A's state, so A is the one executing. Task B is ready, waiting its turn in the ready queue.",
+          "show": [
+            "a",
+            "b",
+            "cpu",
+            "timer",
+            "kernel"
+          ],
+          "edges": [
+            {
+              "from": "a",
+              "to": "cpu"
+            }
+          ],
+          "state": {
+            "a": "hot",
+            "b": "dim",
+            "timer": "dim",
+            "kernel": "dim"
+          },
+          "tags": {
+            "a": "running",
+            "b": "ready",
+            "cpu": "PC, SP = A"
+          }
+        },
+        {
+          "title": "The timer fires",
+          "content": "A's time slice runs out. The timer interrupt pulls the core into the kernel no matter what A was doing. This is how the OS preempts a task that never yields.",
+          "show": [
+            "a",
+            "b",
+            "cpu",
+            "timer",
+            "kernel"
+          ],
+          "edges": [
+            {
+              "from": "a",
+              "to": "cpu"
+            },
+            {
+              "from": "timer",
+              "to": "cpu",
+              "flow": "forward",
+              "label": "interrupt"
+            }
+          ],
+          "state": {
+            "timer": "hot",
+            "b": "dim",
+            "kernel": "dim"
+          },
+          "tags": {
+            "timer": "slice expired",
+            "b": "ready"
+          }
+        },
+        {
+          "title": "Save A's state",
+          "content": "The kernel saves all of A's registers, including the program counter and stack pointer, into A's process or thread control block. That is everything A needs to resume later at exactly this instruction.",
+          "show": [
+            "a",
+            "b",
+            "cpu",
+            "timer",
+            "kernel"
+          ],
+          "edges": [
+            {
+              "from": "cpu",
+              "to": "a",
+              "flow": "forward",
+              "label": "save regs"
+            }
+          ],
+          "state": {
+            "a": "hot",
+            "b": "dim",
+            "timer": "dim",
+            "kernel": "dim"
+          },
+          "tags": {
+            "a": "regs saved",
+            "b": "ready"
+          }
+        },
+        {
+          "title": "The scheduler picks the next task",
+          "content": "A short piece of kernel code chooses the next task from the ready queue. A goes back into that queue as ready, because it was preempted, not blocked. Here the scheduler picks B.",
+          "show": [
+            "a",
+            "b",
+            "cpu",
+            "timer",
+            "kernel"
+          ],
+          "edges": [
+            {
+              "from": "cpu",
+              "to": "kernel",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "kernel": "hot",
+            "a": "dim",
+            "b": "dim",
+            "timer": "dim"
+          },
+          "tags": {
+            "kernel": "picks B",
+            "a": "ready",
+            "b": "ready"
+          }
+        },
+        {
+          "title": "A different process: switch page tables",
+          "content": "B belongs to another process, so the MMU is pointed at B's page table, and TLB entries for A's addresses become stale (unless PCID/ASID tags keep them apart). A switch between two threads of the same process skips this step entirely.",
+          "show": [
+            "a",
+            "b",
+            "cpu",
+            "timer",
+            "kernel"
+          ],
+          "edges": [
+            {
+              "from": "kernel",
+              "to": "cpu",
+              "flow": "forward",
+              "label": "B's page table"
+            }
+          ],
+          "state": {
+            "cpu": "hot",
+            "a": "dim",
+            "b": "dim",
+            "timer": "dim"
+          },
+          "tags": {
+            "cpu": "TLB stale",
+            "a": "ready",
+            "b": "ready"
+          }
+        },
+        {
+          "title": "Restore B and run it",
+          "content": "B's saved registers are loaded and the program counter jumps back to where B stopped. The direct cost is roughly 1–5 µs. The indirect cost often dominates: B finds the caches and TLB full of A's data and pays for misses for a while.",
+          "show": [
+            "a",
+            "b",
+            "cpu",
+            "timer",
+            "kernel"
+          ],
+          "edges": [
+            {
+              "from": "b",
+              "to": "cpu",
+              "flow": "forward",
+              "label": "restore"
+            }
+          ],
+          "state": {
+            "b": "hot",
+            "a": "dim",
+            "timer": "dim",
+            "kernel": "dim"
+          },
+          "tags": {
+            "b": "running",
+            "a": "ready",
+            "cpu": "PC, SP = B"
+          }
+        },
+        {
+          "title": "B blocks on I/O: a voluntary switch",
+          "content": "B calls `read()` on a file and has to wait for the disk. It moves to **Waiting** and gives up the core without a timer, and the scheduler restores A. When the I/O completes, B becomes ready again and waits for its next turn.",
+          "show": [
+            "a",
+            "b",
+            "cpu",
+            "timer",
+            "kernel",
+            "disk"
+          ],
+          "edges": [
+            {
+              "from": "kernel",
+              "to": "disk",
+              "flow": "forward",
+              "label": "read()"
+            },
+            {
+              "from": "a",
+              "to": "cpu",
+              "flow": "forward",
+              "label": "restore"
+            }
+          ],
+          "state": {
+            "a": "hot",
+            "b": "dim",
+            "timer": "dim"
+          },
+          "tags": {
+            "a": "running",
+            "b": "waiting on I/O",
+            "cpu": "PC, SP = A"
+          }
+        }
+      ]
+    },
+    {
       "type": "code_example",
       "language": "javascript",
       "label": "Example",

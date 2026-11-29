@@ -54,6 +54,245 @@
       "caption": "Backpressure from a slow client to a fast database cursor. Nothing accumulates: the producer is paused while the consumer's buffer is full."
     },
     {
+      "type": "walkthrough",
+      "title": "Backpressure, step by step",
+      "caption": "Blue dots are chunks moving downstream, green dots are signals going back upstream. Step through `await pipeline(cursor, toCsv, res)` serving a CSV export to a slow client.",
+      "nodes": [
+        {
+          "id": "db",
+          "label": "DB cursor",
+          "sub": "Readable",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "csv",
+          "label": "toCsv",
+          "sub": "Transform",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "res",
+          "label": "HTTP response",
+          "sub": "Writable",
+          "x": 340,
+          "y": 120
+        },
+        {
+          "id": "client",
+          "label": "Mobile client",
+          "x": 340,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "pipeline() wires the stages",
+          "content": "Rows flow from the cursor, become CSV lines, and are written to the response. Each stage keeps a small buffer up to its `highWaterMark`: 16 objects for the object-mode cursor, 64 KiB for the byte stream.",
+          "show": [
+            "db",
+            "csv",
+            "res",
+            "client"
+          ],
+          "edges": [
+            {
+              "from": "db",
+              "to": "csv",
+              "flow": "forward"
+            },
+            {
+              "from": "csv",
+              "to": "res",
+              "flow": "forward"
+            },
+            {
+              "from": "res",
+              "to": "client",
+              "flow": "forward"
+            }
+          ],
+          "tags": {
+            "db": "HWM 16 rows",
+            "res": "HWM 64 KiB"
+          }
+        },
+        {
+          "title": "The client falls behind",
+          "content": "The phone is on 3G and reads slowly. The kernel's TCP send buffer fills, so the response cannot flush, and its own buffer climbs to the `highWaterMark`.",
+          "show": [
+            "db",
+            "csv",
+            "res",
+            "client"
+          ],
+          "edges": [
+            {
+              "from": "db",
+              "to": "csv",
+              "flow": "forward"
+            },
+            {
+              "from": "csv",
+              "to": "res",
+              "flow": "forward"
+            },
+            {
+              "from": "res",
+              "to": "client",
+              "dashed": true
+            }
+          ],
+          "state": {
+            "client": "hot",
+            "res": "hot"
+          },
+          "tags": {
+            "client": "reading slowly",
+            "res": "buffer at HWM"
+          }
+        },
+        {
+          "title": "write() returns false",
+          "content": "The next `res.write(chunk)` still accepts the chunk but returns `false`: stop until `'drain'`. `pipeline()` honours that and pauses the transform.",
+          "show": [
+            "db",
+            "csv",
+            "res",
+            "client"
+          ],
+          "edges": [
+            {
+              "from": "db",
+              "to": "csv",
+              "flow": "forward"
+            },
+            {
+              "from": "csv",
+              "to": "res",
+              "flow": "back",
+              "label": "false"
+            },
+            {
+              "from": "res",
+              "to": "client",
+              "dashed": true
+            }
+          ],
+          "state": {
+            "res": "hot"
+          },
+          "tags": {
+            "csv": "paused",
+            "res": "buffer at HWM"
+          }
+        },
+        {
+          "title": "The pause reaches the source",
+          "content": "With the transform full, the pipeline stops pulling from the cursor, so no more rows are read from the database. Memory stays at a few buffers' worth no matter how large the export is.",
+          "show": [
+            "db",
+            "csv",
+            "res",
+            "client"
+          ],
+          "edges": [
+            {
+              "from": "db",
+              "to": "csv",
+              "flow": "back",
+              "label": "pause"
+            },
+            {
+              "from": "csv",
+              "to": "res"
+            },
+            {
+              "from": "res",
+              "to": "client",
+              "dashed": true
+            }
+          ],
+          "state": {
+            "db": "dim",
+            "csv": "dim"
+          },
+          "tags": {
+            "db": "not reading",
+            "csv": "paused"
+          }
+        },
+        {
+          "title": "'drain' restarts the line",
+          "content": "The client catches up, the TCP window opens and the response's buffer empties. It emits `'drain'`, the pipeline resumes the transform and then the cursor, and rows flow again.",
+          "show": [
+            "db",
+            "csv",
+            "res",
+            "client"
+          ],
+          "edges": [
+            {
+              "from": "db",
+              "to": "csv",
+              "flow": "forward"
+            },
+            {
+              "from": "csv",
+              "to": "res",
+              "flow": "forward",
+              "label": "'drain'"
+            },
+            {
+              "from": "res",
+              "to": "client",
+              "flow": "forward"
+            }
+          ],
+          "tags": {
+            "db": "resumed",
+            "res": "buffer empty"
+          }
+        },
+        {
+          "title": "Ignore the red light",
+          "content": "Now replace `pipeline()` with a loop that calls `res.write()` and ignores its return value. Every chunk is still accepted, so the buffer grows without limit while the client crawls: the code below buffers 10,000 KiB where the correct version never holds more than 4 KiB.",
+          "show": [
+            "db",
+            "csv",
+            "res",
+            "client"
+          ],
+          "edges": [
+            {
+              "from": "db",
+              "to": "csv",
+              "flow": "forward"
+            },
+            {
+              "from": "csv",
+              "to": "res",
+              "flow": "forward"
+            },
+            {
+              "from": "res",
+              "to": "client",
+              "dashed": true
+            }
+          ],
+          "state": {
+            "res": "down",
+            "client": "hot"
+          },
+          "tags": {
+            "res": "10000 KiB buffered",
+            "client": "reading slowly"
+          }
+        }
+      ]
+    },
+    {
       "type": "code_example",
       "language": "javascript",
       "label": "Example",

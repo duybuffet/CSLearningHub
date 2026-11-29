@@ -1,5 +1,5 @@
 {
-  "sourceHash": "75f5b68944d9",
+  "sourceHash": "77126f06661d",
   "title": "Caching và search store",
   "tagline": "Redis cho tốc độ dưới một mili giây, eviction policy để kiểm soát bộ nhớ, và inverted index cho full-text search ở quy mô lớn.",
   "sections": [
@@ -62,6 +62,41 @@
       "type": "explanation",
       "title": "Cache stampede và cách phòng tránh",
       "content": "Một trong những kiểu sự cố nguy hiểm nhất trong caching là **cache stampede** (còn gọi là 'thundering herd'). Kịch bản thế này: một key phổ biến — ví dụ danh sách sản phẩm ở trang chủ của một trang thương mại điện tử — hết hạn trong Redis. Trong khoảng thời gian từ lúc hết hạn tới lần nạp lại thành công đầu tiên, hàng trăm hay hàng nghìn request đồng thời đều thấy cache trống và cùng lúc lao vào query database. Database, vốn bình thường chỉ xử lý khoảng 10 query mỗi giây từ các lần Redis miss, đột nhiên hứng 500 query trong cùng một giây. Nó có thể crash hoặc xuống cấp nghiêm trọng, gây ra sự cố dây chuyền.\n\nNguyên nhân gốc là **thundering herd**: nhiều tác nhân cùng thức dậy một lúc để làm cùng một việc tốn kém. Có một số chiến lược giảm thiểu:\n\n**Mutex locking**: khi một request thấy cache trống, nó cố lấy một distributed lock trên Redis (qua `SET NX EX`). Chỉ request lấy được lock mới fetch từ database và nạp lại cache. Các request khác hoặc chờ một chút rồi retry (spinning), hoặc trả về giá trị cũ nếu có. Cách này loại bỏ việc fetch database song song nhưng khiến những request không giữ lock phải chờ một chút.\n\n**Probabilistic early expiration (PER)**: thay vì một mốc hết hạn cứng, mỗi request đọc một key gần hết hạn sẽ tự quyết định — với một xác suất nào đó — làm mới nó sớm. Công thức thường dựa trên TTL còn lại và một lần rút ngẫu nhiên. Khi TTL tiến về 0, xác suất làm mới sớm tăng lên. Kết quả là cache được làm mới trước khi hết hạn, rải đều qua nhiều request, không có khoảng hở cho stampede. Kỹ thuật này (thường gọi là *XFetch*) được Vattani, Chierichetti và Lowenstein phân tích năm 2015. Hệ thống memcache của Facebook giải quyết cùng vấn đề theo cách khác, bằng **lease**: khi miss, memcache phát một lease token cho một client, còn các client khác được bảo chờ một chút rồi retry.\n\n**Background refresh**: ứng dụng trả ngay giá trị cũ và kích hoạt bất đồng bộ một background job để làm mới cache. Người dùng không bao giờ gặp request chậm; họ có thể thấy dữ liệu hơi cũ trong một chu kỳ request. Cách này hợp với dữ liệu chấp nhận được việc cũ trong chốc lát (dashboard, analytics).\n\n**Request coalescing và TTL jitter**: trong một tiến trình, gộp các lần miss đồng thời cho cùng một key thành một lời gọi database duy nhất đang chạy (`singleflight` của Go, một promise dùng chung trong Node.js). Giữa các key, thêm jitter ngẫu nhiên vào TTL (ví dụ 300 s ± 10%) để hàng nghìn key được ghi cùng lúc — sau một lần deploy hay flush cache — không cùng hết hạn trong một giây.\n\n**Serve stale on miss**: cache dữ liệu vô thời hạn (không TTL) nhưng lưu thời điểm hết hạn dự định bên trong giá trị. Khi một request đọc key đã quá hạn logic, trả ngay giá trị cũ và kích hoạt làm mới bất đồng bộ. Request đầu tiên sau khi hết hạn vẫn nhanh (dữ liệu cũ), các request sau nhận dữ liệu mới khi lần fetch nền hoàn tất."
+    },
+    {
+      "type": "walkthrough",
+      "title": "Cache-aside qua từng bước",
+      "caption": "Chấm xanh dương là request, chấm xanh lá là response. Bấm qua từng bước để xem một lần cache miss, một lần hit, một lần ghi kèm invalidation, một cơn stampede khi hot key hết hạn, và chuyện gì xảy ra khi chính Redis sập.",
+      "steps": [
+        {
+          "title": "Lần đọc đầu: cache miss",
+          "content": "App hỏi Redis trước bằng `GET user:1001` và không nhận được gì. Trong cache-aside, ứng dụng là bên điều phối, nên nó tự đi xuống database và chạy query."
+        },
+        {
+          "title": "Nạp cache kèm TTL",
+          "content": "Trước khi trả lời, app lưu dòng đó lại: `SET user:1001 '{...}' EX 300`. TTL là lưới an toàn: kể cả khi không ai invalidate, bản sao này cũng chỉ cũ tối đa 300 giây."
+        },
+        {
+          "title": "Các lần đọc sau đều hit",
+          "content": "Trong 300 giây tiếp theo, mọi request cho user này đều được trả từ bộ nhớ Redis. Database không hề thấy chúng, và đó chính là mục đích."
+        },
+        {
+          "title": "Lệnh ghi xóa key",
+          "content": "Khi user đổi profile, app cập nhật database rồi xóa cache key. Lần đọc kế tiếp sẽ miss và nạp lại dòng mới. Giữa hai bước đó có một khoảng ngắn Redis vẫn còn giữ giá trị cũ."
+        },
+        {
+          "title": "Hot key hết hạn: stampede",
+          "content": "Giờ xét danh sách sản phẩm trên trang chủ, được hàng nghìn người đọc. Đúng lúc key hết hạn, mọi request đồng thời cùng miss và cùng query database. Database vốn chỉ nhận khoảng 10 query mỗi giây từ các lần miss bỗng phải nhận 500 query trong cùng một giây."
+        },
+        {
+          "title": "Mutex: chỉ một request nạp lại",
+          "content": "Request đầu tiên bị miss lấy lock bằng `SET NX EX`. Chỉ nó query database và nạp lại key; các request khác chờ một chút rồi thử lại, hoặc nhận giá trị cũ nếu còn giữ. TTL có jitter và refresh sớm giúp các key không hết hạn cùng lúc ngay từ đầu."
+        },
+        {
+          "title": "Nếu Redis sập",
+          "content": "Cache-aside chịu lỗi tốt: khi không gọi được Redis, app quay về đọc database cho mọi request. Mọi thứ vẫn chạy, chỉ chậm hơn, miễn là database gánh nổi toàn bộ tải."
+        }
+      ]
     },
     {
       "type": "explanation",

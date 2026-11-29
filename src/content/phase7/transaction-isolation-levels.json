@@ -76,6 +76,276 @@
       "content": "Write-skew is perhaps the most counter-intuitive concurrency anomaly, and it is the primary reason Serializable exists beyond Repeatable Read.\n\n**Definition**: Two transactions each read some shared data, then each writes a *different* row based on what it read — a write that would be invalid if it could see the other's write. Because their **write sets do not overlap**, snapshot isolation (which only detects write-write conflicts) lets both commit, yet the combined outcome violates an application invariant.\n\n**Classic example — doctor on-call system**: A hospital requires that at least one doctor is always on call. Two doctors, Alice and Bob, both check the on-call list. Both see two people on call (themselves and each other). Both decide it is safe to mark themselves off-call. Each commits successfully. The result: zero doctors on call — a violated invariant.\n\nUnder Repeatable Read (MVCC snapshot isolation), this anomaly is possible because:\n- Alice reads the on-call count: sees 2. Writes: marks herself off-call.\n- Bob reads the on-call count: sees 2 (his snapshot was taken before Alice committed). Writes: marks himself off-call.\n- Both commits succeed. Neither transaction wrote a row the other *wrote* (Alice updated her row, Bob updated his), so there is no write-write conflict. Each did write a row the other had *read* — that read/write dependency is exactly what Serializable tracks.\n\nSerializable (SSI) prevents this by tracking **read/write anti-dependencies**. Alice must come before Bob (Bob's write changed something Alice read) *and* Bob must come before Alice (for the same reason in reverse) — no serial order can produce this result, so one transaction is aborted.\n\n**Other write-skew scenarios**: booking systems where each booking is a new row (two users both see the room free for 3–5 pm, both insert overlapping bookings), uniqueness checks done in application code (both verify a username is free, both insert), and spending limits checked against a sum of rows (two withdrawals each see enough headroom).\n\n**Fixes without Serializable**: lock the rows the decision depends on (`SELECT … FOR UPDATE`) — this only works when those rows already exist; for \"check that nothing exists, then insert\" there is nothing to lock, so use a **constraint** instead (`UNIQUE`, or an `EXCLUDE USING gist` constraint for overlapping time ranges) or **materialize the conflict** by creating a row to lock (for example one row per room per time slot)."
     },
     {
+      "type": "walkthrough",
+      "title": "Write skew, step by step",
+      "caption": "Green dots are rows read back into a transaction, blue dots are writes. Step through the on-call example: two transactions read the same rows, write different ones, and break a rule neither broke alone.",
+      "nodes": [
+        {
+          "id": "t1",
+          "label": "T1 Alice",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "t2",
+          "label": "T2 Bob",
+          "x": 340,
+          "y": 120
+        },
+        {
+          "id": "ra",
+          "label": "Alice's row",
+          "sub": "doctors",
+          "kind": "db",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "rb",
+          "label": "Bob's row",
+          "sub": "doctors",
+          "kind": "db",
+          "x": 200,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "The rule: someone is on call",
+          "content": "The hospital requires at least one doctor on call. Right now both Alice and Bob are. Each of them opens a transaction to ask for the night off, at the same moment, under **Repeatable Read**.",
+          "show": [
+            "t1",
+            "t2",
+            "ra",
+            "rb"
+          ],
+          "edges": [],
+          "tags": {
+            "ra": "on_call = true",
+            "rb": "on_call = true"
+          }
+        },
+        {
+          "title": "Both read the on-call list",
+          "content": "Each transaction counts the doctors on call from its own snapshot. Both see 2, so both conclude it is safe for one person to leave.",
+          "show": [
+            "t1",
+            "t2",
+            "ra",
+            "rb"
+          ],
+          "edges": [
+            {
+              "from": "t1",
+              "to": "ra",
+              "flow": "back"
+            },
+            {
+              "from": "t1",
+              "to": "rb",
+              "flow": "back"
+            },
+            {
+              "from": "t2",
+              "to": "ra",
+              "flow": "back"
+            },
+            {
+              "from": "t2",
+              "to": "rb",
+              "flow": "back"
+            }
+          ],
+          "tags": {
+            "t1": "sees 2 on call",
+            "t2": "sees 2 on call"
+          }
+        },
+        {
+          "title": "Alice writes her own row",
+          "content": "T1 marks Alice off call. It touches only Alice's row, and the change is not yet committed.",
+          "show": [
+            "t1",
+            "t2",
+            "ra",
+            "rb"
+          ],
+          "edges": [
+            {
+              "from": "t1",
+              "to": "ra",
+              "flow": "forward",
+              "label": "UPDATE"
+            }
+          ],
+          "state": {
+            "ra": "hot"
+          },
+          "tags": {
+            "ra": "off (uncommitted)",
+            "rb": "on_call = true"
+          }
+        },
+        {
+          "title": "Bob writes a different row",
+          "content": "T2 marks Bob off call. Its snapshot was taken before Alice committed, so it still believes two doctors are on call. The two **write sets do not overlap**: no row was written by both.",
+          "show": [
+            "t1",
+            "t2",
+            "ra",
+            "rb"
+          ],
+          "edges": [
+            {
+              "from": "t2",
+              "to": "rb",
+              "flow": "forward",
+              "label": "UPDATE"
+            }
+          ],
+          "state": {
+            "rb": "hot"
+          },
+          "tags": {
+            "ra": "off (uncommitted)",
+            "rb": "off (uncommitted)",
+            "t2": "still sees 2"
+          }
+        },
+        {
+          "title": "Both commit: zero on call",
+          "content": "Snapshot isolation only checks for write-write conflicts, and there are none, so both commits succeed. The combined result is zero doctors on call, a state neither transaction would have allowed alone.",
+          "show": [
+            "t1",
+            "t2",
+            "ra",
+            "rb"
+          ],
+          "edges": [],
+          "state": {
+            "ra": "down",
+            "rb": "down"
+          },
+          "tags": {
+            "t1": "COMMIT ok",
+            "t2": "COMMIT ok",
+            "ra": "on_call = false",
+            "rb": "on_call = false"
+          }
+        },
+        {
+          "title": "Serializable tracks who read what",
+          "content": "Under **Serializable**, PostgreSQL also records reads. T1 read Bob's row, which T2 wrote; T2 read Alice's row, which T1 wrote. So each must come before the other, and no serial order explains both results.",
+          "show": [
+            "t1",
+            "t2",
+            "ra",
+            "rb"
+          ],
+          "edges": [
+            {
+              "from": "t1",
+              "to": "rb",
+              "dashed": true,
+              "label": "rw"
+            },
+            {
+              "from": "t2",
+              "to": "ra",
+              "dashed": true,
+              "label": "rw"
+            },
+            {
+              "from": "t1",
+              "to": "ra"
+            },
+            {
+              "from": "t2",
+              "to": "rb"
+            }
+          ],
+          "state": {
+            "t1": "hot",
+            "t2": "hot"
+          },
+          "tags": {
+            "t1": "read Bob's row",
+            "t2": "read Alice's row"
+          }
+        },
+        {
+          "title": "SSI aborts one, the retry sees the truth",
+          "content": "SSI aborts one transaction with SQLSTATE `40001`. Alice's commit stands. When Bob's transaction retries, its new snapshot shows Alice already off call, so only one doctor is left and the request is refused.",
+          "show": [
+            "t1",
+            "t2",
+            "ra",
+            "rb"
+          ],
+          "edges": [
+            {
+              "from": "t2",
+              "to": "rb",
+              "flow": "back",
+              "label": "retry"
+            }
+          ],
+          "state": {
+            "t2": "down"
+          },
+          "tags": {
+            "t1": "COMMIT ok",
+            "t2": "40001 abort",
+            "ra": "on_call = false",
+            "rb": "on_call = true"
+          }
+        },
+        {
+          "title": "Without Serializable: lock what you read",
+          "content": "At Repeatable Read you can close the gap yourself: read the on-call rows with `SELECT … FOR UPDATE`. Bob's transaction now waits for Alice's to finish instead of acting on a stale snapshot. When the decision is \"nothing exists yet, insert\", there is no row to lock, so use a constraint instead.",
+          "show": [
+            "t1",
+            "t2",
+            "ra",
+            "rb"
+          ],
+          "edges": [
+            {
+              "from": "t1",
+              "to": "ra",
+              "flow": "back",
+              "label": "FOR UPDATE"
+            },
+            {
+              "from": "t1",
+              "to": "rb",
+              "flow": "back",
+              "label": "FOR UPDATE"
+            },
+            {
+              "from": "t2",
+              "to": "ra",
+              "dashed": true
+            },
+            {
+              "from": "t2",
+              "to": "rb",
+              "dashed": true
+            }
+          ],
+          "state": {
+            "t1": "hot",
+            "t2": "dim"
+          },
+          "tags": {
+            "ra": "locked",
+            "rb": "locked",
+            "t2": "waits"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "Serializable Snapshot Isolation: How PostgreSQL Detects Cycles",
       "content": "PostgreSQL's SSI implementation (by Kevin Grittner and Dan R. K. Ports, shipped in PostgreSQL 9.1 in 2011 and described in their 2012 VLDB paper) reasons about three types of dependencies between concurrent serializable transactions:\n\n**rw-anti-dependency** (the critical one): Transaction T1 reads a version of a row, then T2 writes a new version of that same row. In a serial execution, either T1 ran first (before T2 wrote), or T1 ran after (and should have seen T2's write). An rw-anti-dependency means we are in the first scenario — T1 read data that T2 is about to supersede.\n\n**ww-dependency**: T2 updates a row that T1 also updated. One of them 'wins'; both cannot be serialized in an order where neither overwrites the other.\n\n**wr-dependency**: T1 reads data that T2 wrote. T2 must come first in any serial order.\n\nA **cycle** in this dependency graph means no valid serial ordering exists. Tracking full cycles is expensive, so PostgreSQL uses the Cahill–Fekete shortcut: every non-serializable execution under snapshot isolation contains a **\"dangerous structure\"** — two consecutive rw-anti-dependencies T1 → T2 → T3 (T1 and T3 may be the same transaction). When PostgreSQL sees one, it aborts a not-yet-committed participant, chosen so that an immediate retry will not hit the same conflict. The check is conservative: it can abort transactions that would actually have been serializable (**false positives**), but it never lets a real anomaly through.\n\n**Application responsibility**: Because serialization failures are expected and not bugs, applications using Serializable isolation must implement retry logic. The typical pattern is a loop: begin, execute business logic, attempt commit, catch `SQLSTATE 40001`, and repeat. Exponential backoff helps if contention is high. Most ORMs and connection pool libraries support retry hooks for exactly this purpose.\n\n**Performance implications**: SSI has overhead because the database tracks additional metadata (SIREAD locks — special locks on the data ranges read, not real locks that block writers). This metadata grows with the number of concurrent serializable transactions and with the volume of data they read. SIREAD locks are kept per row, but are promoted to page or whole-table granularity when there are many of them (and a sequential scan locks the whole table), which raises the false-positive abort rate. For short transactions that read through indexes, the overhead versus Repeatable Read is usually modest; for long transactions scanning large data sets, both the tracking cost and the abort rate can be significant. Declaring read-only work `READ ONLY` (and `DEFERRABLE` for long reports) lets PostgreSQL skip much of it."

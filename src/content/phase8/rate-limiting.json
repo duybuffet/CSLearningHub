@@ -27,6 +27,292 @@
       "content": "**Token bucket** is the algorithm behind many major API rate limiters — AWS API Gateway and Stripe document it explicitly, and gateways such as Envoy use it for local rate limiting. (Not everyone does: GitHub's REST API uses an hourly quota that resets, and Cloudflare's rate limiting counts requests in sliding windows.) Understanding it deeply is the single most important thing in this chapter.\n\n**The model:** A bucket holds up to `capacity` tokens. Tokens are added at a constant `refill rate` (tokens per second or per minute). Each incoming request consumes one token. If the bucket has tokens, the request is allowed and a token is removed. If the bucket is empty, the request is rejected immediately (or, in some implementations, queued).\n\n**Why it allows bursts:** If a client is idle for 10 seconds and the refill rate is 5 tokens/second, the bucket accumulates 50 tokens (capped at `capacity`). When the client suddenly fires 40 requests, all 40 are granted instantly — the accumulated tokens cover the burst. After the burst the bucket drains, and the client is limited to 5 req/sec going forward. This burst absorption is exactly what legitimate clients need: a mobile app that opens and immediately loads several screens in parallel should not be throttled.\n\n**Long-term average enforcement:** The sustainable rate is always ≤ the refill rate. You cannot sustain more than `refillRate` requests per second over any long period because that is the only source of new tokens.\n\n**Key parameters:** `capacity` (max burst size) and `refillRate` (sustained req/sec). For a public REST API you might choose `capacity=60, refillRate=10/sec` — clients can burst 60 requests instantly after a quiet period, but can only sustain 10 req/sec long-term.\n\n**Implementation gotcha:** You do not need a background timer to refill tokens. Instead, record `(tokenCount, lastRefillTime)` in Redis. On each request, compute `elapsed = now - lastRefillTime`, calculate `tokensToAdd = elapsed × refillRate`, clamp `tokenCount = min(tokenCount + tokensToAdd, capacity)`, then consume one token. This lazy-refill approach is exact and requires no background process."
     },
     {
+      "type": "walkthrough",
+      "title": "Token bucket, step by step",
+      "caption": "Blue dots are requests, green dots are responses. Step through a token bucket filling and draining, then see why the count has to live in a shared store.",
+      "nodes": [
+        {
+          "id": "client",
+          "label": "Client",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "limiter",
+          "label": "Rate limiter",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "api",
+          "label": "API server",
+          "x": 340,
+          "y": 120
+        },
+        {
+          "id": "s1",
+          "label": "Server 1",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "s2",
+          "label": "Server 2",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "s3",
+          "label": "Server 3",
+          "x": 200,
+          "y": 200
+        },
+        {
+          "id": "redis",
+          "label": "Redis",
+          "x": 340,
+          "y": 120
+        }
+      ],
+      "steps": [
+        {
+          "title": "A bucket of 60 tokens",
+          "content": "Each client gets a bucket with `capacity=60` that refills at 10 tokens per second. Every request takes one token; while tokens remain, requests pass through to the API.",
+          "show": [
+            "client",
+            "limiter",
+            "api"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "limiter",
+              "flow": "forward"
+            },
+            {
+              "from": "limiter",
+              "to": "api",
+              "flow": "forward"
+            }
+          ],
+          "tags": {
+            "limiter": "tokens 60/60"
+          }
+        },
+        {
+          "title": "A burst is absorbed",
+          "content": "The app opens and fires 40 requests at once. All 40 are allowed instantly, because the tokens saved up while the client was idle cover the burst. That is exactly what legitimate clients need.",
+          "show": [
+            "client",
+            "limiter",
+            "api"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "limiter",
+              "flow": "both"
+            },
+            {
+              "from": "limiter",
+              "to": "api",
+              "flow": "both"
+            }
+          ],
+          "state": {
+            "api": "hot"
+          },
+          "tags": {
+            "client": "40 requests",
+            "limiter": "tokens 20/60"
+          }
+        },
+        {
+          "title": "Empty bucket: 429",
+          "content": "The client keeps going and the bucket runs dry. Further requests are rejected immediately with **429 Too Many Requests** and never reach the API. A `Retry-After` header (with a little jitter) tells clients to back off instead of retrying in a storm.",
+          "show": [
+            "client",
+            "limiter",
+            "api"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "limiter",
+              "flow": "both",
+              "label": "429"
+            },
+            {
+              "from": "limiter",
+              "to": "api"
+            }
+          ],
+          "state": {
+            "limiter": "hot",
+            "api": "dim"
+          },
+          "tags": {
+            "limiter": "tokens 0/60"
+          }
+        },
+        {
+          "title": "Refill without a timer",
+          "content": "No background job refills the bucket. The limiter stores `(tokenCount, lastRefillTime)` and on each request adds `elapsed × refillRate`, capped at capacity. Over any long period the client sustains at most 10 requests per second.",
+          "show": [
+            "client",
+            "limiter",
+            "api"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "limiter",
+              "flow": "forward"
+            },
+            {
+              "from": "limiter",
+              "to": "api",
+              "flow": "forward"
+            }
+          ],
+          "tags": {
+            "limiter": "+10 tokens / s"
+          }
+        },
+        {
+          "title": "Local counters leak",
+          "content": "Now run 10 API servers, each counting in its own memory with a 100 req/min limit. The load balancer spreads the client's traffic, so every server thinks the client is within limits, while it actually makes 1,000 requests a minute: ten times the intended limit. Three of the ten are drawn here.",
+          "show": [
+            "client",
+            "s1",
+            "s2",
+            "s3"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "s1",
+              "flow": "forward"
+            },
+            {
+              "from": "client",
+              "to": "s2",
+              "flow": "forward"
+            },
+            {
+              "from": "client",
+              "to": "s3",
+              "flow": "forward"
+            }
+          ],
+          "tags": {
+            "client": "1,000 req/min",
+            "s1": "local 100/min",
+            "s2": "local 100/min",
+            "s3": "local 100/min"
+          }
+        },
+        {
+          "title": "One shared counter in Redis",
+          "content": "The fix is a shared store. Every server checks and updates the same key in **Redis** with an atomic Lua script (`EVAL`), which costs about 0.1–0.5 ms on the same network. The limit is now global, whichever server a request lands on.",
+          "show": [
+            "client",
+            "s1",
+            "s2",
+            "s3",
+            "redis"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "s1",
+              "flow": "forward"
+            },
+            {
+              "from": "client",
+              "to": "s2",
+              "flow": "forward"
+            },
+            {
+              "from": "client",
+              "to": "s3",
+              "flow": "forward"
+            },
+            {
+              "from": "s1",
+              "to": "redis",
+              "flow": "both"
+            },
+            {
+              "from": "s2",
+              "to": "redis",
+              "flow": "both"
+            },
+            {
+              "from": "s3",
+              "to": "redis",
+              "flow": "both"
+            }
+          ],
+          "state": {
+            "redis": "hot"
+          },
+          "tags": {
+            "redis": "user:42 100/min"
+          }
+        },
+        {
+          "title": "When Redis is down",
+          "content": "Redis can fail too, so decide in advance. Most systems **fail open**, allowing traffic and alerting loudly, because blocking every user during a hiccup is worse. The alternatives are failing closed, or falling back to a local limit of `globalLimit / serverCount`.",
+          "show": [
+            "client",
+            "s1",
+            "s2",
+            "s3",
+            "redis"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "s1",
+              "flow": "both"
+            },
+            {
+              "from": "client",
+              "to": "s2",
+              "flow": "both"
+            },
+            {
+              "from": "client",
+              "to": "s3",
+              "flow": "both"
+            },
+            {
+              "from": "s1",
+              "to": "redis",
+              "dashed": true
+            },
+            {
+              "from": "s2",
+              "to": "redis",
+              "dashed": true
+            },
+            {
+              "from": "s3",
+              "to": "redis",
+              "dashed": true
+            }
+          ],
+          "state": {
+            "redis": "down"
+          },
+          "tags": {
+            "s2": "fail open + alert"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "Algorithm 2: Leaky Bucket — Smoothing Spiky Traffic",
       "content": "**Leaky bucket** processes requests at a strictly constant output rate regardless of input bursts. Incoming requests join a FIFO queue. The queue drains at a fixed rate — one request processed every `1/rate` seconds. If the queue is full, new arrivals are dropped.\n\n**Contrast with token bucket:** Token bucket limits the *input* rate with burst allowance. Leaky bucket controls the *output* rate with a perfectly uniform rhythm. From the downstream service's perspective, leaky bucket guarantees it will never see more than `rate` requests per second, no matter what the client does. Token bucket provides a weaker guarantee — bursts up to `capacity` can arrive instantaneously.\n\n**When to use leaky bucket:** Any downstream service that is extremely sensitive to burst load is a good candidate. Payment processors, email delivery services, and third-party APIs that charge per call all benefit from smoothed traffic. A video encoding pipeline that queues jobs benefits more from leaky bucket (steady job arrival) than token bucket (sudden 50-job burst when a user uploads a batch).\n\n**Two flavours — know the difference:** *Leaky bucket as a queue* (above) really delays requests, e.g. a Redis list per client drained by a worker at the fixed rate. *Leaky bucket as a meter* does not queue at all: it tracks a single \"theoretical arrival time\" (TAT) per client and rejects a request that arrives too early. That is the **Generic Cell Rate Algorithm (GCRA)** from ATM networking: on each request, `tat = max(tat, now)`; if `tat - now > burstTolerance` reject, otherwise allow and set `tat += 1/rate`. GCRA stores one timestamp per client and is mathematically equivalent to a token bucket — it is what the `redis-cell` module and several gateways implement. NGINX's `limit_req` is a leaky bucket too: excess requests are delayed up to `burst`, or rejected immediately with `nodelay`.\n\n**Limitation:** Leaky bucket adds **latency** — requests wait in the queue instead of being immediately rejected. For interactive APIs where clients expect low latency, the constant processing delay is worse user experience than an occasional fast 429."

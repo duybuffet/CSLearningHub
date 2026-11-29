@@ -1,5 +1,5 @@
 {
-  "sourceHash": "1bdfb6576d88",
+  "sourceHash": "d53ed93864cb",
   "title": "Thiết kế: Lưu trữ & đồng bộ file (File Storage & Sync)",
   "tagline": "Thiết kế Dropbox hay Google Drive từ đầu đến cuối: chunking và dedup, metadata tách khỏi blob storage, upload resumable, giao thức sync bằng journal và cursor, xử lý conflict, version và chia sẻ.",
   "sections": [
@@ -39,6 +39,41 @@
       "type": "explanation",
       "title": "Bước 5 — Đi qua high-level design",
       "content": "**Đường upload.** File watcher của client phát hiện thay đổi, chờ một chút cho việc ghi file xong hẳn (editor thường ghi một file nhiều lần), cắt file thành block và hash từng block. Nó gọi `POST /uploads` với danh sách hash. Metadata service kiểm tra block index và chỉ trả presigned PUT URL cho các block còn thiếu. Client upload chúng song song thẳng lên object store, rồi gọi `commit` với parent revision mà nó bắt đầu sửa.\n\n**Commit.** Trong một transaction trên shard của namespace: compare-and-set revision, xác minh mọi block được tham chiếu đều tồn tại, tăng journal counter của namespace, append một dòng journal, cập nhật dòng `files`. Commit là thời điểm **duy nhất** version mới trở nên thấy được, nên một upload dở dang không bao giờ bị nhìn thấy.\n\n**Fan-out.** Dòng journal mới được publish (từ change stream của database hoặc một transactional outbox) lên event bus. Notification service tra xem thiết bị nào đang subscribe namespace đó và đánh thức long poll của chúng. Mỗi thiết bị được đánh thức gọi `GET /delta` với cursor của nó, nhận các entry mới, chỉ tải các block nó còn thiếu và dựng lại file ở local.\n\n**Việc phụ bất đồng bộ** — thumbnail, quét virus, index cho search, và garbage collection các block không còn được tham chiếu — bám vào cùng event stream đó và không bao giờ chặn một commit."
+    },
+    {
+      "type": "walkthrough",
+      "title": "Một lần sửa được sync, từng bước",
+      "caption": "Chấm xanh dương là request và upload, chấm xanh lá là response. Theo một lần sửa file từ laptop tới điện thoại, rồi tới một conflict.",
+      "steps": [
+        {
+          "title": "Sửa, chia block, hash",
+          "content": "Watcher trên laptop thấy file thay đổi, đợi việc ghi ổn định, chia file thành các block và hash từng block. Nó chỉ gửi danh sách hash trong `POST /uploads`; service hỏi block index xem hash nào chưa có."
+        },
+        {
+          "title": "Chỉ upload phần còn thiếu",
+          "content": "Ba block đã có sẵn, nên service trả về một presigned PUT URL. Laptop upload block đó **thẳng lên object store**; dữ liệu không bao giờ đi qua app server."
+        },
+        {
+          "title": "Commit làm nó hiện ra",
+          "content": "Laptop commit kèm parent revision mà nó bắt đầu sửa. Trong một transaction, shard compare-and-set revision, kiểm tra mọi block đều tồn tại và append một dòng journal. Chỉ tới lúc này rev 8 mới tồn tại."
+        },
+        {
+          "title": "Bấm chuông cửa",
+          "content": "Dòng journal được publish tới notification service, service này đánh thức long poll của các thiết bị đã subscribe namespace này. Thông điệp chỉ nói \"namespace đã thay đổi\"; nó không mang dữ liệu file."
+        },
+        {
+          "title": "Kéo delta bằng cursor",
+          "content": "Điện thoại gọi `GET /delta` kèm cursor, nhận các entry sau cursor đó, chỉ tải block nó còn thiếu và dựng lại file. Nó apply entry **rồi mới** lưu cursor mới, nên nếu crash thì chỉ replay một entry idempotent."
+        },
+        {
+          "title": "Hai lần sửa offline",
+          "content": "Giờ cả hai thiết bị cùng sửa một file từ rev 8; laptop đang offline. Điện thoại commit trước với parent 8 và thắng: file lên rev 9."
+        },
+        {
+          "title": "Commit muộn nhận 409",
+          "content": "Laptop kết nối lại và commit với parent 8, nhưng server đang ở rev 9, nên CAS thất bại với `409`. Thay vì last-writer-wins, client lưu bản của mình thành một **conflicted copy** và apply rev 9: không ai mất công sức."
+        }
+      ]
     },
     {
       "type": "explanation",

@@ -1,5 +1,5 @@
 {
-  "sourceHash": "3152298848b5",
+  "sourceHash": "889ccbdb8c67",
   "title": "Rate Limiting",
   "tagline": "Bảo vệ hệ thống khỏi quá tải và lạm dụng bằng cách kiểm soát tốc độ client gửi request — \"cảnh sát giao thông\" của hệ thống phân tán.",
   "sections": [
@@ -20,6 +20,41 @@
       "type": "explanation",
       "title": "Thuật toán 1: Token Bucket — chuẩn mực của ngành",
       "content": "**Token bucket** là thuật toán đứng sau nhiều rate limiter API lớn — AWS API Gateway và Stripe ghi rõ trong tài liệu, còn các gateway như Envoy dùng nó cho local rate limiting. (Không phải ai cũng vậy: REST API của GitHub dùng quota theo giờ có reset, còn rate limiting của Cloudflare đếm request theo sliding window.) Hiểu thật sâu thuật toán này là điều quan trọng nhất trong chương.\n\n**Mô hình:** Một bucket chứa tối đa `capacity` token. Token được thêm vào với `refill rate` không đổi (token mỗi giây hoặc mỗi phút). Mỗi request đến tiêu một token. Nếu bucket còn token, request được cho qua và một token bị lấy đi. Nếu bucket rỗng, request bị từ chối ngay (hoặc, ở một số cài đặt, được đưa vào queue).\n\n**Vì sao nó cho phép burst:** Nếu một client ngồi yên 10 giây và refill rate là 5 token/giây, bucket tích được 50 token (bị chặn trần ở `capacity`). Khi client bất ngờ bắn 40 request, cả 40 đều được duyệt ngay — số token tích lũy đã đủ phủ burst. Sau burst, bucket cạn và từ đó client bị giới hạn ở 5 req/giây. Khả năng hấp thụ burst này chính là thứ client hợp lệ cần: một mobile app vừa mở lên đã tải song song vài màn hình thì không nên bị throttle.\n\n**Áp đặt trung bình dài hạn:** Tốc độ duy trì được luôn ≤ refill rate. Bạn không thể duy trì nhiều hơn `refillRate` request mỗi giây trong một khoảng dài, vì đó là nguồn token mới duy nhất.\n\n**Tham số chính:** `capacity` (kích thước burst tối đa) và `refillRate` (req/giây duy trì). Với một REST API public, bạn có thể chọn `capacity=60, refillRate=10/sec` — client có thể burst 60 request ngay sau một khoảng yên lặng, nhưng về lâu dài chỉ duy trì được 10 req/giây.\n\n**Bẫy khi cài đặt:** Bạn không cần timer chạy nền để bù token. Thay vào đó, lưu `(tokenCount, lastRefillTime)` trong Redis. Ở mỗi request, tính `elapsed = now - lastRefillTime`, tính `tokensToAdd = elapsed × refillRate`, kẹp lại `tokenCount = min(tokenCount + tokensToAdd, capacity)`, rồi tiêu một token. Cách lazy refill (bù token lười, chỉ tính khi có request) này chính xác và không cần process chạy nền."
+    },
+    {
+      "type": "walkthrough",
+      "title": "Token bucket qua từng bước",
+      "caption": "Chấm xanh dương là request, chấm xanh lá là response. Bấm qua từng bước để xem một token bucket đầy lên rồi cạn đi, rồi xem vì sao bộ đếm phải nằm ở một store dùng chung.",
+      "steps": [
+        {
+          "title": "Một bucket 60 token",
+          "content": "Mỗi client có một bucket với `capacity=60`, được nạp lại 10 token mỗi giây. Mỗi request lấy một token; chừng nào còn token, request được cho qua tới API."
+        },
+        {
+          "title": "Hấp thụ một đợt burst",
+          "content": "App vừa mở lên đã bắn 40 request cùng lúc. Cả 40 đều được cho qua ngay, vì số token tích lũy trong lúc client rảnh đủ để gánh đợt burst. Đó chính là điều client hợp lệ cần."
+        },
+        {
+          "title": "Bucket rỗng: 429",
+          "content": "Client tiếp tục gửi và bucket cạn sạch. Các request sau bị từ chối ngay với **429 Too Many Requests** và không bao giờ tới API. Header `Retry-After` (kèm chút jitter) bảo client lùi lại thay vì retry ồ ạt thành một cơn bão."
+        },
+        {
+          "title": "Nạp lại mà không cần timer",
+          "content": "Không có background job nào nạp lại bucket. Limiter lưu `(tokenCount, lastRefillTime)` và ở mỗi request cộng thêm `elapsed × refillRate`, chặn trên ở capacity. Trong bất kỳ khoảng thời gian dài nào, client cũng chỉ duy trì được tối đa 10 request mỗi giây."
+        },
+        {
+          "title": "Bộ đếm cục bộ bị lọt",
+          "content": "Giờ chạy 10 API server, mỗi máy tự đếm trong bộ nhớ của mình với giới hạn 100 req/phút. Load balancer chia traffic của client ra, nên server nào cũng nghĩ client vẫn trong giới hạn, trong khi thực tế client gửi 1,000 request mỗi phút: gấp mười lần giới hạn mong muốn. Hình chỉ vẽ ba trong mười máy."
+        },
+        {
+          "title": "Một bộ đếm chung trong Redis",
+          "content": "Cách sửa là một store dùng chung. Mọi server kiểm tra và cập nhật cùng một key trong **Redis** bằng một Lua script atomic (`EVAL`), tốn khoảng 0.1–0.5 ms trong cùng mạng. Giới hạn giờ là toàn cục, bất kể request rơi vào server nào."
+        },
+        {
+          "title": "Khi Redis sập",
+          "content": "Redis cũng có thể hỏng, nên hãy quyết định trước. Đa số hệ thống chọn **fail open**, cho traffic qua và alert thật to, vì chặn mọi user trong một sự cố thoáng qua còn tệ hơn. Các lựa chọn khác là fail closed, hoặc lùi về giới hạn cục bộ `globalLimit / serverCount`."
+        }
+      ]
     },
     {
       "type": "explanation",

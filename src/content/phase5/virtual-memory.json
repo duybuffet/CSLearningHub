@@ -69,6 +69,288 @@
       "content": "Not all page faults are equal. The OS page-fault handler distinguishes three cases:\n\n**Minor (soft) page fault**: no disk I/O is needed. Either the page is already in RAM but not mapped into this process (a page-cache page, or a shared-library page another process loaded), or the fault can be satisfied with a fresh zero-filled frame — the first touch of memory returned by `malloc` works this way. The handler only allocates/updates the PTE. Cost: well under a microsecond to a few microseconds.\n\n**Major (hard) page fault**: the page is genuinely not in RAM — it is in swap space or in a file on disk. The handler must:\n1. Find a free physical frame (or evict a cold page to make room)\n2. Schedule a disk read to load the page content\n3. Block the faulting process until the read completes\n4. Update the PTE and resume the process\nThis takes tens to hundreds of *microseconds* on an NVMe SSD and *milliseconds* on a spinning disk — orders of magnitude slower than a minor fault, and up to millions of times slower than a TLB hit.\n\n**Invalid (segmentation fault)**: the virtual address is not mapped at all and is not a valid region (not in any VMA — virtual memory area). The OS sends SIGSEGV to the process. This is the crash your program gets when it dereferences a null pointer or writes past the end of an array — the hardware raises a page fault, the OS checks the page tables, finds no valid mapping, and kills the process.\n\nUnderstanding the minor/major distinction is critical for performance analysis. Linux's `/proc/PID/status` shows `VmRSS` (physical resident pages), `VmSwap` (pages currently in swap), and `MinFlt`/`MajFlt` counters. A program accumulating major faults is hitting disk — a serious performance red flag."
     },
     {
+      "type": "walkthrough",
+      "title": "Address translation, step by step",
+      "caption": "Blue dots are a lookup or request, green dots are an answer coming back. Step through a TLB hit, a TLB miss, and a major page fault that has to go to disk.",
+      "nodes": [
+        {
+          "id": "cpu",
+          "label": "CPU",
+          "sub": "virtual addr",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "tlb",
+          "label": "TLB",
+          "sub": "in the MMU",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "pt",
+          "label": "Page table",
+          "sub": "in RAM",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "ram",
+          "label": "RAM frame",
+          "sub": "physical",
+          "x": 340,
+          "y": 120
+        },
+        {
+          "id": "os",
+          "label": "OS kernel",
+          "sub": "fault handler",
+          "x": 60,
+          "y": 200
+        },
+        {
+          "id": "disk",
+          "label": "Swap / file",
+          "sub": "on disk",
+          "kind": "db",
+          "x": 340,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "TLB hit: the fast path",
+          "content": "Every load and store uses a virtual address. The MMU checks the **TLB** first. On a hit the physical frame is known in 1–2 cycles and the access goes straight to RAM. Thanks to locality, the vast majority of accesses take this path.",
+          "show": [
+            "cpu",
+            "tlb",
+            "ram"
+          ],
+          "edges": [
+            {
+              "from": "cpu",
+              "to": "tlb",
+              "flow": "forward"
+            },
+            {
+              "from": "tlb",
+              "to": "ram",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "tlb": "hot"
+          },
+          "tags": {
+            "tlb": "hit, 1-2 cycles"
+          }
+        },
+        {
+          "title": "TLB miss: walk the page table",
+          "content": "This translation is not cached. On x86-64 a hardware walker reads the four-level page table in memory: up to four extra memory accesses before the real one. That costs tens of cycles if the entries are in cache, hundreds if they come from RAM.",
+          "show": [
+            "cpu",
+            "tlb",
+            "pt",
+            "ram"
+          ],
+          "edges": [
+            {
+              "from": "cpu",
+              "to": "tlb",
+              "flow": "forward"
+            },
+            {
+              "from": "tlb",
+              "to": "pt",
+              "flow": "forward",
+              "label": "walk"
+            }
+          ],
+          "state": {
+            "pt": "hot",
+            "ram": "dim"
+          },
+          "tags": {
+            "tlb": "miss",
+            "pt": "4 levels"
+          }
+        },
+        {
+          "title": "Present: fill the TLB",
+          "content": "The page table entry has its Present bit set and names the physical frame. The translation is loaded into the TLB and the access completes. The next access to this page is a TLB hit again.",
+          "show": [
+            "cpu",
+            "tlb",
+            "pt",
+            "ram"
+          ],
+          "edges": [
+            {
+              "from": "cpu",
+              "to": "tlb"
+            },
+            {
+              "from": "tlb",
+              "to": "pt",
+              "flow": "back"
+            },
+            {
+              "from": "tlb",
+              "to": "ram",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "tlb": "hot"
+          },
+          "tags": {
+            "pt": "P=1",
+            "tlb": "filled"
+          }
+        },
+        {
+          "title": "Present bit clear: page fault",
+          "content": "Another address, and this time the entry says P=0: the page is not in RAM. The hardware raises a **page fault** and the kernel's handler runs. If the address is not inside any valid region at all, it is an invalid fault and the process gets SIGSEGV.",
+          "show": [
+            "cpu",
+            "tlb",
+            "pt",
+            "ram",
+            "os"
+          ],
+          "edges": [
+            {
+              "from": "cpu",
+              "to": "tlb",
+              "flow": "forward"
+            },
+            {
+              "from": "tlb",
+              "to": "pt",
+              "flow": "forward"
+            },
+            {
+              "from": "tlb",
+              "to": "os",
+              "flow": "forward",
+              "label": "page fault"
+            }
+          ],
+          "state": {
+            "os": "hot",
+            "ram": "dim"
+          },
+          "tags": {
+            "pt": "P=0",
+            "tlb": "miss"
+          }
+        },
+        {
+          "title": "Major fault: read the page from disk",
+          "content": "The page lives in swap or in a file, so this is a **major** fault. The handler finds a free frame (evicting a cold page if needed, writing it out first if it is dirty) and starts a disk read. The process is blocked: tens of microseconds on NVMe, milliseconds on a hard drive. A minor fault, such as the first touch of `malloc` memory, skips this step.",
+          "show": [
+            "cpu",
+            "tlb",
+            "pt",
+            "ram",
+            "os",
+            "disk"
+          ],
+          "edges": [
+            {
+              "from": "os",
+              "to": "disk",
+              "flow": "forward",
+              "label": "read page"
+            },
+            {
+              "from": "disk",
+              "to": "ram",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "cpu": "dim",
+            "tlb": "dim",
+            "pt": "dim",
+            "disk": "hot"
+          },
+          "tags": {
+            "cpu": "blocked",
+            "disk": "tens of µs (NVMe)"
+          }
+        },
+        {
+          "title": "Update the entry and resume",
+          "content": "With the data in a frame, the handler writes the frame number into the page table entry and sets P=1. The process is unblocked, and the faulting instruction is executed again from the start, as if nothing had happened.",
+          "show": [
+            "cpu",
+            "tlb",
+            "pt",
+            "ram",
+            "os",
+            "disk"
+          ],
+          "edges": [
+            {
+              "from": "os",
+              "to": "pt",
+              "flow": "forward",
+              "label": "P=1"
+            }
+          ],
+          "state": {
+            "os": "hot",
+            "disk": "dim",
+            "tlb": "dim"
+          },
+          "tags": {
+            "pt": "P=1, frame set",
+            "ram": "page loaded"
+          }
+        },
+        {
+          "title": "Retry: walk, fill, hit",
+          "content": "On the retry the walk finds a valid entry, the TLB is filled and the load completes. Later accesses to this page hit the TLB. That is the full range of costs: a TLB hit takes cycles, a major fault can be millions of times slower.",
+          "show": [
+            "cpu",
+            "tlb",
+            "pt",
+            "ram",
+            "os",
+            "disk"
+          ],
+          "edges": [
+            {
+              "from": "cpu",
+              "to": "tlb",
+              "flow": "forward"
+            },
+            {
+              "from": "tlb",
+              "to": "pt",
+              "flow": "back"
+            },
+            {
+              "from": "tlb",
+              "to": "ram",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "tlb": "hot",
+            "os": "dim",
+            "disk": "dim"
+          },
+          "tags": {
+            "tlb": "filled",
+            "pt": "P=1"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "Swap Space and Page Eviction",
       "content": "When physical RAM fills up and a new page is needed, the OS must **evict** an existing page to make room. The eviction policy determines which page gets removed:\n\n**LRU (Least Recently Used)**: evict the page that has not been accessed for the longest time. Pure LRU is expensive to implement in hardware for millions of pages, so real OSes use approximations.\n\n**Clock algorithm (second chance)**: pages are arranged in a circular list. A clock hand sweeps around; if a page's Accessed bit is set, the bit is cleared and the hand moves on (giving it a 'second chance'). If the bit is already clear when the hand reaches the page, that page is evicted. This approximates LRU with O(1) amortised cost. Linux's classic reclaim used a related approximation: active and inactive LRU lists, with the Accessed bit deciding which pages are promoted or demoted.\n\n**Linux's multi-generational LRU (mglru)**: added in Linux 6.1, this groups pages into 'generations' based on recency. It tracks pages more accurately without the cost of pure LRU, significantly reducing thrashing on memory-pressured systems.\n\nEvicted pages that have been modified (Dirty bit set) must be written to **swap space** (or a file) before their frame can be reused. Read-only pages (e.g., shared library code) can simply be discarded — the original file on disk serves as the backing store and can be re-read if needed.\n\n**Thrashing** occurs when the system's **working set** — the set of pages actively needed by running processes — exceeds physical RAM. The OS evicts a page, another process immediately needs it back, so it evicts something else to bring it in, which displaces yet another needed page, and so on. CPU utilization collapses; the system spends nearly all its time on page I/O. Symptoms: `vmstat` shows consistently non-zero `si`/`so` (swap-in/swap-out) columns, high I/O wait, application latency spikes.\n\nThe **working set model** (introduced by Peter Denning in 1968) formalizes this: each process has a working set W(t, Δ) — the distinct pages it references in the time window Δ ending at t. If the sum of all processes' working sets exceeds RAM, thrashing is inevitable. The solution is to reduce the number of running processes until the total working set fits."

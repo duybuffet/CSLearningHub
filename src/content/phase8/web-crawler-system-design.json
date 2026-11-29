@@ -47,6 +47,264 @@
       "content": "1. **Seeds** (popular domains, sitemaps, previously known URLs) are normalized and routed by host hash to the node that owns the host.\n2. The node's **frontier** picks the next URL: highest priority among hosts whose politeness timer has expired.\n3. A **fetcher** checks the cached **robots.txt** for the host (fetching it first if missing or older than 24 hours), resolves the host through the **DNS cache**, and downloads the page with timeouts on connect, first byte and total time, a maximum body size, and a capped number of redirects.\n4. The **parser** extracts text, the canonical link (`<link rel=\"canonical\">`), `noindex`/`nofollow` directives and outgoing links.\n5. **Content dedup** computes an exact hash and a SimHash; duplicates are recorded (useful for canonicalization) but not stored again.\n6. New content is appended to a **WARC** file in object storage and an event is emitted for indexers.\n7. Extracted links are **normalized**, filtered (scheme, length, file extension, blocked hosts, depth, trap heuristics), checked against the **URL-seen** filter and routed to the owning node's frontier with a priority.\n8. The **recrawl scheduler** sets `nextFetchAt` for every fetched URL from its importance and observed change rate, and re-injects it into the frontier when due.\n\nEvery stage communicates through queues or partitioned logs, so a slow parser never blocks fetchers and a crashed node replays from its last checkpoint."
     },
     {
+      "type": "walkthrough",
+      "title": "One turn of the crawl loop, step by step",
+      "caption": "Blue dots are requests and data moving forward, green dots are responses. Follow one URL from the frontier to storage and its links back into the frontier.",
+      "nodes": [
+        {
+          "id": "frontier",
+          "label": "URL frontier",
+          "sub": "priority, polite",
+          "x": 60,
+          "y": 40
+        },
+        {
+          "id": "fetcher",
+          "label": "Fetcher",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "site",
+          "label": "Web server",
+          "sub": "example.com",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "caches",
+          "label": "robots + DNS",
+          "sub": "per-host cache",
+          "kind": "db",
+          "x": 340,
+          "y": 120
+        },
+        {
+          "id": "seen",
+          "label": "URL-seen",
+          "sub": "Bloom filter",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "parser",
+          "label": "Parser",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "dedup",
+          "label": "Content dedup",
+          "sub": "SHA-256, SimHash",
+          "x": 200,
+          "y": 200
+        },
+        {
+          "id": "store",
+          "label": "WARC store",
+          "kind": "db",
+          "x": 340,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "Pick the next URL",
+          "content": "The frontier hands the fetcher the highest-priority URL among hosts whose **politeness timer** has expired. A host that was contacted a moment ago is simply not eligible yet, however important its pages are.",
+          "show": [
+            "frontier",
+            "fetcher",
+            "site"
+          ],
+          "edges": [
+            {
+              "from": "frontier",
+              "to": "fetcher",
+              "flow": "forward",
+              "label": "next URL"
+            }
+          ],
+          "state": {
+            "frontier": "hot"
+          },
+          "tags": {
+            "frontier": "host is ready"
+          }
+        },
+        {
+          "title": "Ask robots.txt and DNS first",
+          "content": "Before any request, the fetcher checks the host's cached robots.txt (refetched if older than 24 hours; a `5xx` means assume disallow) and resolves the host through the local DNS cache. Usually both are local lookups.",
+          "show": [
+            "frontier",
+            "fetcher",
+            "site",
+            "caches"
+          ],
+          "edges": [
+            {
+              "from": "fetcher",
+              "to": "caches",
+              "flow": "both",
+              "label": "allowed? IP?"
+            }
+          ],
+          "tags": {
+            "caches": "robots < 24h"
+          }
+        },
+        {
+          "title": "Fetch, then wait",
+          "content": "The page is downloaded with timeouts, a maximum body size and capped redirects. Afterwards the host's `nextAllowedAt` is pushed forward, often about ten times as long as the fetch took, so a slow server gets fewer requests.",
+          "show": [
+            "frontier",
+            "fetcher",
+            "site",
+            "caches"
+          ],
+          "edges": [
+            {
+              "from": "fetcher",
+              "to": "site",
+              "flow": "both",
+              "label": "GET page"
+            },
+            {
+              "from": "fetcher",
+              "to": "frontier",
+              "flow": "forward",
+              "label": "nextAllowedAt"
+            }
+          ],
+          "tags": {
+            "site": "200 OK",
+            "frontier": "host waits"
+          }
+        },
+        {
+          "title": "Parse, fingerprint, store",
+          "content": "The parser extracts text, the canonical link and outgoing links. Content dedup computes an exact hash and a SimHash; this page is new, so it is appended to a WARC file in object storage for the indexers.",
+          "show": [
+            "fetcher",
+            "parser",
+            "dedup",
+            "store"
+          ],
+          "edges": [
+            {
+              "from": "fetcher",
+              "to": "parser",
+              "flow": "forward"
+            },
+            {
+              "from": "parser",
+              "to": "dedup",
+              "flow": "forward"
+            },
+            {
+              "from": "dedup",
+              "to": "store",
+              "flow": "forward",
+              "label": "append WARC"
+            }
+          ],
+          "tags": {
+            "dedup": "new content"
+          }
+        },
+        {
+          "title": "A near-copy is not stored again",
+          "content": "The next page is a printer-friendly version of one already stored: its SimHash is within 3 bits of a known fingerprint. It is recorded as a duplicate (useful for canonicalization) but not written again.",
+          "show": [
+            "fetcher",
+            "parser",
+            "dedup",
+            "store"
+          ],
+          "edges": [
+            {
+              "from": "fetcher",
+              "to": "parser",
+              "flow": "forward"
+            },
+            {
+              "from": "parser",
+              "to": "dedup",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "store": "dim",
+            "dedup": "hot"
+          },
+          "tags": {
+            "dedup": "near-duplicate"
+          }
+        },
+        {
+          "title": "Links go back through the filter",
+          "content": "Extracted links are normalized (lowercase host, no fragment, no `utm_*`), then checked against the Bloom filter. \"Definitely new\" goes to the frontier; \"probably seen\" is skipped, even though about 1% of those are false positives.",
+          "show": [
+            "frontier",
+            "seen",
+            "parser",
+            "dedup"
+          ],
+          "edges": [
+            {
+              "from": "parser",
+              "to": "seen",
+              "flow": "forward",
+              "label": "normalized links"
+            },
+            {
+              "from": "seen",
+              "to": "frontier",
+              "flow": "forward",
+              "label": "new only"
+            }
+          ],
+          "state": {
+            "seen": "hot"
+          },
+          "tags": {
+            "seen": "seen: skip"
+          }
+        },
+        {
+          "title": "A struggling server is left alone",
+          "content": "The server starts answering `503` with `Retry-After`. The fetcher backs off and the frontier pushes this host's timer further out, while workers keep busy on other hosts whose timers have expired.",
+          "show": [
+            "frontier",
+            "fetcher",
+            "site",
+            "caches",
+            "seen",
+            "parser"
+          ],
+          "edges": [
+            {
+              "from": "fetcher",
+              "to": "site",
+              "dashed": true
+            },
+            {
+              "from": "frontier",
+              "to": "fetcher",
+              "flow": "forward",
+              "label": "other host"
+            }
+          ],
+          "state": {
+            "site": "down"
+          },
+          "tags": {
+            "site": "503 Retry-After",
+            "frontier": "host backed off"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "Deep Dive 1 — The URL Frontier: Priority Meets Politeness",
       "content": "The classic design comes from the **Mercator** crawler (Heydon and Najork, 1999) and is the one to draw in an interview. It has two layers:\n\n**Front queues — priority.** F queues, one per priority level (for example 1 = homepage of a major site, F = deep page on an unknown host). A prioritizer assigns each URL a level from signals such as link-based importance (PageRank-like scores), domain reputation, how often the page changes, and whether it appears in a sitemap. A selector pulls from front queues with a bias toward high priority, but not exclusively, so low-priority work is not starved.\n\n**Back queues — politeness.** B queues, each holding URLs of **exactly one host**, plus a min-heap keyed by the time each host may next be contacted. When a worker wants work, it pops the heap: the host whose `nextAllowedAt` is earliest. After the fetch, the host's time is pushed forward by the politeness delay and the host goes back into the heap. When a back queue empties, it is refilled from the front queues with URLs for a new host. A common guideline (from the Mercator design as described in Manning, Raghavan and Schütze's IR textbook) is roughly **three times as many back queues as fetcher threads**, so workers almost never wait.\n\n**How long to wait between requests?** Honour `Crawl-delay` if you choose to support it (Bing does, Google ignores it), back off on `429` and `503` (respecting `Retry-After`), and otherwise use an adaptive delay: a common heuristic is an order of magnitude longer than the last fetch took, so a struggling server automatically gets fewer requests. Large sites that can take more load can be given a small pool of parallel connections — explicitly, never by accident.\n\n**Persistence.** The frontier holds billions of URLs, so it cannot live only in RAM: keep the head of each queue in memory and spill the rest to disk (a log-structured store), and checkpoint so a node restart does not lose or re-fetch everything."

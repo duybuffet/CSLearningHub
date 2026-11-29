@@ -47,6 +47,266 @@
       "content": "**Upload path.** The client's file watcher notices a change, waits a moment for the write to finish (editors often write a file several times), splits the file into blocks and hashes each one. It calls `POST /uploads` with the hash list. The metadata service checks the block index and returns presigned PUT URLs only for the missing blocks. The client uploads them in parallel straight to the object store, then calls `commit` with the parent revision it started from.\n\n**Commit.** In one transaction on the namespace's shard: compare-and-set the revision, verify every referenced block exists, bump the namespace's journal counter, append a journal row, update the `files` row. The commit is the **only** moment the new version becomes visible, so a half-finished upload is never observable.\n\n**Fan-out.** The new journal row is published (from the database's change stream or a transactional outbox) to an event bus. The notification service looks up which devices are subscribed to that namespace and wakes their long polls. Each woken device calls `GET /delta` with its cursor, receives the new entries, downloads only the blocks it lacks, and rebuilds the file locally.\n\n**Async side work** — thumbnails, virus scanning, indexing for search, and garbage collection of unreferenced blocks — hangs off the same event stream and never blocks a commit."
     },
     {
+      "type": "walkthrough",
+      "title": "One edit syncing, step by step",
+      "caption": "Blue dots are requests and uploads, green dots are responses. Follow one file edit from the laptop to the phone, then a conflict.",
+      "nodes": [
+        {
+          "id": "laptop",
+          "label": "Laptop",
+          "x": 60,
+          "y": 40
+        },
+        {
+          "id": "phone",
+          "label": "Phone",
+          "x": 60,
+          "y": 200
+        },
+        {
+          "id": "store",
+          "label": "Object store",
+          "sub": "blocks by hash",
+          "kind": "db",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "meta",
+          "label": "Metadata svc",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "db",
+          "label": "Metadata DB",
+          "sub": "files + journal",
+          "kind": "db",
+          "x": 340,
+          "y": 120
+        },
+        {
+          "id": "notif",
+          "label": "Notification",
+          "sub": "long polls",
+          "x": 200,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "Edit, chunk, hash",
+          "content": "The laptop's watcher sees the file change, waits for the write to settle, splits the file into blocks and hashes each one. It sends only the list of hashes in `POST /uploads`; the service asks the block index which ones are unknown.",
+          "show": [
+            "laptop",
+            "store",
+            "meta",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "laptop",
+              "to": "meta",
+              "flow": "forward",
+              "label": "POST /uploads"
+            },
+            {
+              "from": "meta",
+              "to": "db",
+              "flow": "both",
+              "label": "unknown hashes?"
+            }
+          ],
+          "state": {
+            "laptop": "hot"
+          },
+          "tags": {
+            "laptop": "4 blocks hashed"
+          }
+        },
+        {
+          "title": "Upload only what is missing",
+          "content": "Three blocks are already stored, so the service returns one presigned PUT URL. The laptop uploads that block **straight to the object store**; bytes never pass through the app servers.",
+          "show": [
+            "laptop",
+            "store",
+            "meta",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "laptop",
+              "to": "meta",
+              "flow": "back",
+              "label": "1 presigned URL"
+            },
+            {
+              "from": "laptop",
+              "to": "store",
+              "flow": "forward",
+              "label": "PUT 1 block"
+            }
+          ],
+          "tags": {
+            "store": "3 already stored"
+          }
+        },
+        {
+          "title": "Commit makes it visible",
+          "content": "The laptop commits with the parent revision it started from. In one transaction the shard compare-and-sets the revision, checks every block exists and appends a journal row. Only now does rev 8 exist.",
+          "show": [
+            "laptop",
+            "store",
+            "meta",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "laptop",
+              "to": "meta",
+              "flow": "both",
+              "label": "commit, parent 7"
+            },
+            {
+              "from": "meta",
+              "to": "db",
+              "flow": "forward",
+              "label": "CAS rev"
+            }
+          ],
+          "state": {
+            "db": "hot"
+          },
+          "tags": {
+            "db": "rev 8, j 1001"
+          }
+        },
+        {
+          "title": "Ring the doorbell",
+          "content": "The journal row is published to the notification service, which wakes the long polls of devices subscribed to this namespace. The message only says \"namespace changed\"; it carries no file data.",
+          "show": [
+            "laptop",
+            "phone",
+            "meta",
+            "db",
+            "notif"
+          ],
+          "edges": [
+            {
+              "from": "db",
+              "to": "notif",
+              "flow": "forward",
+              "label": "ns changed"
+            },
+            {
+              "from": "notif",
+              "to": "phone",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "notif": "hot"
+          },
+          "tags": {
+            "phone": "doorbell"
+          }
+        },
+        {
+          "title": "Pull the delta with a cursor",
+          "content": "The phone calls `GET /delta` with its cursor, gets the entries after it, downloads only the block it lacks and rebuilds the file. It applies the entry **then** saves the new cursor, so a crash just replays an idempotent entry.",
+          "show": [
+            "phone",
+            "store",
+            "meta",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "phone",
+              "to": "meta",
+              "flow": "both",
+              "label": "GET /delta"
+            },
+            {
+              "from": "meta",
+              "to": "db",
+              "flow": "both"
+            },
+            {
+              "from": "phone",
+              "to": "store",
+              "flow": "both"
+            }
+          ],
+          "tags": {
+            "phone": "cursor 1001"
+          }
+        },
+        {
+          "title": "Two offline edits",
+          "content": "Both devices now edit the same file from rev 8; the laptop is offline. The phone commits first with parent 8 and wins: the file is at rev 9.",
+          "show": [
+            "laptop",
+            "phone",
+            "meta",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "phone",
+              "to": "meta",
+              "flow": "both",
+              "label": "commit, parent 8"
+            },
+            {
+              "from": "meta",
+              "to": "db",
+              "flow": "forward",
+              "label": "CAS rev"
+            }
+          ],
+          "state": {
+            "laptop": "dim"
+          },
+          "tags": {
+            "laptop": "offline edit",
+            "db": "rev 9"
+          }
+        },
+        {
+          "title": "The late commit gets 409",
+          "content": "The laptop reconnects and commits with parent 8, but the server is at rev 9, so the CAS fails with `409`. Instead of last-writer-wins, the client saves its version as a **conflicted copy** and applies rev 9: nobody's work is lost.",
+          "show": [
+            "laptop",
+            "phone",
+            "meta",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "laptop",
+              "to": "meta",
+              "flow": "both",
+              "label": "commit, parent 8"
+            },
+            {
+              "from": "meta",
+              "to": "db",
+              "flow": "both",
+              "label": "CAS fails"
+            }
+          ],
+          "state": {
+            "laptop": "hot"
+          },
+          "tags": {
+            "meta": "409: rev is 9",
+            "laptop": "conflicted copy"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "Deep Dive 1 — Chunking: Fixed-Size vs Content-Defined",
       "content": "Splitting files into blocks buys you parallel and resumable transfer, dedup, and delta sync. *How* you split matters.\n\n**Fixed-size chunking** cuts every N bytes (Dropbox uses 4 MB blocks). It is simple, fast, and works perfectly when edits overwrite bytes in place (databases, VM images, most binary formats). But **insert one byte at the start** of a file and every later boundary shifts by one: every block hash changes and you re-upload the whole file.\n\n**Content-defined chunking (CDC)** cuts where a *rolling hash* over the last few dozen bytes matches a pattern (for example, the low 13 bits are all zero → on average one cut every 8 KB). Because boundaries depend on the content, not the offset, an insertion only changes the chunk it lands in; the next boundary is found at the same content as before and everything after it hashes identically. Rabin fingerprints are the classic rolling hash (the backup tool restic uses them); **Gear hashing / FastCDC** is a newer, much faster variant built on the same idea.\n\nPractical knobs: set a **minimum and maximum** chunk size (so pathological data can't create 1-byte or 1-GB chunks), and pick an average size that balances dedup ratio against metadata overhead — smaller chunks dedup better but multiply index rows and per-request costs. For a sync service, chunks in the 1–8 MB range are typical; backup systems that dedup across snapshots often go smaller.\n\nIn an interview: start with fixed 4 MB blocks (simple, good enough), then say \"if insertions in large files are common, switch to content-defined chunking\" and explain why. That sentence is a senior signal."

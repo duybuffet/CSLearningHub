@@ -27,6 +27,320 @@
       "content": "The simplest async pattern is the **point-to-point queue**: one producer publishes a message; exactly one consumer receives and processes it. Multiple consumers can listen on the same queue — they **compete** for messages, each consumer taking a different message from the queue. This competition is the scaling mechanism: add more worker processes to handle more messages per second.\n\n**When to use point-to-point queues:**\n- **Background jobs**: resize this image, send this email, process this payment. Each job should be done once by one worker.\n- **Task queues with rate limiting**: BullMQ lets you configure concurrency per worker and a global rate limit, which is essential when calling third-party APIs that enforce quotas.\n- **Work distribution across heterogeneous workers**: different workers can specialize in different task types by listening to different queues.\n\n**Popular implementations:**\n- **RabbitMQ** — mature, AMQP-based, excellent routing via exchanges and binding keys. Supports priority queues, delayed messages (via a plugin or TTL + dead-lettering), and complex topologies; **quorum queues** (Raft-replicated) are the recommended durable queue type, and RabbitMQ Streams add a Kafka-like replayable log.\n- **Amazon SQS** — managed, nearly zero ops, Standard (at-least-once, best-effort ordering) and FIFO (strict order per message group, plus 5-minute deduplication of sends — AWS calls this \"exactly-once processing\", but a consumer that does not delete a message before its visibility timeout still sees it again) variants. Scales automatically.\n- **BullMQ** (Redis-backed) — popular in Node.js ecosystems. Supports job priorities, retries with exponential backoff, scheduled/cron jobs, and a built-in dashboard.\n\n**Key mechanics:**\n- **Visibility timeout**: when a consumer fetches a message, the broker hides it from other consumers for a configurable timeout. If the consumer does not acknowledge within that window (e.g., it crashes), the message becomes visible again and is redelivered. This is the mechanism behind at-least-once delivery.\n- **Dead-letter queue (DLQ)**: after N failed delivery attempts, the message is moved to a DLQ for inspection. Without a DLQ, a poison message (one that always causes the consumer to crash) can block a queue indefinitely."
     },
     {
+      "type": "walkthrough",
+      "title": "A work queue, step by step",
+      "caption": "Blue dots are messages moving forward. Step through jobs flowing through a point-to-point queue: competing workers, a crash, a poison message and a growing backlog.",
+      "nodes": [
+        {
+          "id": "api",
+          "label": "Order API",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "queue",
+          "label": "Queue",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "w1",
+          "label": "Worker 1",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "w2",
+          "label": "Worker 2",
+          "x": 340,
+          "y": 120
+        },
+        {
+          "id": "w3",
+          "label": "Worker 3",
+          "x": 340,
+          "y": 200
+        },
+        {
+          "id": "dlq",
+          "label": "Dead letters",
+          "sub": "DLQ",
+          "x": 200,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "Publish and move on",
+          "content": "The Order API does not send the confirmation email itself. It publishes a job to the queue and responds right away; the slow work happens later, somewhere else. The queue holds jobs until a worker is free.",
+          "show": [
+            "api",
+            "queue",
+            "w1",
+            "w2"
+          ],
+          "edges": [
+            {
+              "from": "api",
+              "to": "queue",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "w1"
+            },
+            {
+              "from": "queue",
+              "to": "w2"
+            }
+          ],
+          "tags": {
+            "queue": "depth 3"
+          }
+        },
+        {
+          "title": "Workers compete for jobs",
+          "content": "Both workers listen on the same queue and **compete**: each job goes to exactly one of them. This is how a point-to-point queue scales: add workers, process more jobs per second.",
+          "show": [
+            "api",
+            "queue",
+            "w1",
+            "w2"
+          ],
+          "edges": [
+            {
+              "from": "api",
+              "to": "queue"
+            },
+            {
+              "from": "queue",
+              "to": "w1",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "w2",
+              "flow": "forward"
+            }
+          ],
+          "tags": {
+            "w1": "job 1",
+            "w2": "job 2",
+            "queue": "depth 1"
+          }
+        },
+        {
+          "title": "A worker crashes mid-job",
+          "content": "When Worker 2 fetched job 2, the broker hid it from everyone else for the **visibility timeout**. Worker 2 crashes before acknowledging. The job is not lost: it is invisible, not deleted.",
+          "show": [
+            "api",
+            "queue",
+            "w1",
+            "w2"
+          ],
+          "edges": [
+            {
+              "from": "api",
+              "to": "queue"
+            },
+            {
+              "from": "queue",
+              "to": "w1",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "w2",
+              "dashed": true
+            }
+          ],
+          "state": {
+            "w2": "down"
+          },
+          "tags": {
+            "w2": "crashed, no ack",
+            "queue": "job 2 hidden"
+          }
+        },
+        {
+          "title": "Timeout passes, job redelivered",
+          "content": "No ack arrived in time, so job 2 becomes visible again and Worker 1 picks it up. This is **at-least-once delivery**: Worker 2 may have half-finished the job, so it can run twice, and consumers must be idempotent.",
+          "show": [
+            "api",
+            "queue",
+            "w1",
+            "w2"
+          ],
+          "edges": [
+            {
+              "from": "api",
+              "to": "queue"
+            },
+            {
+              "from": "queue",
+              "to": "w1",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "w2",
+              "dashed": true
+            }
+          ],
+          "state": {
+            "w2": "down"
+          },
+          "tags": {
+            "w1": "job 2 (again)"
+          }
+        },
+        {
+          "title": "A poison message",
+          "content": "Job 7 has a malformed payload that makes every worker throw. It is redelivered, fails, redelivered, fails. Without protection it would loop forever and keep tying up workers.",
+          "show": [
+            "api",
+            "queue",
+            "w1",
+            "w2"
+          ],
+          "edges": [
+            {
+              "from": "api",
+              "to": "queue"
+            },
+            {
+              "from": "queue",
+              "to": "w1",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "w2",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "w1": "hot"
+          },
+          "tags": {
+            "w1": "job 7: attempt 3",
+            "w2": "job 7: attempt 2"
+          }
+        },
+        {
+          "title": "Off to the dead-letter queue",
+          "content": "After N failed attempts (SQS calls it `maxReceiveCount`), the broker moves the message to a **dead-letter queue**. Normal work continues, and job 7 waits in the DLQ until someone fixes the bug and replays it.",
+          "show": [
+            "api",
+            "queue",
+            "w1",
+            "w2",
+            "dlq"
+          ],
+          "edges": [
+            {
+              "from": "api",
+              "to": "queue"
+            },
+            {
+              "from": "queue",
+              "to": "w1",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "w2",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "dlq",
+              "flow": "forward",
+              "label": "after 3 tries"
+            }
+          ],
+          "state": {
+            "dlq": "hot"
+          },
+          "tags": {
+            "dlq": "job 7",
+            "w1": "job 8",
+            "w2": "job 9"
+          }
+        },
+        {
+          "title": "Producers outrun consumers",
+          "content": "A traffic spike publishes jobs faster than two workers can finish them. Queue depth grows and every job waits longer: this is **consumer lag**. Alert on it, for example when lag passes five minutes of events, before users notice.",
+          "show": [
+            "api",
+            "queue",
+            "w1",
+            "w2"
+          ],
+          "edges": [
+            {
+              "from": "api",
+              "to": "queue",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "w1",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "w2",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "queue": "hot"
+          },
+          "tags": {
+            "queue": "lag 5 min"
+          }
+        },
+        {
+          "title": "Add consumers, drain the backlog",
+          "content": "The first and most effective fix is more consumers. SQS and BullMQ workers scale out freely; in Kafka, parallelism within one consumer group stops at the partition count. Once consumers outpace producers, the backlog drains.",
+          "show": [
+            "api",
+            "queue",
+            "w1",
+            "w2",
+            "w3"
+          ],
+          "edges": [
+            {
+              "from": "api",
+              "to": "queue",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "w1",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "w2",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "w3",
+              "flow": "forward"
+            }
+          ],
+          "tags": {
+            "queue": "draining",
+            "w3": "new"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "Publish/Subscribe: Event Fan-Out",
       "content": "**Pub/sub** (publish/subscribe) inverts the model: instead of competing for messages, every subscriber receives a copy of every message. One event — `order.placed` — simultaneously triggers an email notification, an inventory deduction, and an analytics record, each service consuming independently.\n\nThis fan-out pattern is the foundation of **event-driven architectures**. Services are not aware of each other — the email service does not know the inventory service exists. They both just subscribe to `order.placed`. Adding a new downstream service (say, a loyalty-points service) requires no change to the order API: just add a new subscriber.\n\n**Pub/sub implementations:**\n- **Redis Pub/Sub** — ultra-fast, in-memory fan-out. Messages are delivered only to currently-connected subscribers; if a subscriber is offline, the message is lost. Not durable. Best for real-time broadcasts (chat messages, cache invalidation signals, live dashboards) where occasional loss is acceptable.\n- **Amazon SNS** — managed pub/sub. Each SNS topic can fan out to multiple SQS queues, Lambda functions, HTTP endpoints, and email addresses simultaneously. Durable delivery to SQS subscribers. The classic pattern is **SNS → multiple SQS queues**: fan-out + durable per-subscriber queues.\n- **Google Cloud Pub/Sub** — durable, globally replicated, at-least-once delivery. Handles millions of messages per second.\n\n**Redis Pub/Sub vs Redis Streams**: Redis Streams (added in Redis 5.0) are a durable, consumer-group-aware alternative to basic Pub/Sub. Streams persist messages and support consumer groups with acknowledgement — closer to Kafka than to classic Pub/Sub, but within the Redis ecosystem."

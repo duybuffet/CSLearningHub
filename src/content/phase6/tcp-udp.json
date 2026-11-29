@@ -79,6 +79,270 @@
       "content": "Closing a TCP connection requires four messages because each direction of the stream closes independently. This is the **half-close** design: either side can stop *sending* while still *receiving* (useful for protocols like HTTP/1.0 where the server signals end-of-response by closing its write side while still draining the request).\n\n1. **FIN** — the initiator has no more data to send. Sequence number is the next byte after all data.\n2. **ACK** — the remote side acknowledges the FIN. It may still have data to send, so the connection is now half-closed.\n3. **FIN** — once the remote side finishes sending, it too closes its write side.\n4. **ACK** — the original initiator acknowledges the second FIN.\n\nThe initiator of the close then enters **TIME_WAIT** for **2×MSL** (Maximum Segment Lifetime). RFC 793 suggested an MSL of two minutes; Linux hard-codes TIME_WAIT at **60 seconds**, and Windows defaults to 120 seconds. TIME_WAIT has two purposes:\n\n- **Ensure the final ACK reaches the server**: if the server's FIN was not ACKed, it will re-send the FIN, and TIME_WAIT ensures the client can respond to it.\n- **Absorb delayed duplicates**: any old segments from this connection that were delayed in the network will arrive during TIME_WAIT and be discarded, preventing them from corrupting a new connection on the same 4-tuple (src IP, src port, dst IP, dst port).\n\n**TIME_WAIT at scale**: a busy server that closes thousands of connections per second can accumulate thousands of TIME_WAIT sockets. They no longer hold a file descriptor (the application has already closed the socket), but each occupies a small kernel structure and, more importantly, its 4-tuple. Practical mitigations include `SO_REUSEADDR` (allows binding a port even with a TIME_WAIT socket on it), `tcp_tw_reuse` (Linux sysctl that reuses TIME_WAIT sockets for new *outgoing* connections when the timestamp option proves they are safe), and designing protocols so the *client* initiates the close, spreading TIME_WAIT across many clients instead of concentrating it on one server.\n\n**CLOSE_WAIT piling up** is the mirror-image problem, and it is almost always an application bug: the peer has closed, the kernel has ACKed its FIN, and the connection is waiting for *your code* to call `close()`. Thousands of CLOSE_WAIT sockets (`ss -tan state close-wait`) point to a code path that forgets to close connections — a leaky pool or a missing `finally`."
     },
     {
+      "type": "walkthrough",
+      "title": "A TCP connection's life, step by step",
+      "caption": "Blue dots travel client to server, green dots server to client. Step through one connection: the handshake, slow start, a dropped segment, a slow reader and the close.",
+      "nodes": [
+        {
+          "id": "client",
+          "label": "Client",
+          "sub": "connect()",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "router",
+          "label": "Router",
+          "sub": "bottleneck link",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "server",
+          "label": "Server",
+          "sub": ":443",
+          "x": 340,
+          "y": 120
+        }
+      ],
+      "steps": [
+        {
+          "title": "SYN: pick a random starting number",
+          "content": "The client picks a random initial sequence number and sends a segment with the SYN flag: `seq=1000`. It is now in SYN_SENT. The server is in LISTEN, waiting for exactly this.",
+          "show": [
+            "client",
+            "router",
+            "server"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "router",
+              "flow": "forward"
+            },
+            {
+              "from": "router",
+              "to": "server",
+              "flow": "forward"
+            }
+          ],
+          "tags": {
+            "client": "SYN seq=1000",
+            "server": "LISTEN"
+          }
+        },
+        {
+          "title": "SYN-ACK: the server answers with its own",
+          "content": "The server picks its own ISN, acknowledges the client's with `ack=1001` (\"I expect byte 1001 next\") and sets both flags. It keeps a **half-open** entry in its SYN queue, the state a SYN flood tries to exhaust.",
+          "show": [
+            "client",
+            "router",
+            "server"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "router",
+              "flow": "back"
+            },
+            {
+              "from": "router",
+              "to": "server",
+              "flow": "back"
+            }
+          ],
+          "state": {
+            "server": "hot"
+          },
+          "tags": {
+            "client": "seq=5000 ack=1001",
+            "server": "in SYN queue"
+          }
+        },
+        {
+          "title": "ACK: both sides are synchronised",
+          "content": "The client sends `ack=5001` and may put its first data in the same segment. Both sides now know each other's sequence numbers, and the connection waits in the accept queue until the app calls `accept()`.",
+          "show": [
+            "client",
+            "router",
+            "server"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "router",
+              "flow": "forward"
+            },
+            {
+              "from": "router",
+              "to": "server",
+              "flow": "forward"
+            }
+          ],
+          "tags": {
+            "client": "ESTABLISHED",
+            "server": "ESTABLISHED"
+          }
+        },
+        {
+          "title": "Slow start: probe the network",
+          "content": "The sender does not know how much the path can carry, so `cwnd` starts at about 10 segments and grows by one per ACK, doubling every round trip. What it may have in flight is `min(rwnd, cwnd)`.",
+          "show": [
+            "client",
+            "router",
+            "server"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "router",
+              "flow": "forward"
+            },
+            {
+              "from": "router",
+              "to": "server",
+              "flow": "both"
+            }
+          ],
+          "tags": {
+            "client": "cwnd 10 → 20 → 40"
+          }
+        },
+        {
+          "title": "The router's queue overflows",
+          "content": "Doubling eventually sends more than the bottleneck link can carry. The router's queue fills and it drops one segment. The segments behind it still arrive, so the stream at the server now has a hole.",
+          "show": [
+            "client",
+            "router",
+            "server"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "router",
+              "flow": "forward"
+            },
+            {
+              "from": "router",
+              "to": "server",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "router": "hot"
+          },
+          "tags": {
+            "router": "queue full: drop"
+          }
+        },
+        {
+          "title": "Duplicate ACKs point at the hole",
+          "content": "With **cumulative ACKs** the server can only acknowledge the last contiguous byte, so every later segment produces the same ACK again. With SACK it also reports which ranges after the hole it already has.",
+          "show": [
+            "client",
+            "router",
+            "server"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "router",
+              "flow": "back"
+            },
+            {
+              "from": "router",
+              "to": "server",
+              "flow": "back"
+            }
+          ],
+          "tags": {
+            "server": "dup ACK ×3",
+            "client": "same ack again"
+          }
+        },
+        {
+          "title": "Fast retransmit, smaller window",
+          "content": "Three duplicate ACKs tell the sender the segment is lost without waiting for the retransmission timer. It re-sends only the missing segment and cuts `cwnd`: Reno halves it, CUBIC keeps 70%. A full timeout would drop it to 1.",
+          "show": [
+            "client",
+            "router",
+            "server"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "router",
+              "flow": "forward"
+            },
+            {
+              "from": "router",
+              "to": "server",
+              "flow": "forward"
+            }
+          ],
+          "tags": {
+            "client": "cwnd ×0.7",
+            "server": "hole filled"
+          }
+        },
+        {
+          "title": "Flow control: the receiver is full",
+          "content": "Now the server app reads slowly and its socket buffer fills, so its ACKs advertise `rwnd=0`. The sender must stop, however healthy the network is, and sends tiny **window probes** until the window opens again.",
+          "show": [
+            "client",
+            "router",
+            "server"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "router",
+              "dashed": true,
+              "flow": "forward"
+            },
+            {
+              "from": "router",
+              "to": "server",
+              "dashed": true,
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "server": "hot"
+          },
+          "tags": {
+            "server": "rwnd=0",
+            "client": "1-byte probe"
+          }
+        },
+        {
+          "title": "Close each direction, then TIME_WAIT",
+          "content": "Each side sends its own FIN and ACKs the other's: four messages, because each direction closes independently. The client closed first, so it waits in **TIME_WAIT** (60 s on Linux) to absorb stray late segments.",
+          "show": [
+            "client",
+            "router",
+            "server"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "router",
+              "flow": "both"
+            },
+            {
+              "from": "router",
+              "to": "server",
+              "flow": "both"
+            }
+          ],
+          "tags": {
+            "client": "TIME_WAIT 60 s",
+            "server": "CLOSED"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "UDP in Depth: When Simplicity Is a Feature",
       "content": "UDP's design philosophy is that the network is fast enough and applications know their reliability requirements better than the kernel does. The **8-byte header** covers only four fields: source port, destination port, length, and checksum. The checksum is optional in IPv4 (though all major OSes enable it) and mandatory in IPv6.\n\nWithout a handshake, a UDP sender can start transmitting immediately — no handshake round trip before the first byte. Without sequence numbers, the kernel does not reorder packets or buffer out-of-order arrivals. Without ACKs, the sender never waits for confirmation. Without congestion control, UDP will send at whatever rate the application provides, regardless of network conditions. This last point is a double-edged sword: UDP-based applications that do not implement their own congestion control can be antisocial on shared networks, monopolising bandwidth and causing loss for TCP flows.\n\n**What UDP gives you:**\n\n- **Datagrams are message-oriented**, not stream-oriented. Each `sendto()` call produces exactly one datagram; each `recvfrom()` call returns exactly one datagram. There is no need to frame messages — the message boundary is preserved by the protocol itself (unlike TCP, where you must implement your own length-prefixed or delimiter-based framing).\n- **Broadcast and multicast**: TCP is strictly point-to-point (one sender, one receiver). UDP supports sending to a broadcast address (all hosts on a subnet) or a multicast group (subscribed hosts). This is essential for discovery protocols (mDNS, SSDP, DHCP), media distribution (IPTV), and some game lobby systems.\n- **No head-of-line blocking**: if one datagram is lost, later datagrams are not blocked waiting for it. Each is independent. This matters deeply for real-time applications.\n\n**What you must implement yourself when using UDP:**\n\nApplications that need some reliability on top of UDP must build their own, but only as much as they actually need. DNS simply retransmits the query after a timeout. DHCP does the same. A video codec might request retransmission of keyframes but skip retransmission of inter-frames. A game might implement forward error correction (FEC) — sending redundant data so that a single packet loss can be reconstructed without waiting for a retransmit. QUIC implements full reliability, ordering, and TLS, but does so without TCP's head-of-line blocking."

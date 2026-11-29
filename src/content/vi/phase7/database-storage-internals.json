@@ -1,5 +1,5 @@
 {
-  "sourceHash": "7dacdbeb3d79",
+  "sourceHash": "b0a51cf415d6",
   "title": "Bên trong tầng lưu trữ của database (Database Storage Internals)",
   "tagline": "Byte di chuyển từ RAM xuống đĩa thế nào — page, B+ tree, LSM tree, và write-ahead log gắn kết tất cả lại với nhau.",
   "sections": [
@@ -57,6 +57,41 @@
       "type": "explanation",
       "title": "Write-ahead logging: cơ chế khôi phục sau crash phổ quát",
       "content": "**Durability** — chữ D trong ACID — nghĩa là một khi transaction đã commit, các thay đổi của nó sống sót qua mọi lần crash sau đó. Nhưng data page nằm trong buffer pool ở RAM, và RAM thì mất dữ liệu khi mất điện. Nếu máy crash trước khi các dirty page được ghi xuống đĩa, những thay đổi đó sẽ mất.\n\nGiải pháp là **Write-Ahead Log (WAL)**, trong MySQL còn gọi là **redo log**, trong Cassandra là **commit log**. Quy tắc rất đơn giản: **một dirty data page không được ghi xuống đĩa cho đến khi các bản ghi WAL mô tả thay đổi của nó đã nằm trên đĩa** (mỗi page mang LSN của thay đổi gần nhất, và engine flush WAL tới LSN đó trước). Page có thể được sửa thoải mái trong RAM; thứ giao thức WAL kiểm soát là *thứ tự ghi xuống đĩa*. WAL được ghi tuần tự — luôn nối vào cuối file segment hiện tại — nên nhanh trên cả ổ đĩa quay (không phải seek đầu đọc) lẫn SSD.\n\nKhi một transaction commit, PostgreSQL đảm bảo các bản ghi WAL của transaction đó đã được **fsync** xuống đĩa trước khi trả thành công cho client. Chỉ khi đó commit mới thực sự durable. Các data page thực có thể vẫn còn dirty trong buffer pool — chúng sẽ được ghi xuống đĩa sau, tại một checkpoint.\n\nQuy trình **crash recovery**:\n1. Tìm **checkpoint record** gần nhất trong WAL. Checkpoint là thời điểm mà mọi dirty page tính đến lúc đó được đảm bảo đã nằm trên đĩa.\n2. Bắt đầu từ LSN của checkpoint, **replay tuần tự mọi bản ghi WAL** (pha redo), áp dụng từng thay đổi lên data page. Vì bản ghi WAL là idempotent (mỗi bản ghi được gắn với LSN của page nó nhắm tới), replay một bản ghi đã được ghi xuống đĩa rồi cũng vô hại.\n3. **Undo các transaction chưa commit** (InnoDB và các engine kiểu ARIES khác) — rollback mọi transaction đang dở dang lúc crash bằng cách áp dụng các bản ghi undo của chúng. PostgreSQL không có pha undo: các phiên bản dòng do transaction chưa hoàn tất ghi ra đơn giản là vẫn vô hình, vì những transaction đó chưa bao giờ ghi nhận commit.\n\nWAL còn cho phép **replication**: một server standby có thể nhận bản ghi WAL từ primary và replay liên tục, chỉ chậm hơn primary vài giây (streaming replication). Point-in-time recovery (PITR) lưu trữ các WAL segment để bạn có thể khôi phục database về bất kỳ giây nào trong lịch sử.\n\n**LSN (Log Sequence Number)** là định danh duy nhất, tăng đơn điệu cho mỗi bản ghi WAL. Mỗi page trong data file của PostgreSQL lưu LSN của bản ghi WAL gần nhất đã sửa nó. Trong lúc recovery, nếu LSN của page đã >= LSN của bản ghi WAL đang replay, bản ghi đó được bỏ qua (nó đã được flush trước khi crash)."
+    },
+    {
+      "type": "walkthrough",
+      "title": "Write-ahead logging qua từng bước",
+      "caption": "Chấm xanh dương là thao tác ghi và bản ghi log, chấm xanh lá là phản hồi. Bấm qua từng bước để theo một câu UPDATE: sửa page trong RAM, được ghi log trước khi commit, sống sót qua crash và được replay khi khởi động lại.",
+      "steps": [
+        {
+          "title": "UPDATE đổ bộ vào RAM",
+          "content": "Engine tìm page chứa dòng đó trong **buffer pool** (đọc từ đĩa nếu bị miss) và sửa nó ngay trong RAM. Page giờ là **dirty**: RAM giữ phiên bản mới, còn data file trên đĩa vẫn là bản cũ."
+        },
+        {
+          "title": "Mô tả thay đổi trong WAL",
+          "content": "Thay đổi đó cũng được ghi thành một bản ghi WAL, nối vào cuối log và gắn một **LSN**. Ghi nối là ghi tuần tự nên rẻ trên cả ổ đĩa quay lẫn SSD. Page nhớ LSN của thay đổi gần nhất của nó."
+        },
+        {
+          "title": "COMMIT chờ fsync",
+          "content": "Khi `COMMIT`, PostgreSQL fsync WAL tới bản ghi commit rồi mới báo client là thành công. Data page vẫn đang dirty trong RAM. Không sao cả: log trên đĩa đủ để dựng lại nó."
+        },
+        {
+          "title": "Crash: RAM mất sạch",
+          "content": "Mất điện trước khi dirty page kịp xuống data file. Phiên bản mới của page 42 mất cùng buffer pool, nhưng thay đổi đã commit thì không mất, vì bản ghi WAL của nó đã nằm trên đĩa."
+        },
+        {
+          "title": "Redo từ checkpoint gần nhất",
+          "content": "Khi khởi động lại, quá trình recovery tìm bản ghi checkpoint gần nhất rồi replay lần lượt mọi bản ghi WAL sau đó. Bản ghi nào mà LSN của page đã bằng hoặc vượt qua thì bị bỏ qua, nên replay lại cũng vô hại. PostgreSQL không cần pha undo: các dòng của transaction chưa xong cứ thế vô hình."
+        },
+        {
+          "title": "Checkpoint giới hạn lượng replay",
+          "content": "Khi chạy bình thường, **checkpoint** flush mọi dirty page theo chu kỳ do `checkpoint_timeout` và `max_wal_size` quyết định. Quy tắc WAL vẫn giữ nguyên: page chỉ được ghi sau khi WAL tới LSN của nó đã nằm trên đĩa. Sau một checkpoint, nếu crash thì chỉ phải replay phần phía sau."
+        },
+        {
+          "title": "Cùng một log nuôi standby",
+          "content": "Vì WAL mô tả mọi thay đổi, một standby server có thể nhận và replay nó liên tục, chỉ chậm hơn primary vài giây (streaming replication). Lưu trữ các WAL segment còn cho bạn point-in-time recovery."
+        }
+      ]
     },
     {
       "type": "explanation",

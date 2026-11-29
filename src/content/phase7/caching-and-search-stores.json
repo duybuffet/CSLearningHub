@@ -74,6 +74,264 @@
       "content": "One of the most dangerous failure modes in caching is the **cache stampede** (also called 'thundering herd'). Here is the scenario: a popular key — say, the homepage product listing for an e-commerce site — expires simultaneously in Redis. In the window between expiry and the first successful repopulation, hundreds or thousands of concurrent requests all find the cache empty and all proceed to query the database at the same time. The database, which was handling maybe 10 queries per second from Redis misses under normal load, suddenly gets slammed with 500 queries in the same second. It can crash or degrade severely, causing a cascading failure.\n\nThe root cause is a **thundering herd**: many actors waking up simultaneously to do the same expensive work. There are several mitigation strategies:\n\n**Mutex locking**: When a request finds the cache empty, it tries to acquire a Redis distributed lock (via `SET NX EX`). Only the request that acquires the lock fetches from the database and repopulates the cache. Other requests either wait briefly and retry (spinning), or return a stale value if one is available. This eliminates parallel database fetches but introduces a brief wait for the non-lock-holders.\n\n**Probabilistic early expiration (PER)**: Instead of a hard expiry boundary, each request that reads a key near its expiry time independently decides — with some probability — to refresh it early. The formula typically involves the remaining TTL and a random draw. As the TTL approaches zero, the probability of early refresh increases. The result is that the cache gets refreshed before it expires, staggered across multiple requests, with no stampede window. This technique (often called *XFetch*) was analysed by Vattani, Chierichetti and Lowenstein in 2015. Facebook's memcache deployment solved the same problem differently, with **leases**: on a miss, memcache hands out a lease token to one client, and other clients are told to wait briefly and retry.\n\n**Background refresh**: The application serves the stale value immediately and asynchronously triggers a background job to refresh the cache. The user never sees a slow request; they might see data that is slightly old for one request cycle. This works well for data where brief staleness is acceptable (dashboards, analytics).\n\n**Request coalescing and TTL jitter**: inside one process, collapse concurrent misses for the same key into a single in-flight database call (Go's `singleflight`, a shared promise in Node.js). Across keys, add random jitter to TTLs (e.g. 300 s ± 10%) so thousands of keys written at the same moment — after a deploy or cache flush — do not all expire in the same second.\n\n**Serve stale on miss**: Cache the data indefinitely (no TTL) but store the intended expiry inside the value. When a request reads a key that is past its logical expiry, return the stale value immediately and trigger an async refresh. The first request after expiry is fast (stale data), subsequent requests get fresh data once the background fetch completes."
     },
     {
+      "type": "walkthrough",
+      "title": "Cache-aside, step by step",
+      "caption": "Blue dots are requests, green dots are responses. Step through a cache miss, a hit, an invalidating write, a stampede on an expired hot key, and what happens when Redis itself goes down.",
+      "nodes": [
+        {
+          "id": "users",
+          "label": "Users",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "app",
+          "label": "App server",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "redis",
+          "label": "Redis",
+          "sub": "cache",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "db",
+          "label": "Database",
+          "sub": "source of truth",
+          "kind": "db",
+          "x": 340,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "First read: a cache miss",
+          "content": "The app checks Redis first with `GET user:1001` and gets nothing back. In cache-aside the application is the mediator, so it goes to the database itself and runs the query.",
+          "show": [
+            "users",
+            "app",
+            "redis",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "users",
+              "to": "app",
+              "flow": "forward"
+            },
+            {
+              "from": "app",
+              "to": "redis",
+              "flow": "both",
+              "label": "GET user:1001"
+            },
+            {
+              "from": "app",
+              "to": "db",
+              "flow": "both",
+              "label": "SELECT"
+            }
+          ],
+          "state": {
+            "db": "hot"
+          },
+          "tags": {
+            "redis": "(nil) miss"
+          }
+        },
+        {
+          "title": "Fill the cache with a TTL",
+          "content": "Before answering, the app stores the row: `SET user:1001 '{...}' EX 300`. The TTL is the safety net, so this copy can be stale for at most 300 seconds even if nobody invalidates it.",
+          "show": [
+            "users",
+            "app",
+            "redis",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "users",
+              "to": "app",
+              "flow": "back"
+            },
+            {
+              "from": "app",
+              "to": "redis",
+              "flow": "forward",
+              "label": "SET … EX 300"
+            }
+          ],
+          "state": {
+            "db": "dim"
+          },
+          "tags": {
+            "redis": "TTL 300s"
+          }
+        },
+        {
+          "title": "Every later read is a hit",
+          "content": "For the next 300 seconds every request for this user is answered from Redis memory. The database never sees them, which is the whole point.",
+          "show": [
+            "users",
+            "app",
+            "redis",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "users",
+              "to": "app",
+              "flow": "both"
+            },
+            {
+              "from": "app",
+              "to": "redis",
+              "flow": "both"
+            }
+          ],
+          "state": {
+            "redis": "hot",
+            "db": "dim"
+          },
+          "tags": {
+            "redis": "hit"
+          }
+        },
+        {
+          "title": "A write deletes the key",
+          "content": "When the user changes their profile, the app updates the database and then deletes the cache key. The next read misses and reloads the fresh row. Between the two steps there is a brief window where Redis still holds the old value.",
+          "show": [
+            "users",
+            "app",
+            "redis",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "users",
+              "to": "app",
+              "flow": "forward"
+            },
+            {
+              "from": "app",
+              "to": "db",
+              "flow": "forward",
+              "label": "UPDATE"
+            },
+            {
+              "from": "app",
+              "to": "redis",
+              "flow": "forward",
+              "dashed": true,
+              "label": "DEL user:1001"
+            }
+          ],
+          "tags": {
+            "redis": "key deleted"
+          }
+        },
+        {
+          "title": "A hot key expires: stampede",
+          "content": "Now take the homepage product listing, read by thousands of users. The moment its key expires, every concurrent request misses at once and they all query the database together. A database used to about 10 queries per second from misses suddenly gets 500 in the same second.",
+          "show": [
+            "users",
+            "app",
+            "redis",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "users",
+              "to": "app",
+              "flow": "forward"
+            },
+            {
+              "from": "app",
+              "to": "redis",
+              "flow": "forward"
+            },
+            {
+              "from": "app",
+              "to": "db",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "db": "hot"
+          },
+          "tags": {
+            "redis": "expired",
+            "db": "500 queries/s"
+          }
+        },
+        {
+          "title": "Mutex: only one request refills",
+          "content": "The first request to miss takes a lock with `SET NX EX`. Only it queries the database and refills the key; the others wait briefly and retry, or get a stale value if one is kept. Jittered TTLs and early refresh keep keys from expiring together in the first place.",
+          "show": [
+            "users",
+            "app",
+            "redis",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "users",
+              "to": "app",
+              "flow": "both"
+            },
+            {
+              "from": "app",
+              "to": "redis",
+              "flow": "both",
+              "label": "SET NX lock"
+            },
+            {
+              "from": "app",
+              "to": "db",
+              "flow": "both",
+              "dashed": true
+            }
+          ],
+          "tags": {
+            "redis": "lock held",
+            "db": "1 query"
+          }
+        },
+        {
+          "title": "If Redis goes down",
+          "content": "Cache-aside is resilient: with Redis unreachable, the app falls back to the database for every read. Everything still works, just slower, as long as the database can carry the full load.",
+          "show": [
+            "users",
+            "app",
+            "redis",
+            "db"
+          ],
+          "edges": [
+            {
+              "from": "users",
+              "to": "app",
+              "flow": "both"
+            },
+            {
+              "from": "app",
+              "to": "db",
+              "flow": "both"
+            }
+          ],
+          "state": {
+            "redis": "down",
+            "db": "hot"
+          },
+          "tags": {
+            "db": "all reads"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "Inverted Index: The Engine Behind Full-Text Search",
       "content": "A relational database is optimised for structured queries — find rows where `price < 100` and `category = 'electronics'`. These are **point or range lookups** on indexed columns, and B+ tree indexes handle them beautifully.\n\nFull-text search is a different problem in kind. When a user searches for 'wireless mechanical keyboard', they want:\n1. Every document that mentions any of those words (or related forms like 'keyboards', 'mechanically')\n2. Documents ranked by **relevance** — how well do they match the query?\n3. Fuzzy tolerance — typos, stemming, synonyms\n4. Results in milliseconds across millions of documents\n\nSQL `LIKE '%wireless%'` fails on all four counts: a leading wildcard disables the B+ tree index and forces a full table scan, there is no relevance ranking, and there is no stemming or fuzzy matching.\n\nThe solution is an **inverted index**. During **indexing**, every document is passed through an **analysis pipeline**:\n1. **Tokenisation**: split text into tokens (words). 'Fast wireless keyboard' → ['Fast', 'wireless', 'keyboard']\n2. **Lowercasing**: normalise case → ['fast', 'wireless', 'keyboard']\n3. **Stemming / lemmatisation**: reduce words to their root form → ['fast', 'wireless', 'keyboard'] (here no change, but 'running' → 'run', 'keyboards' → 'keyboard')\n4. **Stop word removal**: remove common words with low discriminating power → remove 'the', 'is', 'a'\n5. **Synonym expansion** (optional): add related terms\n\nThe result of this pipeline is a list of **terms** (normalised tokens). The inverted index maps each term to a **posting list** — an ordered list of document IDs (and optionally: term positions, term frequency counts) where that term appears.\n\nAt **query time**, the search engine applies the same analysis pipeline to the query string, looks up each resulting term in the inverted index, and combines the posting lists — intersecting for AND queries, unioning for OR — to find matching document IDs. Lucene stores the term dictionary as a compact, sorted, prefix-compressed structure (a finite-state transducer), so finding a term costs roughly O(length of the term), followed by an O(k) walk of the posting list, where k is the number of matching documents (skip data lets AND-intersections jump ahead). For a single-term query on a corpus of 100 million documents, this might take a few milliseconds.\n\n**Relevance scoring** is then applied to rank the matching documents. The dominant algorithm is **BM25** (Best Match 25), which extends the earlier TF-IDF formula with saturation and length normalisation:\n- **Term Frequency (TF)**: how often does the query term appear in this document? More occurrences → more relevant, but with diminishing returns (saturation prevents a document from gaming the score by repeating a word 1000 times).\n- **Inverse Document Frequency (IDF)**: how rare is this term across the entire corpus? A term that appears in 90% of documents ('the', 'product') carries little discriminating information; a term that appears in 0.01% of documents is highly distinctive and should be weighted more heavily.\n- **Length normalisation**: shorter documents that mention a term are considered more focused on that term than long documents. A 50-word product description containing 'keyboard' is a better match than a 10,000-word review that also mentions it once.\n\nModern search adds **vector (semantic) search**: documents and queries are embedded as dense vectors and matched by approximate nearest-neighbour search (usually HNSW graphs), which finds 'cordless keyboard' for a 'wireless keyboard' query even with no shared terms. Elasticsearch, OpenSearch and PostgreSQL's pgvector all support it, and **hybrid search** — combining BM25 and vector rankings, for example with reciprocal rank fusion — is now the common default for product search and retrieval-augmented generation (RAG)."

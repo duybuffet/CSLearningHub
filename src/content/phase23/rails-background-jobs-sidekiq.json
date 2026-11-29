@@ -44,6 +44,329 @@
       "caption": "A job's life in Redis. Immediate jobs are a list. Scheduled jobs and retries are sorted sets that a poller drains back into the list when they come due. A job that exhausts its retries goes to the dead set and stays there until a human retries or deletes it."
     },
     {
+      "type": "walkthrough",
+      "title": "One Sidekiq job, step by step",
+      "caption": "Blue dots are the job (or a call it makes), green dots are replies. Step through ChargeOrderJob for order 42: enqueue, fetch, a failed attempt, retry, the dead set, and the enqueue-before-commit bug.",
+      "nodes": [
+        {
+          "id": "app",
+          "label": "Rails app",
+          "sub": "Puma thread",
+          "x": 60,
+          "y": 40
+        },
+        {
+          "id": "pg",
+          "label": "PostgreSQL",
+          "kind": "db",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "queue",
+          "label": "queue:default",
+          "sub": "Redis list",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "retry",
+          "label": "retry set",
+          "sub": "sorted set",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "dead",
+          "label": "dead set",
+          "x": 200,
+          "y": 200
+        },
+        {
+          "id": "worker",
+          "label": "Sidekiq",
+          "sub": "5 threads",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "api",
+          "label": "Payment API",
+          "x": 340,
+          "y": 120
+        }
+      ],
+      "steps": [
+        {
+          "title": "Commit, then enqueue an ID",
+          "content": "The controller commits order 42, then calls `ChargeOrderJob.perform_async(42)`, which does `LPUSH queue:default` with a small JSON payload holding the ID, not the object. The user gets a response right away.",
+          "show": [
+            "app",
+            "pg",
+            "queue",
+            "retry",
+            "dead",
+            "worker",
+            "api"
+          ],
+          "edges": [
+            {
+              "from": "app",
+              "to": "pg",
+              "flow": "forward",
+              "label": "COMMIT"
+            },
+            {
+              "from": "app",
+              "to": "queue",
+              "flow": "forward",
+              "label": "LPUSH"
+            }
+          ],
+          "state": {
+            "queue": "hot"
+          },
+          "tags": {
+            "queue": "1 job: args [42]"
+          }
+        },
+        {
+          "title": "One thread pops it",
+          "content": "Every processor thread blocks on `BRPOP`. Redis hands the job to exactly one of them, atomically. From now on, in open-source Sidekiq, the job lives only in that process's memory.",
+          "show": [
+            "app",
+            "pg",
+            "queue",
+            "retry",
+            "dead",
+            "worker",
+            "api"
+          ],
+          "edges": [
+            {
+              "from": "queue",
+              "to": "worker",
+              "flow": "forward",
+              "label": "BRPOP"
+            }
+          ],
+          "state": {
+            "worker": "hot"
+          },
+          "tags": {
+            "worker": "thread 3 of 5",
+            "queue": "empty"
+          }
+        },
+        {
+          "title": "Re-read the row, do the work",
+          "content": "The job re-reads the order with `Order.find(42)`, so it acts on current data, then calls the payment provider.",
+          "show": [
+            "app",
+            "pg",
+            "queue",
+            "retry",
+            "dead",
+            "worker",
+            "api"
+          ],
+          "edges": [
+            {
+              "from": "worker",
+              "to": "pg",
+              "flow": "both",
+              "label": "find 42"
+            },
+            {
+              "from": "worker",
+              "to": "api",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "worker": "hot"
+          }
+        },
+        {
+          "title": "The call times out",
+          "content": "The payment API does not answer in time and the job raises. Sidekiq writes it to the `retry` sorted set with a score of now + count⁴ + 15 s, so each attempt waits longer than the last.",
+          "show": [
+            "app",
+            "pg",
+            "queue",
+            "retry",
+            "dead",
+            "worker",
+            "api"
+          ],
+          "edges": [
+            {
+              "from": "worker",
+              "to": "api",
+              "dashed": true
+            },
+            {
+              "from": "worker",
+              "to": "retry",
+              "flow": "forward",
+              "label": "ZADD"
+            }
+          ],
+          "state": {
+            "api": "down",
+            "retry": "hot"
+          },
+          "tags": {
+            "api": "timeout",
+            "retry": "retry 1"
+          }
+        },
+        {
+          "title": "The poller puts it back",
+          "content": "A poller in every process checks for due entries (about every 5 seconds on average) and moves the job back onto `queue:default`, where a thread pops it again.",
+          "show": [
+            "app",
+            "pg",
+            "queue",
+            "retry",
+            "dead",
+            "worker",
+            "api"
+          ],
+          "edges": [
+            {
+              "from": "retry",
+              "to": "queue",
+              "flow": "forward",
+              "label": "due"
+            },
+            {
+              "from": "queue",
+              "to": "worker",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "queue": "hot"
+          },
+          "tags": {
+            "retry": "empty"
+          }
+        },
+        {
+          "title": "Running twice must be safe",
+          "content": "Maybe the first attempt charged the card before the timeout. A state guard (`return if order.paid_at?`) and an `Idempotency-Key` on the API call make the second run give the same result as the first. That is at-least-once delivery plus idempotent processing.",
+          "show": [
+            "app",
+            "pg",
+            "queue",
+            "retry",
+            "dead",
+            "worker",
+            "api"
+          ],
+          "edges": [
+            {
+              "from": "worker",
+              "to": "pg",
+              "flow": "both"
+            },
+            {
+              "from": "worker",
+              "to": "api",
+              "flow": "both",
+              "label": "Idempotency-Key"
+            }
+          ],
+          "state": {
+            "worker": "hot"
+          },
+          "tags": {
+            "worker": "paid_at? guard",
+            "api": "same result"
+          }
+        },
+        {
+          "title": "Out of retries: the dead set",
+          "content": "If every retry fails, the job moves to the `dead` set instead of vanishing. Sidekiq keeps the newest 10,000 dead jobs for up to 6 months, and you can retry them by hand from the Web UI once the cause is fixed.",
+          "show": [
+            "app",
+            "pg",
+            "queue",
+            "retry",
+            "dead",
+            "worker",
+            "api"
+          ],
+          "edges": [
+            {
+              "from": "worker",
+              "to": "retry",
+              "flow": "forward"
+            },
+            {
+              "from": "retry",
+              "to": "dead",
+              "flow": "forward",
+              "label": "exhausted"
+            }
+          ],
+          "state": {
+            "dead": "hot",
+            "api": "down"
+          },
+          "tags": {
+            "dead": "10k jobs, 6 months"
+          }
+        },
+        {
+          "title": "The enqueue-before-commit bug",
+          "content": "Now push the job **inside** the transaction. Sidekiq can pop it within a millisecond, before `COMMIT`, and `Order.find(42)` finds nothing because the row is not visible yet. Enqueue in `after_commit` or turn on `enqueue_after_transaction_commit`.",
+          "show": [
+            "app",
+            "pg",
+            "queue",
+            "retry",
+            "dead",
+            "worker",
+            "api"
+          ],
+          "edges": [
+            {
+              "from": "app",
+              "to": "pg",
+              "dashed": true,
+              "label": "BEGIN"
+            },
+            {
+              "from": "app",
+              "to": "queue",
+              "flow": "forward",
+              "label": "LPUSH"
+            },
+            {
+              "from": "queue",
+              "to": "worker",
+              "flow": "forward"
+            },
+            {
+              "from": "worker",
+              "to": "pg",
+              "flow": "both"
+            }
+          ],
+          "state": {
+            "worker": "hot"
+          },
+          "tags": {
+            "app": "inside BEGIN",
+            "pg": "0 rows: no COMMIT",
+            "worker": "RecordNotFound"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "Concurrency, Threads and Connection-Pool Math",
       "content": "Every thread that touches Active Record needs a database connection. The pool is **per process**, and in Rails 8.1 it is set by `max_connections:` in `database.yml` (older apps use `pool:`). The generated value is `ENV.fetch(\"RAILS_MAX_THREADS\") { 5 }`.\n\n**Classic production bug.** Puma runs with `RAILS_MAX_THREADS=3`. Sidekiq runs with `concurrency: 10`, but it reads the same `database.yml`, so its pool is 3. Seven threads queue for a connection and fail with `ActiveRecord::ConnectionTimeoutError: could not obtain a connection from the pool within 5.000 seconds`. Fix it by setting `RAILS_MAX_THREADS` to the Sidekiq concurrency in the Sidekiq container, or by making the pool at least concurrency + a few.\n\n**Count total connections against the database limit.** PostgreSQL defaults to `max_connections = 100`, and managed databases often allow fewer per GB of RAM:\n\n| Fleet | Formula | Connections |\n|---|---|---|\n| Web: 4 containers × 2 Puma workers × 3 threads | 4 × 2 × 3 | 24 |\n| Sidekiq: 3 processes × concurrency 10 | 3 × 10 | 30 |\n| Migrations, consoles, cron, monitoring | headroom | ~10 |\n| **Total** | | **~64** |\n\nDouble the fleet during a deploy, when old and new containers overlap, and you hit 100+. Past that point, put **PgBouncer** in transaction-pooling mode in front of Postgres, or cap concurrency.\n\n**Choosing concurrency.** I/O-heavy jobs (HTTP calls, email) do well at 10–25 threads per process. Mixed jobs do well around 5–10. CPU-heavy jobs want 1–3 threads and more processes. Rising latency together with high CPU means you need more processes, not more threads. Rising latency with idle CPU and connection timeouts means your pool or the database is the limit."

@@ -69,6 +69,261 @@
       "caption": "The threadpool is one shared FIFO queue. When four long hashes occupy all threads, a 1 ms file read waits behind them even though the event loop itself is idle."
     },
     {
+      "type": "walkthrough",
+      "title": "Kernel, threadpool and loop, step by step",
+      "caption": "Blue dots are work being handed off, green dots are completions coming back to the main thread. Step through which async work waits where, and what happens when the pool or the loop is busy.",
+      "nodes": [
+        {
+          "id": "main",
+          "label": "Event loop",
+          "sub": "main thread",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "kernel",
+          "label": "epoll/kqueue",
+          "sub": "kernel",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "socks",
+          "label": "Sockets",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "queue",
+          "label": "Work queue",
+          "sub": "FIFO",
+          "x": 200,
+          "y": 200
+        },
+        {
+          "id": "pool",
+          "label": "Threadpool",
+          "sub": "4 threads",
+          "x": 340,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "Sockets wait in the kernel",
+          "content": "libuv puts every socket in non-blocking mode and asks the kernel to report when any of them is readable. 10,000 idle keep-alive connections cost no threads, and with nothing ready the poll phase sleeps, so an idle server sits near 0% CPU.",
+          "show": [
+            "main",
+            "kernel",
+            "socks"
+          ],
+          "edges": [
+            {
+              "from": "main",
+              "to": "kernel",
+              "dashed": true,
+              "label": "watch fds"
+            },
+            {
+              "from": "kernel",
+              "to": "socks"
+            }
+          ],
+          "tags": {
+            "kernel": "10,000 fds",
+            "main": "idle"
+          }
+        },
+        {
+          "title": "A socket becomes readable",
+          "content": "Data arrives on one connection. The kernel reports it, and in the **poll** phase the loop runs that socket's callback on the main thread. No extra thread was ever involved.",
+          "show": [
+            "main",
+            "kernel",
+            "socks"
+          ],
+          "edges": [
+            {
+              "from": "socks",
+              "to": "kernel",
+              "flow": "forward"
+            },
+            {
+              "from": "kernel",
+              "to": "main",
+              "flow": "forward",
+              "label": "readable"
+            }
+          ],
+          "state": {
+            "main": "hot"
+          },
+          "tags": {
+            "main": "poll: run callback"
+          }
+        },
+        {
+          "title": "Files go to the threadpool",
+          "content": "A regular file is always \"ready\" to epoll, so readiness does not help. `fs.readFile` is queued for the libuv threadpool, and one of the four threads makes the blocking call while the loop keeps serving sockets.",
+          "show": [
+            "main",
+            "kernel",
+            "socks",
+            "queue",
+            "pool"
+          ],
+          "edges": [
+            {
+              "from": "main",
+              "to": "queue",
+              "flow": "forward",
+              "label": "fs.readFile"
+            },
+            {
+              "from": "queue",
+              "to": "pool",
+              "flow": "forward"
+            }
+          ],
+          "tags": {
+            "pool": "1/4 busy"
+          }
+        },
+        {
+          "title": "The completion comes back",
+          "content": "When the thread finishes, libuv notifies the loop. The `readFile` callback then runs on the main thread during the next poll phase, just like a socket callback.",
+          "show": [
+            "main",
+            "kernel",
+            "socks",
+            "queue",
+            "pool"
+          ],
+          "edges": [
+            {
+              "from": "main",
+              "to": "pool",
+              "flow": "back",
+              "label": "done"
+            }
+          ],
+          "tags": {
+            "pool": "0/4 busy",
+            "main": "callback in poll"
+          }
+        },
+        {
+          "title": "Eight hashes, four threads",
+          "content": "A burst of eight `crypto.pbkdf2` calls fills all four threads; four more hashes wait in the queue, and so does an unrelated `fs.open`. The loop itself is fine, yet some requests are slow. A slow `dns.lookup` causes exactly the same queueing.",
+          "show": [
+            "main",
+            "kernel",
+            "socks",
+            "queue",
+            "pool"
+          ],
+          "edges": [
+            {
+              "from": "main",
+              "to": "queue",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "pool",
+              "flow": "forward"
+            },
+            {
+              "from": "socks",
+              "to": "kernel",
+              "flow": "forward"
+            },
+            {
+              "from": "kernel",
+              "to": "main",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "pool": "hot",
+            "queue": "hot"
+          },
+          "tags": {
+            "pool": "4/4 busy",
+            "queue": "#5-#8, fs.open",
+            "main": "loop delay OK"
+          }
+        },
+        {
+          "title": "Synchronous work blocks everything",
+          "content": "Now the main thread runs `crypto.pbkdf2Sync` itself. Sockets become readable, but nobody runs their callbacks until the call returns: no request is answered, and a liveness probe may decide the process is dead.",
+          "show": [
+            "main",
+            "kernel",
+            "socks"
+          ],
+          "edges": [
+            {
+              "from": "socks",
+              "to": "kernel",
+              "flow": "forward"
+            },
+            {
+              "from": "kernel",
+              "to": "main",
+              "dashed": true,
+              "label": "waiting"
+            }
+          ],
+          "state": {
+            "main": "hot"
+          },
+          "tags": {
+            "main": "pbkdf2Sync()",
+            "kernel": "3 sockets ready"
+          }
+        },
+        {
+          "title": "The whole picture",
+          "content": "Network I/O waits in the kernel for free. `fs`, `dns.lookup`, async crypto and zlib share the pool, sized by `UV_THREADPOOL_SIZE` at process start. The main thread should only run short callbacks; keep `*Sync` calls and heavy CPU work off it.",
+          "show": [
+            "main",
+            "kernel",
+            "socks",
+            "queue",
+            "pool"
+          ],
+          "edges": [
+            {
+              "from": "socks",
+              "to": "kernel",
+              "flow": "forward"
+            },
+            {
+              "from": "kernel",
+              "to": "main",
+              "flow": "forward"
+            },
+            {
+              "from": "main",
+              "to": "queue",
+              "flow": "forward"
+            },
+            {
+              "from": "queue",
+              "to": "pool",
+              "flow": "forward"
+            }
+          ],
+          "tags": {
+            "kernel": "network I/O",
+            "pool": "fs, dns, crypto",
+            "main": "short callbacks"
+          }
+        }
+      ]
+    },
+    {
       "type": "code_example",
       "language": "javascript",
       "label": "Example",

@@ -37,6 +37,226 @@
       "content": "Even with asynchronous replication running smoothly, there is always a brief window where a follower has not yet applied the latest writes from the leader. Reading from a follower in this window returns stale data — a violation of **read-your-own-writes consistency**. This is one of the most common bugs in distributed systems: a user submits a form, the write goes to the leader, but the subsequent page load reads from a lagging follower and the user sees the old data, concluding their update was lost.\n\nThree practically useful consistency models exist on the spectrum between strong and eventual:\n\n**Read-your-own-writes (read-after-write consistency)**: a client always reads the effects of its own previous writes. Achieved by routing a user's reads to the leader for a short window after their write (e.g., one second), or by tracking the write's logical timestamp and only routing to a follower that has caught up to that timestamp. PostgreSQL's `pg_wal_lsn_diff` and MySQL's GTID can implement this.\n\n**Monotonic reads**: once a client has read a value at time T, it will never see an older value in subsequent reads. Without this, a client refreshing a page might see the latest version, then see an older version (if routed to a more lagging replica), giving a disorienting time-travel experience. Implement by sticky-routing a user's reads to the same replica.\n\n**Consistent prefix reads**: if a sequence of writes happens in order, any reader sees them in the same order. Violating this means a reader could see an answer to a question before seeing the question — causality is broken. Particularly problematic in partitioned systems where different partitions can have different replication lags.\n\nThese properties together approximate **causal consistency**: operations that are causally related appear in causal order, even on replicas. True strong consistency (linearizability) requires reads to always go to the leader or use quorum reads — expensive but sometimes necessary for financial or inventory systems."
     },
     {
+      "type": "walkthrough",
+      "title": "Leader-follower replication, step by step",
+      "caption": "Blue dots are writes and log entries, green dots are replies. Step through a semi-synchronous write, a lagging follower that serves a stale read, and a failover to the up-to-date follower.",
+      "nodes": [
+        {
+          "id": "client",
+          "label": "Client",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "leader",
+          "label": "Leader",
+          "sub": "accepts writes",
+          "kind": "db",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "f1",
+          "label": "Follower 1",
+          "sub": "sync",
+          "kind": "db",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "f2",
+          "label": "Follower 2",
+          "sub": "async",
+          "kind": "db",
+          "x": 340,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "Only the leader takes writes",
+          "content": "The client sends `name=Alice` to the leader, the one node that accepts writes. The leader applies it and records it as entry #42 in its replication log (the WAL in PostgreSQL, the binlog in MySQL).",
+          "show": [
+            "client",
+            "leader",
+            "f1",
+            "f2"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "leader",
+              "flow": "forward",
+              "label": "name=Alice"
+            }
+          ],
+          "state": {
+            "leader": "hot"
+          },
+          "tags": {
+            "leader": "entry #42",
+            "f1": "at #41",
+            "f2": "at #41"
+          }
+        },
+        {
+          "title": "The sync follower must confirm",
+          "content": "In a **semi-synchronous** setup the leader ships #42 to Follower 1 and waits for its ACK before telling the client the write succeeded. If the leader dies a moment later, a durable copy already exists elsewhere.",
+          "show": [
+            "client",
+            "leader",
+            "f1",
+            "f2"
+          ],
+          "edges": [
+            {
+              "from": "leader",
+              "to": "f1",
+              "flow": "both",
+              "label": "#42 / ACK"
+            },
+            {
+              "from": "client",
+              "to": "leader",
+              "flow": "back",
+              "label": "confirmed"
+            }
+          ],
+          "tags": {
+            "leader": "entry #42",
+            "f1": "at #42",
+            "f2": "at #41"
+          }
+        },
+        {
+          "title": "The async follower lags behind",
+          "content": "Follower 2 gets the same entry in the background. The leader did not wait for it, so it can be a few seconds behind, and that gap is **replication lag**.",
+          "show": [
+            "client",
+            "leader",
+            "f1",
+            "f2"
+          ],
+          "edges": [
+            {
+              "from": "leader",
+              "to": "f2",
+              "flow": "forward",
+              "dashed": true,
+              "label": "#42 (async)"
+            }
+          ],
+          "state": {
+            "f2": "dim"
+          },
+          "tags": {
+            "f1": "at #42",
+            "f2": "lag 2s, at #41"
+          }
+        },
+        {
+          "title": "Reading your write from a lagging follower",
+          "content": "The page reload is routed to Follower 2, which has not applied #42 yet. The user sees their old name and concludes the update was lost. This breaks **read-your-own-writes** consistency.",
+          "show": [
+            "client",
+            "leader",
+            "f1",
+            "f2"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "f2",
+              "flow": "both",
+              "label": "read name"
+            }
+          ],
+          "state": {
+            "f2": "hot"
+          },
+          "tags": {
+            "f2": "returns old name"
+          }
+        },
+        {
+          "title": "Fix: route recent writers to the leader",
+          "content": "For a short window after a user writes (say one second), send that user's reads to the leader, or only to a follower that has caught up to the write's position. Sticky-routing a user to one replica also gives **monotonic reads**.",
+          "show": [
+            "client",
+            "leader",
+            "f1",
+            "f2"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "leader",
+              "flow": "both",
+              "label": "read name"
+            }
+          ],
+          "state": {
+            "leader": "hot",
+            "f2": "dim"
+          },
+          "tags": {
+            "leader": "has #42",
+            "f2": "at #41"
+          }
+        },
+        {
+          "title": "The leader fails",
+          "content": "Heartbeats from the leader stop arriving. After a timeout, failover begins. The follower to promote is the most up-to-date one: Follower 1, which holds every acknowledged write.",
+          "show": [
+            "client",
+            "leader",
+            "f1",
+            "f2"
+          ],
+          "edges": [],
+          "state": {
+            "leader": "down"
+          },
+          "tags": {
+            "leader": "no heartbeat",
+            "f1": "at #42",
+            "f2": "at #41"
+          }
+        },
+        {
+          "title": "Promote, fence, reroute",
+          "content": "Follower 1 becomes the leader, Follower 2 now replicates from it, and clients send writes to the new address. The old leader is **fenced** first (STONITH, a revoked lease or a fencing token), so if it was only cut off and comes back, it cannot accept writes too and cause split-brain.",
+          "show": [
+            "client",
+            "leader",
+            "f1",
+            "f2"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "f1",
+              "flow": "both"
+            },
+            {
+              "from": "f1",
+              "to": "f2",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "leader": "down",
+            "f1": "hot"
+          },
+          "tags": {
+            "leader": "fenced",
+            "f1": "new leader",
+            "f2": "catching up"
+          }
+        }
+      ]
+    },
+    {
       "type": "explanation",
       "title": "Multi-Leader Replication: Writing Across Data Centers",
       "content": "**Multi-leader replication** (active-active, multi-master) allows multiple nodes to accept writes simultaneously. Each leader replicates its writes to all other leaders asynchronously. The primary motivation is **geo-distributed write performance**: if your users span Europe and North America, routing all writes to a single leader in one region forces every user in the other region to pay a cross-Atlantic round trip (~70–150 ms) on every write. With a leader in each region, users write to their local leader (sub-10ms) and the write replicates cross-region in the background.\n\nThe fundamental complication is **write conflicts**: two leaders can accept different writes to the same record concurrently. User A changes their email to `alice@new.com` on the EU leader; user B (or a bug) changes the same field to `alice@old.com` on the US leader — both changes are valid locally but incompatible globally. The system must resolve the conflict before the data can converge.\n\nConflict resolution strategies:\n- **Last-write-wins (LWW)**: each write carries a timestamp; the highest timestamp wins. Simple but silently drops data — whichever concurrent write loses is discarded without any error to the client. Dangerous for critical data.\n- **Application-level merge**: the application receives both conflicting versions and merges them. Google Docs uses operational transformation (OT) to merge concurrent document edits without losing content. Complex to implement but correct.\n- **CRDTs (Conflict-free Replicated Data Types)**: data structures designed so concurrent updates can always be merged automatically without conflicts. Counters, sets, and maps have CRDT implementations. Used in Redis Enterprise Active-Active, Riak data types, and Automerge/Yjs-based apps.\n\nMulti-leader is used in: CouchDB, active-active MySQL setups, calendar apps that need offline write support (sync on reconnect), and collaborative editing tools. The added complexity means most applications avoid it unless geographically distributed write performance is a hard requirement."

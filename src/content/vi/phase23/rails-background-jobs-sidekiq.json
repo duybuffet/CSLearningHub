@@ -1,5 +1,5 @@
 {
-  "sourceHash": "f3d0f6aa06f3",
+  "sourceHash": "bd9338cdea12",
   "title": "Background job và Sidekiq",
   "tagline": "Đưa việc chậm ra khỏi request mà không làm mất job, không lỡ tay chạy một job hai lần, không làm sập database: Active Job, Sidekiq, Solid Queue và những thói quen giữ chúng an toàn.",
   "sections": [
@@ -34,6 +34,45 @@
     {
       "type": "diagram",
       "caption": "Vòng đời của một job trong Redis. Job chạy ngay là một list. Scheduled job và retry là các sorted set được poller xả về list khi đến hạn. Job dùng hết lượt retry sẽ vào dead set và nằm đó cho tới khi có người retry hoặc xoá."
+    },
+    {
+      "type": "walkthrough",
+      "title": "Một job Sidekiq qua từng bước",
+      "caption": "Chấm xanh dương là job (hoặc lời gọi nó thực hiện), chấm xanh lá là phản hồi. Bấm qua từng bước để xem ChargeOrderJob cho order 42: enqueue, fetch, một lần chạy lỗi, retry, dead set, và bug enqueue trước khi commit.",
+      "steps": [
+        {
+          "title": "Commit rồi mới enqueue một ID",
+          "content": "Controller commit order 42, rồi gọi `ChargeOrderJob.perform_async(42)`, lệnh này thực hiện `LPUSH queue:default` với một payload JSON nhỏ chứa ID, không phải cả object. Người dùng nhận response ngay lập tức."
+        },
+        {
+          "title": "Một thread lấy job ra",
+          "content": "Mọi processor thread đều block trên `BRPOP`. Redis giao job cho đúng một thread, một cách atomic. Từ lúc này, với Sidekiq bản open-source, job chỉ còn tồn tại trong bộ nhớ của process đó."
+        },
+        {
+          "title": "Đọc lại row, làm việc",
+          "content": "Job đọc lại order bằng `Order.find(42)`, nên nó làm việc trên dữ liệu hiện tại, rồi gọi tới nhà cung cấp thanh toán."
+        },
+        {
+          "title": "Lời gọi bị timeout",
+          "content": "Payment API không trả lời kịp và job raise lỗi. Sidekiq ghi nó vào sorted set `retry` với score là now + count⁴ + 15 s, nên mỗi lần thử sau phải chờ lâu hơn lần trước."
+        },
+        {
+          "title": "Poller đưa job trở lại",
+          "content": "Mỗi process có một poller kiểm tra các entry đến hạn (trung bình khoảng 5 giây một lần) và chuyển job về lại `queue:default`, nơi một thread lại lấy nó ra."
+        },
+        {
+          "title": "Chạy hai lần phải an toàn",
+          "content": "Có thể lần chạy đầu đã trừ tiền thẻ trước khi timeout. Một state guard (`return if order.paid_at?`) và một `Idempotency-Key` trong lời gọi API khiến lần chạy thứ hai cho cùng kết quả với lần đầu. Đó chính là at-least-once delivery cộng với xử lý idempotent."
+        },
+        {
+          "title": "Hết lượt retry: dead set",
+          "content": "Nếu mọi lần retry đều lỗi, job chuyển sang `dead` set thay vì biến mất. Sidekiq giữ 10.000 dead job mới nhất trong tối đa 6 tháng, và bạn có thể retry tay từ Web UI sau khi đã sửa nguyên nhân."
+        },
+        {
+          "title": "Bug enqueue trước khi commit",
+          "content": "Giờ thử push job **bên trong** transaction. Sidekiq có thể lấy job ra chỉ trong một mili giây, trước cả `COMMIT`, và `Order.find(42)` không tìm thấy gì vì row chưa visible. Hãy enqueue trong `after_commit` hoặc bật `enqueue_after_transaction_commit`."
+        }
+      ]
     },
     {
       "type": "explanation",
