@@ -9,7 +9,8 @@ export type SectionType =
   | 'code_example'
   | 'code_concept'
   | 'callout'
-  | 'key_takeaways';
+  | 'key_takeaways'
+  | 'walkthrough';
 
 export type CalloutVariant = 'tip' | 'warning' | 'info';
 
@@ -34,6 +35,46 @@ export interface ContentSection {
   mermaid?: string;
   /** diagram caption shown beneath the rendered figure */
   caption?: string;
+  /** walkthrough: every box that appears in any step, at a fixed position */
+  nodes?: WalkthroughNode[];
+  /** walkthrough: one full scene per step, read with Prev / Next */
+  steps?: WalkthroughStep[];
+}
+
+// ── Walkthrough figure: a small system diagram you step through ──
+export type WalkthroughNodeKind = 'box' | 'db';
+export type WalkthroughNodeState = 'hot' | 'down' | 'dim';
+
+export interface WalkthroughNode {
+  id: string;
+  label: string;
+  /** small second line, e.g. "10.0.0.2" */
+  sub?: string;
+  kind?: WalkthroughNodeKind;
+  /** centre, in the 400×240 figure grid */
+  x: number;
+  y: number;
+}
+
+export interface WalkthroughEdge {
+  from: string;
+  to: string;
+  label?: string;
+  /** moving dots: forward = from→to, back = to→from */
+  flow?: 'forward' | 'back' | 'both';
+  dashed?: boolean;
+}
+
+export interface WalkthroughStep {
+  title: string;
+  /** prose shown under the figure for this step */
+  content: string;
+  /** node ids drawn in this step (others fade out) */
+  show: string[];
+  edges?: WalkthroughEdge[];
+  state?: Record<string, WalkthroughNodeState>;
+  /** short note above a node, e.g. "CPU 95%" */
+  tags?: Record<string, string>;
 }
 
 export type QuizQuestionType = 'mcq';
@@ -78,6 +119,8 @@ export interface CurriculumTopic {
   title: string;
   /** path relative to src/content, e.g. "phase1/week1-...json"; omitted if not yet generated */
   file?: string;
+  /** outside lessons on the same idea, listed at the end of the chapter */
+  references?: PhaseReference[];
 }
 
 export interface CurriculumWeek {
@@ -86,11 +129,20 @@ export interface CurriculumWeek {
   topics: CurriculumTopic[];
 }
 
+/** External course/book/lesson to go deeper; listed at the end of a part (contents) or a chapter */
+export interface PhaseReference {
+  title: string;
+  url: string;
+  /** one short line, English only: what to watch and why */
+  note?: string;
+}
+
 export interface CurriculumPhase {
   id: string; // "phase1"
   title: string;
   icon: string;
   weeks: CurriculumWeek[];
+  references?: PhaseReference[];
 }
 
 export interface Curriculum {
@@ -118,6 +170,8 @@ export interface OverlaySection {
   caption?: string;
   label?: string;
   items?: string[];
+  /** walkthrough step text, same order as the English steps */
+  steps?: { title: string; content: string }[];
 }
 
 export interface TopicOverlay {

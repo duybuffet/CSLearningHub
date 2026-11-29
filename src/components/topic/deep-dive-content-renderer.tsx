@@ -2,6 +2,7 @@ import type { ContentSection, CalloutVariant } from '@/types/content-schema-type
 import { MermaidDiagramRenderer } from '@/components/ui/mermaid-diagram-renderer';
 import { SyntaxHighlightedCodeBlock } from '@/components/ui/syntax-highlighted-code-block';
 import { ProseMarkdownRenderer } from './prose-markdown-renderer';
+import { WalkthroughFigure } from './walkthrough-figure';
 import { useT, type StringKey } from '@/lib/ui-strings';
 
 interface DeepDiveContentRendererProps {
@@ -16,6 +17,7 @@ const COMPACT_TYPES = new Set<string>([
   'callout',
   'code_concept',
   'key_takeaways',
+  'walkthrough',
 ]);
 
 // Margin-note style asides: a colored rule plus a plain-language label.
@@ -69,6 +71,9 @@ function SectionBlock({ section, first }: { section: ContentSection; first: bool
 
     case 'key_takeaways':
       return <KeyTakeaways section={section} />;
+
+    case 'walkthrough':
+      return <WalkthroughFigure section={section} />;
 
     default:
       return null;

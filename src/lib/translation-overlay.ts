@@ -27,7 +27,7 @@ export function localizedTopicTitle(file: string | undefined, englishTitle: stri
 export function applyOverlay(topic: TopicContent, overlay: TopicOverlay): TopicContent | null {
   const aligned =
     overlay.sections.length === topic.sections.length &&
-    overlay.sections.every((o, i) => o.type === topic.sections[i].type) &&
+    overlay.sections.every((o, i) => o.type === topic.sections[i].type && o.steps?.length === topic.sections[i].steps?.length) &&
     overlay.quiz.length === topic.quiz.length &&
     overlay.quiz.every((o, i) => o.id === topic.quiz[i].id && o.options.length === topic.quiz[i].options.length);
   if (!aligned) return null;
@@ -37,8 +37,11 @@ export function applyOverlay(topic: TopicContent, overlay: TopicOverlay): TopicC
     title: overlay.title,
     tagline: overlay.tagline,
     sections: topic.sections.map((s, i) => {
-      const { type: _type, ...text } = overlay.sections[i];
-      return { ...s, ...text };
+      const { type: _type, steps, ...text } = overlay.sections[i];
+      // Walkthrough steps: translated text over the English scene (nodes, edges, state)
+      return steps && s.steps
+        ? { ...s, ...text, steps: s.steps.map((st, j) => ({ ...st, ...steps[j] })) }
+        : { ...s, ...text };
     }),
     quiz: topic.quiz.map((q, i) => ({
       ...q,

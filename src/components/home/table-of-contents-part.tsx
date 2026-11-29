@@ -3,6 +3,7 @@ import type { CurriculumPhase, TopicProgress } from '@/types/content-schema-type
 import { topicIdFor, topicsInPhase } from '@/lib/content-loader';
 import { localizedPhaseTitle, localizedTopicTitle } from '@/lib/translation-overlay';
 import { useT } from '@/lib/ui-strings';
+import { FurtherReadingLinkList } from '@/components/ui/further-reading-link-list';
 
 interface TableOfContentsPartProps {
   phase: CurriculumPhase;
@@ -74,6 +75,11 @@ export function TableOfContentsPart({ phase, partNumber, progress, open, onToggl
             );
           })}
       </ol>
+
+      {/* Like a textbook's "further reading" at the end of a part */}
+      {open && phase.references?.length ? (
+        <FurtherReadingLinkList references={phase.references} className="pb-5 pl-11 pr-1" />
+      ) : null}
     </section>
   );
 }

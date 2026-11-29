@@ -7,13 +7,17 @@ import crypto from 'node:crypto';
 /** Fields a translator should translate, per section type. */
 const SECTION_TEXT_FIELDS = ['title', 'content', 'explanation', 'caption', 'label', 'items'];
 
+/** Reader-facing text of one section; walkthrough steps keep only title + content. */
+function sectionText(s) {
+  const out = { type: s.type };
+  for (const k of SECTION_TEXT_FIELDS) if (s[k] !== undefined && s[k] !== '') out[k] = s[k];
+  if (s.steps) out.steps = s.steps.map(({ title, content }) => ({ title, content }));
+  return out;
+}
+
 /** Build an overlay skeleton (English text in place) from an English topic. */
 export function overlaySkeleton(topic) {
-  const sections = topic.sections.map((s) => {
-    const out = { type: s.type };
-    for (const k of SECTION_TEXT_FIELDS) if (s[k] !== undefined && s[k] !== '') out[k] = s[k];
-    return out;
-  });
+  const sections = topic.sections.map(sectionText);
   const overlay = {
     sourceHash: sourceHash(topic),
     title: topic.title,
@@ -30,11 +34,7 @@ export function sourceHash(topic) {
   const skeleton = {
     title: topic.title,
     tagline: topic.tagline,
-    sections: topic.sections.map((s) => {
-      const out = { type: s.type };
-      for (const k of SECTION_TEXT_FIELDS) if (s[k] !== undefined && s[k] !== '') out[k] = s[k];
-      return out;
-    }),
+    sections: topic.sections.map(sectionText),
     quiz: topic.quiz.map((q) => [q.question, q.options, q.explanation]),
     visualizerCaption: topic.visualizer?.caption ?? '',
   };
@@ -67,6 +67,8 @@ export function overlayMismatches(topic, overlay) {
       if (has && (o[k] === undefined || o[k] === '')) problems.push(`#${i} missing ${k}`);
     }
     if (s.items && (!Array.isArray(o.items) || o.items.length !== s.items.length)) problems.push(`#${i} items count differs`);
+    if (s.steps && (!Array.isArray(o.steps) || o.steps.length !== s.steps.length)) problems.push(`#${i} steps count differs`);
+    else s.steps?.forEach((_, j) => { if (!o.steps[j].title?.trim() || !o.steps[j].content?.trim()) problems.push(`#${i} step ${j} missing text`); });
     for (const k of ['content', 'explanation']) {
       if (!s[k]) continue;
       const en = codeFragments(s[k]);

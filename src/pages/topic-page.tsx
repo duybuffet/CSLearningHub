@@ -19,6 +19,7 @@ import { DeepDiveContentRenderer } from '@/components/topic/deep-dive-content-re
 import { QuizSection } from '@/components/topic/quiz-section';
 import { ViewModeToggle } from '@/components/topic/view-mode-toggle';
 import { useProgressStore } from '@/store/progress-store-with-persist';
+import { FurtherReadingLinkList } from '@/components/ui/further-reading-link-list';
 
 export function TopicPage() {
   const { phaseId, topicSlug } = useParams<{ phaseId: string; topicSlug: string }>();
@@ -132,6 +133,10 @@ export function TopicPage() {
       )}
 
       <DeepDiveContentRenderer sections={topic.sections} mode={viewMode} />
+
+      {entry!.topic.references?.length ? (
+        <FurtherReadingLinkList references={entry!.topic.references} className="mb-8 max-w-prose border-t border-border-subtle pt-5" />
+      ) : null}
 
       {/* Scroll sentinel — triggers markRead when visible */}
       <div ref={sentinelRef} aria-hidden="true" className="h-1" />
