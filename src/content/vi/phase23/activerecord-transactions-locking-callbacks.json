@@ -1,11 +1,11 @@
 {
-  "sourceHash": "84a955f36bbb",
+  "sourceHash": "2c2b5a51b6dc",
   "title": "ActiveRecord: Transaction, Locking & Callback",
   "tagline": "Giữ đúng tiền, tồn kho và tính unique khi chạy đồng thời, đưa side effect ra khỏi transaction, và đổi schema mà không downtime.",
   "sections": [
     {
       "type": "intro",
-      "content": "Những bug làm mất tiền thật trong app Rails hiếm khi là lỗi cú pháp. Đó là khách hàng bị trừ tiền hai lần vì hai request chạy đua nhau, email chào mừng gửi cho một lượt đăng ký đã bị rollback, một job chạy trước khi record nó cần được commit, một email \"unique\" tồn tại hai lần, hoặc một migration khóa bảng `orders` bốn phút đúng giờ cao điểm. Tất cả đều đến từ cùng vài cơ chế, và interviewer cho vị trí Rails senior hỏi đúng những thứ này.\n\nChương này là tầng Rails nằm trên lý thuyết database ở phase 7 (ACID, isolation level, MVCC, row lock). Nó bao gồm:\n- **transaction block**: cái gì commit, cái gì rollback, và sự bất ngờ của `ActiveRecord::Rollback`,\n- **transaction lồng nhau và savepoint** (`requires_new: true`),\n- chuỗi **callback**, `after_commit` vs `after_save`, và **enqueue job an toàn**,\n- **cạm bẫy của callback** và các phương án thay thế: service object và form object,\n- **race condition** (double spend, lost update) và cách sửa: atomic update, **pessimistic locking** (`lock`, `with_lock`, `FOR UPDATE`), **optimistic locking** (`lock_version`),\n- **tính unique khi chạy đồng thời**: `find_or_create_by` vs `create_or_find_by`, unique index, và vì sao validation không phải constraint,\n- **zero-downtime migration**: index concurrently, `ignored_columns`, NOT NULL an toàn, backfill, `strong_migrations`.\n\nVí dụ dùng PostgreSQL và Rails hiện tại (8.1). Chỗ nào hành vi thay đổi giữa các phiên bản thì phiên bản được ghi rõ."
+      "content": "Những bug làm mất tiền thật trong app Rails hiếm khi là lỗi cú pháp. Đó là khách hàng bị trừ tiền hai lần vì hai request chạy đua nhau, email chào mừng gửi cho một lượt đăng ký đã bị rollback, một job chạy trước khi record nó cần được commit, một email \"unique\" tồn tại hai lần, hoặc một migration khóa bảng `orders` bốn phút đúng giờ cao điểm. Tất cả đều đến từ cùng vài cơ chế, và interviewer cho vị trí Rails senior hỏi đúng những thứ này.\n\nVí dụ dùng PostgreSQL và Rails hiện tại (8.1). Chỗ nào hành vi thay đổi giữa các phiên bản thì phiên bản được ghi rõ."
     },
     {
       "type": "diagram",
@@ -14,7 +14,7 @@
     {
       "type": "analogy",
       "title": "Giao dịch viên ngân hàng và máy phát số",
-      "content": "Transaction là một giao dịch viên ghi mọi bước chuyển tiền của bạn lên một tờ phiếu nháp và chỉ đóng dấu ở cuối. Nếu có gì trục trặc, tờ phiếu vào sọt rác và sổ cái chưa từng thay đổi. **Savepoint** là các vạch bút chì trên tờ phiếu: \"nếu phần này hỏng thì tẩy về tới đây, giữ phần còn lại\".\n\n**Locking** là chuyện hai giao dịch viên phục vụ hai khách dùng chung một tài khoản. Pessimistic locking là giao dịch viên dựng biển \"đang xử lý\" lên tập hồ sơ tài khoản: người kia phải chờ. Optimistic locking là cả hai cứ làm thoải mái, nhưng tập hồ sơ có số phiên bản. Khi nộp thay đổi, nếu con số không còn là con số lúc bạn bắt đầu, nghĩa là người khác đã làm trước và bạn phải làm lại.\n\n**Callback** là anh nhân viên mà mỗi lần có phiếu nào được đóng dấu cũng gửi thư cho khách. Tiện lợi cho tới khi ai đó đóng dấu 10.000 phiếu trong một lần import và 10.000 lá thư được gửi đi, hoặc thư được gửi trước khi đóng dấu rồi sau đó tờ phiếu lại bị vứt."
+      "content": "Transaction là một giao dịch viên ghi mọi bước chuyển tiền của bạn lên một tờ phiếu nháp và chỉ đóng dấu ở cuối; nếu có gì trục trặc, tờ phiếu vào sọt rác và sổ cái chưa từng thay đổi. **Savepoint** là các vạch bút chì trên tờ phiếu: \"nếu phần này hỏng thì tẩy về tới đây, giữ phần còn lại\".\n\n**Locking** là chuyện hai giao dịch viên phục vụ hai khách dùng chung một tài khoản. Pessimistic: một người dựng biển \"đang xử lý\" lên tập hồ sơ và người kia phải chờ. Optimistic: cả hai cứ làm thoải mái, nhưng tập hồ sơ có số phiên bản, và nếu con số đã đổi lúc bạn nộp thì bạn phải làm lại. **Callback** là anh nhân viên gửi thư cho khách mỗi lần có phiếu được đóng dấu: tiện lợi cho tới khi một lần import gửi đi 10.000 lá thư, hoặc thư được gửi cho một tờ phiếu sau đó lại bị vứt."
     },
     {
       "type": "explanation",
@@ -98,11 +98,6 @@
       "label": "Migration an toàn"
     },
     {
-      "type": "explanation",
-      "title": "Những lỗi thường gặp",
-      "content": "- **Dùng `save` (không phải `save!`) trong transaction**: thất bại im lặng và phần còn lại vẫn commit.\n- **`raise ActiveRecord::Rollback` trong block lồng nhau mà không có `requires_new: true`**: không có gì bị rollback.\n- **Rescue `RecordNotUnique` trong transaction PostgreSQL mà không có savepoint**: mọi câu lệnh sau đó lỗi với \"current transaction is aborted\".\n- **Enqueue job, gửi email hoặc gọi API trong `after_save`/`after_create`** hoặc bất kỳ đâu bên trong transaction: job thấy dữ liệu chưa commit, và side effect vẫn còn dù đã rollback.\n- **Gọi HTTP bên trong transaction hoặc `with_lock`**: một payment gateway chậm giữ row lock và một DB connection trong vài giây, và pool cạn dần.\n- **Đọc-rồi-ghi trong Ruby** cho số dư, tồn kho và counter, thay vì `update_all` nguyên tử hoặc lock.\n- **Khóa các dòng theo thứ tự không nhất quán** giữa các luồng code, gây deadlock.\n- **Optimistic locking trên hot row**, gây bão retry.\n- **Validation unique mà không có unique index**, và `find_or_create_by` mà không xử lý `RecordNotUnique`.\n- **Callback với tay ra ngoài record** (model khác, email, API bên ngoài), và các cờ `skip_*` để tắt chúng.\n- **Migration gây lock**: index không concurrent, `change_column`, NOT NULL trong một bước, xóa cột mà không `ignored_columns`, backfill bên trong transaction của migration."
-    },
-    {
       "type": "callout",
       "title": "Không làm gì chậm bên trong transaction",
       "content": "Transaction giữ row lock và database connection của nó cho tới COMMIT. Đặt một lời gọi Stripe 3 giây bên trong `with_lock`, và mọi request khác cho tài khoản đó phải chờ 3 giây, giữ một thread Puma và một connection của pool trong lúc chờ. Khi tải cao, pool cạn và những trang không liên quan cũng timeout. Hãy gọi bên ngoài **trước** (giữ chỗ, rồi gọi) hoặc **sau** (commit, rồi gọi từ một job), ghi lại kết quả trong một transaction thứ hai thật ngắn, và làm nó idempotent bằng idempotency key để retry an toàn."
@@ -117,13 +112,11 @@
       "items": [
         "**Quy tắc transaction:** exception thoát ra → ROLLBACK và raise lại. `ActiveRecord::Rollback` → ROLLBACK, bị nuốt, block trả về nil. `save` trả false không rollback, nên dùng method có dấu chấm than. `return`/`break` thì commit (7.2+). Một transaction = một database connection.",
         "**Block lồng nhau mặc định nhập vào transaction bên ngoài**, nên `ActiveRecord::Rollback` bên trong không làm gì. `requires_new: true` tạo SAVEPOINT. Trong PostgreSQL, bất kỳ lỗi nào cũng làm hỏng cả transaction trừ khi nó xảy ra bên trong savepoint.",
-        "**Các callback tới after_save chạy bên trong transaction.** Side effect ra ngoài (job, email, API, webhook) nằm trong `after_commit`, hoặc tốt hơn là sau transaction trong một service object. Đặt `enqueue_after_transaction_commit = true` (7.2+) tường minh trong ApplicationJob.",
-        "**Queue nằm ngoài database chứa dữ liệu (Redis, database Solid Queue riêng của Rails 8) không nguyên tử cùng dữ liệu của bạn.** Dùng transactional outbox cho sự kiện không được mất, và làm mọi job idempotent.",
+        "**Các callback tới after_save chạy bên trong transaction.** Side effect ra ngoài (job, email, API, webhook) nằm trong `after_commit`, hoặc tốt hơn là sau transaction trong một service object. Đặt `enqueue_after_transaction_commit = true` (7.2+) tường minh trong ApplicationJob. **Queue nằm ngoài database chứa dữ liệu (Redis, database Solid Queue riêng của Rails 8) không nguyên tử cùng dữ liệu của bạn.** Dùng transactional outbox cho sự kiện không được mất, và làm mọi job idempotent.",
         "**Callback cho bất biến của record** (chuẩn hóa, giá trị mặc định, token). **Service object / form object** cho workflow và mọi thứ có side effect. Biết các method bỏ qua callback: `update_column(s)`, `update_all`, `delete_all`, `insert_all`, `upsert_all`.",
         "**Cách sửa race:** `update_all` nguyên tử có WHERE canh gác (kiểm tra số dòng), pessimistic `with_lock` / `lock` (`FOR UPDATE`, `NOWAIT`, `SKIP LOCKED`), optimistic `lock_version` (`StaleObjectError`), check constraint làm lưới an toàn, idempotency key cho request bị retry.",
         "**Rủi ro của pessimistic:** deadlock (khóa theo thứ tự nhất quán), chờ lock giữ thread Puma và connection của pool (giữ ngắn, đặt `lock_timeout`). **Rủi ro của optimistic:** bão retry trên hot row.",
-        "**Tính unique:** validation bị race, nên unique index là bắt buộc. `find_or_create_by` bị race. `create_or_find_by` (INSERT trước trong savepoint) cần unique index và đốt id của sequence. `upsert` dùng ON CONFLICT và bỏ qua callback.",
-        "**Validation là UX, constraint là bảo đảm:** NOT NULL, unique index, foreign key và check constraint vẫn đứng vững trước `update_all`, raw SQL và race.",
+        "**Tính unique:** validation bị race, nên unique index là bắt buộc. `find_or_create_by` bị race. `create_or_find_by` (INSERT trước trong savepoint) cần unique index và đốt id của sequence. `upsert` dùng ON CONFLICT và bỏ qua callback. **Validation là UX, constraint là bảo đảm:** NOT NULL, unique index, foreign key và check constraint vẫn đứng vững trước `update_all`, raw SQL và race.",
         "**Zero-downtime migration:** code cũ và mới chạy cùng lúc, nên đặt `lock_timeout`, thêm index `concurrently` với `disable_ddl_transaction!`, xóa cột qua `ignored_columns` trước, thêm NOT NULL qua check constraint chưa validate, đổi tên bằng expand and contract, chạy backfill dưới dạng job theo batch, có điều tiết, idempotent, và cưỡng chế tất cả bằng `strong_migrations`."
       ]
     }
