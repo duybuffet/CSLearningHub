@@ -5,6 +5,7 @@ import { useTopicProgress } from '@/hooks/use-topic-progress';
 import { QuizQuestionCard } from './quiz-question-card';
 import { QuizResultSummary } from './quiz-result-summary';
 import { useT } from '@/lib/ui-strings';
+import { HelpCircle } from 'lucide-react';
 
 interface QuizSectionProps {
   topicId: string;
@@ -46,9 +47,12 @@ export function QuizSection({ topicId, quiz, next }: QuizSectionProps) {
   }
 
   return (
-    <section className="max-w-prose rounded-card border border-border-subtle bg-bg-card/60 p-5 sm:p-6" aria-labelledby="quiz-heading">
+    <section className="max-w-prose rounded-card border border-border-subtle bg-bg-card p-5 sm:p-6" aria-labelledby="quiz-heading">
       <div className="mb-4 flex items-baseline justify-between gap-3">
-        <h2 id="quiz-heading" className="font-sans text-[19px] font-semibold text-text-primary">
+        <h2 id="quiz-heading" className="flex items-center gap-2 font-sans text-[17px] font-bold text-text-primary">
+          <span className="grid h-6 w-6 place-items-center rounded-[6px] border border-edge bg-chip-violet" aria-hidden="true">
+            <HelpCircle size={14} />
+          </span>
           {t('checkUnderstanding')}
         </h2>
         {state === 'answering' && (
@@ -62,7 +66,7 @@ export function QuizSection({ topicId, quiz, next }: QuizSectionProps) {
         <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
           <button
             onClick={start}
-            className="rounded-btn bg-accent px-5 py-2.5 font-sans text-sm font-medium text-bg-primary hover:bg-accent/90"
+            className="btn-primary px-5 py-2.5 text-sm"
           >
             {progress.quizScore !== undefined ? t('retakeQuiz') : t('startQuiz')}
           </button>

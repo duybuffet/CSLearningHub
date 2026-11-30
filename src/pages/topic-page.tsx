@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useParams, Link } from 'react-router-dom';
+import { useParams, Link, useLocation } from 'react-router-dom';
 import {
   adjacentTopics,
   findTopicEntry,
@@ -20,6 +20,7 @@ import { QuizSection } from '@/components/topic/quiz-section';
 import { ViewModeToggle } from '@/components/topic/view-mode-toggle';
 import { useProgressStore } from '@/store/progress-store-with-persist';
 import { FurtherReadingLinkList } from '@/components/ui/further-reading-link-list';
+import { ArrowLeft, ArrowRight } from 'lucide-react';
 
 export function TopicPage() {
   const { phaseId, topicSlug } = useParams<{ phaseId: string; topicSlug: string }>();
@@ -45,6 +46,17 @@ export function TopicPage() {
       .catch(() => !cancelled && setLoaded({ file, result: null, failed: true }));
     return () => { cancelled = true; };
   }, [file, lang, attempt]);
+
+  // Search results link to #s-<section>: scroll there once the chapter has rendered
+  // (switching to the full chapter if quick review hides that section)
+  const { hash } = useLocation();
+  const setViewMode = useProgressStore((s) => s.setViewMode);
+  useEffect(() => {
+    if (!topic || !hash.startsWith('#s-')) return;
+    const el = document.getElementById(hash.slice(1));
+    if (el) el.scrollIntoView({ block: 'start' });
+    else if (viewMode === 'compact') setViewMode('deep');
+  }, [topic, hash, viewMode, setViewMode]);
 
   const topicId = phaseId && topicSlug ? topicIdFor(phaseId, topicSlug) : '';
   const { markRead, setLastVisited } = useTopicProgress(topicId);
@@ -83,7 +95,7 @@ export function TopicPage() {
         <p className="text-text-secondary">{t('loadFailed')}</p>
         <button
           onClick={() => { setLoaded(null); setAttempt((a) => a + 1); }}
-          className="self-start rounded-btn border border-border-subtle bg-bg-card px-4 py-2 text-sm text-text-primary hover:border-accent/60"
+          className="btn self-start px-4 py-2 text-sm"
         >
           {t('tryAgain')}
         </button>
@@ -113,6 +125,8 @@ export function TopicPage() {
         title={topic.title}
         tagline={topic.tagline}
         readTime={topic.readTime}
+        sectionCount={topic.sections.length}
+        quizCount={topic.quiz.length}
       />
 
       {/* Full chapter vs quick-review toggle */}
@@ -155,24 +169,30 @@ export function TopicPage() {
 function ChapterPager({ prev, next }: { prev?: NumberedTopic; next?: NumberedTopic }) {
   const { lang, t } = useT();
   if (!prev && !next) return null;
-  const link = 'group flex min-w-0 flex-1 flex-col gap-1 py-5 font-sans';
+  const link = 'btn min-w-0 flex-1 !justify-start gap-3 px-4 py-3 font-sans';
   return (
-    <nav aria-label={t('chapters')} className="mt-12 flex max-w-prose flex-col border-t border-border-subtle sm:flex-row sm:gap-8">
+    <nav aria-label={t('chapters')} className="mt-12 flex max-w-prose flex-col gap-3 border-t border-border-subtle pt-6 sm:flex-row">
       {prev ? (
         <Link to={prev.href} className={link}>
-          <span className="text-sm text-text-muted">{t('previous')}</span>
-          <span className="truncate text-[15px] text-text-primary group-hover:text-accent">
-            {prev.number} {localizedTopicTitle(prev.file, prev.title, lang)}
+          <ArrowLeft size={16} className="shrink-0" aria-hidden="true" />
+          <span className="flex min-w-0 flex-col">
+            <span className="text-xs text-text-muted">{t('previous')}</span>
+            <span className="truncate text-[14px]">
+              {prev.number} {localizedTopicTitle(prev.file, prev.title, lang)}
+            </span>
           </span>
         </Link>
       ) : (
         <span className="hidden flex-1 sm:block" />
       )}
       {next && (
-        <Link to={next.href} className={`${link} border-t border-border-subtle sm:border-t-0 sm:text-right`}>
-          <span className="text-sm text-text-muted">{t('next')}</span>
-          <span className="truncate text-[15px] text-text-primary group-hover:text-accent">
-            {next.number} {localizedTopicTitle(next.file, next.title, lang)}
+        <Link to={next.href} className={`${link} bg-active sm:flex-row-reverse sm:text-right`}>
+          <ArrowRight size={16} className="shrink-0" aria-hidden="true" />
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span className="text-xs text-text-muted">{t('next')}</span>
+            <span className="truncate text-[14px] font-medium">
+              {next.number} {localizedTopicTitle(next.file, next.title, lang)}
+            </span>
           </span>
         </Link>
       )}
@@ -184,7 +204,7 @@ function ContentComingSoon() {
   const { t } = useT();
   return (
     <div className="mx-auto flex min-h-[60vh] max-w-prose flex-col justify-center gap-4">
-      <h1 className="font-serif text-3xl font-semibold text-text-primary">{t('notWrittenTitle')}</h1>
+      <h1 className="font-serif text-2xl font-bold text-text-primary">{t('notWrittenTitle')}</h1>
       <p className="font-sans text-text-secondary">{t('notWrittenBody')}</p>
       <Link to="/" className="font-sans text-sm text-accent hover:underline">
         {t('backToContents')}

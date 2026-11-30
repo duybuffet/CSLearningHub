@@ -3,8 +3,12 @@ import { Link, Outlet, ScrollRestoration } from 'react-router-dom';
 import { useProgressStore } from '@/store/progress-store-with-persist';
 import { useT } from '@/lib/ui-strings';
 import { LanguageSwitch } from '@/components/ui/language-switch';
+import { ThemeToggleButton } from '@/components/ui/theme-toggle-button';
+import { SearchTriggerButton } from '@/components/search/search-trigger-button';
+import { SearchCommandPalette } from '@/components/search/search-command-palette';
 import { SidebarNavigationTree } from './sidebar-navigation-tree';
 import { MobileNavigationDrawer } from './mobile-navigation-drawer';
+import { Menu } from 'lucide-react';
 
 export function AppLayoutShell() {
   const toggleSidebar = useProgressStore((s) => s.toggleSidebar);
@@ -16,43 +20,40 @@ export function AppLayoutShell() {
   }, [lang]);
 
   return (
-    <div className="flex min-h-screen bg-bg-primary">
+    <div className="flex min-h-screen">
       {/* Desktop sidebar — fixed, hidden on mobile */}
-      <aside className="fixed inset-y-0 left-0 hidden w-72 border-r border-border-subtle bg-bg-primary md:flex md:flex-col">
+      <aside className="fixed inset-y-0 left-0 hidden w-80 md:flex md:flex-col">
         <SidebarNavigationTree />
       </aside>
+
+      <SearchCommandPalette />
 
       {/* Mobile drawer overlay */}
       <MobileNavigationDrawer />
 
       {/* Main content area */}
-      <div className="flex min-w-0 flex-1 flex-col md:pl-72">
+      <div className="flex min-w-0 flex-1 flex-col md:pl-80">
         {/* Mobile top bar */}
-        <header className="sticky top-0 z-30 flex min-w-0 items-center gap-2 border-b border-border-subtle bg-bg-primary/90 px-2 py-1.5 backdrop-blur-md md:hidden">
+        <header className="sticky top-0 z-30 flex min-w-0 items-center gap-2 border-b border-border-subtle bg-bg-primary/90 px-3 py-2 backdrop-blur-md md:hidden">
           <button
             onClick={() => toggleSidebar()}
-            className="rounded-btn p-2.5 text-text-secondary transition-colors hover:bg-bg-panel hover:text-text-primary"
+            className="btn p-2"
             aria-label={t('openContents')}
           >
-            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-              <path
-                d="M3 5h14M3 10h14M3 15h14"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-              />
-            </svg>
+            <Menu size={18} aria-hidden="true" />
           </button>
-          <Link to="/" className="min-w-0 flex-1 truncate font-serif text-[17px] font-semibold text-text-primary">
-            CS Learning Hub
+          <Link to="/" className="min-w-0 flex-1 truncate font-serif text-[16px] font-bold text-text-primary">
+            CS Learning <span className="marker-underline">Hub</span>
           </Link>
-          <div className="pr-2">
+          <div className="flex items-center gap-2">
+            <SearchTriggerButton compact />
             <LanguageSwitch />
+            <ThemeToggleButton />
           </div>
         </header>
 
         {/* Page content */}
-        <main className="min-w-0 flex-1 px-4 py-6 sm:px-8 lg:px-14 lg:py-10">
+        <main className="sheet mx-2 mb-3 mt-2 min-w-0 flex-1 px-4 py-6 sm:px-8 md:mb-3.5 md:ml-0.5 md:mr-3 md:mt-3 lg:px-14 lg:py-10">
           <Outlet />
         </main>
         {/* New page → start at top; back/forward → restore previous position */}

@@ -4,6 +4,7 @@ import { SyntaxHighlightedCodeBlock } from '@/components/ui/syntax-highlighted-c
 import { ProseMarkdownRenderer } from './prose-markdown-renderer';
 import { WalkthroughFigure } from './walkthrough-figure';
 import { useT, type StringKey } from '@/lib/ui-strings';
+import { AlertTriangle, Check, Info, Lightbulb, type LucideIcon } from 'lucide-react';
 
 interface DeepDiveContentRendererProps {
   sections: ContentSection[];
@@ -21,28 +22,32 @@ const COMPACT_TYPES = new Set<string>([
 ]);
 
 // Margin-note style asides: a colored rule plus a plain-language label.
-const CALLOUTS: Record<CalloutVariant, { rule: string; label: StringKey; labelColor: string }> = {
-  tip: { rule: 'border-success', label: 'tip', labelColor: 'text-success' },
-  info: { rule: 'border-accent', label: 'note', labelColor: 'text-accent' },
-  warning: { rule: 'border-warn', label: 'watchOut', labelColor: 'text-warn' },
+const CALLOUTS: Record<CalloutVariant, { fill: string; label: StringKey; Icon: LucideIcon }> = {
+  tip: { fill: 'bg-active/45', label: 'tip', Icon: Lightbulb },
+  info: { fill: 'bg-chip-violet/45', label: 'note', Icon: Info },
+  warning: { fill: 'bg-chip-orange/50', label: 'watchOut', Icon: AlertTriangle },
 };
 
 // Reading text: serif, generous leading, ~68ch measure.
-const BODY = 'font-serif text-[17.5px] leading-[1.72] text-text-secondary sm:text-[18.5px]';
+const BODY = 'font-serif text-[15px] leading-[1.75] text-text-secondary sm:text-[15.5px]';
 
 export function DeepDiveContentRenderer({
   sections,
   mode = 'deep',
 }: DeepDiveContentRendererProps) {
-  const visible =
-    mode === 'compact' ? sections.filter((s) => COMPACT_TYPES.has(s.type)) : sections;
+  // Keep each section's original index: it is the #s-<n> anchor search results link to
+  const visible = sections
+    .map((section, index) => ({ section, index }))
+    .filter(({ section }) => mode !== 'compact' || COMPACT_TYPES.has(section.type));
 
   if (visible.length === 0) return null;
 
   return (
     <article className="max-w-prose space-y-7 pb-6">
-      {visible.map((section, i) => (
-        <SectionBlock key={i} section={section} first={i === 0} />
+      {visible.map(({ section, index }, i) => (
+        <div key={index} id={`s-${index}`} className="scroll-mt-20">
+          <SectionBlock section={section} first={i === 0} />
+        </div>
       ))}
     </article>
   );
@@ -82,7 +87,7 @@ function SectionBlock({ section, first }: { section: ContentSection; first: bool
 
 function SectionHeading({ children }: { children: React.ReactNode }) {
   return (
-    <h2 className="mb-3 pt-4 font-sans text-[21px] font-semibold leading-snug tracking-[-0.01em] text-text-primary sm:text-[23px]">
+    <h2 className="mb-3 pt-4 font-sans text-[18px] font-bold leading-snug tracking-[-0.01em] text-text-primary sm:text-[20px]">
       {children}
     </h2>
   );
@@ -109,7 +114,7 @@ function AnalogyAside({ section }: { section: ContentSection }) {
       )}
       <ProseMarkdownRenderer
         text={section.content ?? ''}
-        className="font-serif text-[16.5px] italic leading-[1.7] text-text-secondary sm:text-[17.5px]"
+        className="font-serif text-[14.5px] italic leading-[1.7] text-text-secondary sm:text-[15px]"
       />
     </aside>
   );
@@ -119,14 +124,15 @@ function CalloutBox({ section }: { section: ContentSection }) {
   const style = CALLOUTS[section.variant ?? 'info'];
   const { t } = useT();
   return (
-    <aside className={`rounded-r-btn border-l-[3px] ${style.rule} bg-bg-panel/60 py-3.5 pl-4 pr-4`}>
-      <p className="mb-1 font-sans text-sm">
-        <span className={`font-semibold ${style.labelColor}`}>{t(style.label)}</span>
+    <aside className={`rounded-card border border-edge/80 ${style.fill} px-4 py-3.5`}>
+      <p className="mb-1 flex items-center gap-1.5 font-sans text-sm">
+        <style.Icon size={15} className="shrink-0 text-text-primary" aria-hidden="true" />
+        <span className="font-semibold text-text-primary">{t(style.label)}</span>
         {section.title && <span className="font-semibold text-text-primary">: {section.title}</span>}
       </p>
       <ProseMarkdownRenderer
         text={section.content ?? ''}
-        className="font-serif text-[16.5px] leading-[1.65] text-text-secondary"
+        className="font-serif text-[14.5px] leading-[1.65] text-text-secondary"
       />
     </aside>
   );
@@ -141,7 +147,7 @@ function InlineCodeBlock({ section }: { section: ContentSection }) {
       )}
       <SyntaxHighlightedCodeBlock code={section.code} language={section.language} />
       {section.explanation && (
-        <ProseMarkdownRenderer text={section.explanation} className="font-serif text-[16.5px] leading-[1.65] text-text-secondary" />
+        <ProseMarkdownRenderer text={section.explanation} className="font-serif text-[14.5px] leading-[1.65] text-text-secondary" />
       )}
     </section>
   );
@@ -151,15 +157,15 @@ function KeyTakeaways({ section }: { section: ContentSection }) {
   const { t } = useT();
   return (
     <section className="border-t border-border-subtle pt-6">
-      <h2 className="mb-4 font-sans text-[21px] font-semibold text-text-primary sm:text-[23px]">
+      <h2 className="mb-4 font-sans text-[18px] font-bold text-text-primary sm:text-[20px]">
         {section.title || t('keyTakeaways')}
       </h2>
       <ul className="space-y-3">
         {(section.items ?? []).map((item, i) => (
-          <li key={i} className="flex gap-3 font-serif text-[16.5px] leading-[1.6] text-text-secondary sm:text-[17.5px]">
-            <svg width="16" height="16" viewBox="0 0 16 16" className="mt-[0.35em] shrink-0 text-success" aria-hidden="true">
-              <path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
+          <li key={i} className="flex gap-3 font-serif text-[14.5px] leading-[1.65] text-text-secondary sm:text-[15px]">
+            <span className="mt-[0.3em] grid h-4 w-4 shrink-0 place-items-center rounded-[4px] border border-edge bg-active text-text-primary" aria-hidden="true">
+              <Check size={11} strokeWidth={3} />
+            </span>
             <span className="min-w-0 break-words">
               <ProseMarkdownRenderer text={item} inline />
             </span>

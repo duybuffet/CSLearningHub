@@ -12,47 +12,47 @@ function getMermaid(): Promise<Mermaid> {
   return mermaidPromise;
 }
 
-// Diagrams drawn like book figures: white/graphite boxes, ink lines, one accent for emphasis.
+// Diagrams drawn like the notebook UI: paper boxes with ink edges, pastel notes and groups.
 const THEMES: Record<ColorScheme, Record<string, string>> = {
   light: {
-    background: '#ffffff',
-    primaryColor: '#ffffff',
-    primaryTextColor: '#1d2025',
-    primaryBorderColor: '#8a9099',
-    secondaryColor: '#eef2f7',
-    secondaryBorderColor: '#1f4e79',
-    tertiaryColor: '#f6f6f3',
-    lineColor: '#555b64',
-    textColor: '#1d2025',
-    noteBkgColor: '#fbf3c4',
-    noteTextColor: '#1d2025',
-    noteBorderColor: '#d9c45a',
-    actorBkg: '#ffffff',
-    actorBorder: '#8a9099',
-    signalColor: '#3f444c',
-    clusterBkg: '#f6f6f3',
-    clusterBorder: '#dedfda',
-    edgeLabelBackground: '#ffffff',
+    background: '#f9f2e8',
+    primaryColor: '#f9f2e8',
+    primaryTextColor: '#1d1b18',
+    primaryBorderColor: '#46413b',
+    secondaryColor: '#e8efd9',
+    secondaryBorderColor: '#2a7a3d',
+    tertiaryColor: '#f4ebe0',
+    lineColor: '#46413b',
+    textColor: '#1d1b18',
+    noteBkgColor: '#fcdcbd',
+    noteTextColor: '#1d1b18',
+    noteBorderColor: '#b8602f',
+    actorBkg: '#f9f2e8',
+    actorBorder: '#46413b',
+    signalColor: '#34302b',
+    clusterBkg: '#f4ebe0',
+    clusterBorder: '#c6bbac',
+    edgeLabelBackground: '#f9f2e8',
   },
   dark: {
-    background: '#1e2126',
-    primaryColor: '#262a30',
-    primaryTextColor: '#e9e9e5',
-    primaryBorderColor: '#5c626c',
-    secondaryColor: '#243142',
-    secondaryBorderColor: '#8db4e8',
-    tertiaryColor: '#1e2126',
-    lineColor: '#9aa0a8',
-    textColor: '#e9e9e5',
-    noteBkgColor: '#3b3620',
-    noteTextColor: '#f0e096',
-    noteBorderColor: '#6f6430',
-    actorBkg: '#262a30',
-    actorBorder: '#5c626c',
-    signalColor: '#c8cbd0',
-    clusterBkg: '#1b1e22',
-    clusterBorder: '#30333a',
-    edgeLabelBackground: '#1e2126',
+    background: '#28241f',
+    primaryColor: '#28241f',
+    primaryTextColor: '#efe6d6',
+    primaryBorderColor: '#c6bfb7',
+    secondaryColor: '#3f4c2b',
+    secondaryBorderColor: '#b3e5bf',
+    tertiaryColor: '#211e1a',
+    lineColor: '#a3998b',
+    textColor: '#efe6d6',
+    noteBkgColor: '#5a4531',
+    noteTextColor: '#efe6d6',
+    noteBorderColor: '#d97a4f',
+    actorBkg: '#28241f',
+    actorBorder: '#c6bfb7',
+    signalColor: '#ddd3c2',
+    clusterBkg: '#211e1a',
+    clusterBorder: '#4f473d',
+    edgeLabelBackground: '#28241f',
   },
 };
 
@@ -80,7 +80,7 @@ interface MermaidDiagramRendererProps {
 
 // Renders a Mermaid diagram to inline SVG. Falls back to the raw source on error.
 export function MermaidDiagramRenderer({ chart, caption }: MermaidDiagramRendererProps) {
-  const scheme = useColorScheme();
+  const [scheme] = useColorScheme();
   const { t } = useT();
   const [svg, setSvg] = useState<string>('');
   const [failed, setFailed] = useState(false);
@@ -92,14 +92,15 @@ export function MermaidDiagramRenderer({ chart, caption }: MermaidDiagramRendere
     let cancelled = false;
     setFailed(false);
     setSvg(''); // don't show the previous chart while the new one renders
-    getMermaid()
-      .then((mermaid) => {
+    // Mermaid sizes boxes by measuring text, so the webfont must be ready first
+    Promise.all([getMermaid(), document.fonts?.load('13px "JetBrains Mono"').catch(() => undefined)])
+      .then(([mermaid]) => {
         mermaid.initialize({
           startOnLoad: false,
           theme: 'base',
           securityLevel: 'strict',
-          fontFamily: '"IBM Plex Sans", system-ui, sans-serif',
-          themeVariables: { ...THEMES[scheme], fontSize: '15px' },
+          fontFamily: '"JetBrains Mono", ui-monospace, monospace',
+          themeVariables: { ...THEMES[scheme], fontSize: '13px' },
         });
         return mermaid.render(idRef.current, chart);
       })

@@ -32,14 +32,14 @@ export function QuizResultSummary({ score, bestScore, correctCount, total, onRet
       <div className="flex flex-col gap-2 sm:flex-row">
         <button
           onClick={onRetry}
-          className="rounded-btn border border-border-subtle bg-bg-card px-4 py-2.5 font-sans text-sm font-medium text-text-primary hover:border-accent/60"
+          className="btn px-4 py-2.5 text-sm font-medium"
         >
           {t('tryAgain')}
         </button>
         {next && (
           <Link
             to={next.href}
-            className="rounded-btn bg-accent px-4 py-2.5 text-center font-sans text-sm font-medium text-bg-primary hover:bg-accent/90"
+            className="btn-primary px-4 py-2.5 text-center text-sm"
           >
             {t('nextChapter', { number: next.number, title: localizedTopicTitle(next.file, next.title, lang) })}
           </Link>

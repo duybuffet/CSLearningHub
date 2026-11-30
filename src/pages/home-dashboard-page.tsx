@@ -35,10 +35,10 @@ export function HomePage() {
   return (
     <div className="mx-auto max-w-3xl pb-16">
       <header className="max-w-prose pb-10 pt-2 sm:pt-8">
-        <h1 className="font-serif text-[38px] font-semibold leading-[1.08] tracking-[-0.02em] text-text-primary sm:text-[52px]">
-          CS Learning Hub
+        <h1 className="font-serif text-[30px] font-bold leading-[1.12] tracking-[-0.02em] text-text-primary sm:text-[42px]">
+          CS Learning <span className="marker-underline">Hub</span>
         </h1>
-        <p className="mt-4 font-serif text-[19px] leading-relaxed text-text-secondary sm:text-[21px]">
+        <p className="mt-4 font-serif text-[16px] leading-relaxed text-text-secondary sm:text-[17px]">
           {t('homeLede')}
         </p>
 
@@ -54,10 +54,10 @@ export function HomePage() {
         {resume && (
           <Link
             to={resume.href}
-            className="group mt-6 flex items-baseline gap-3 rounded-btn border border-border-subtle bg-bg-card px-4 py-3.5 font-sans"
+            className="btn group mt-6 flex !justify-start items-baseline gap-3 px-4 py-3.5"
           >
             <span className="shrink-0 text-sm text-text-muted">{t('continue')}</span>
-            <span className="min-w-0 flex-1 truncate text-[16px] text-text-primary group-hover:text-accent">
+            <span className="min-w-0 flex-1 truncate text-[15px] text-text-primary group-hover:text-accent">
               {resume.number} {localizedTopicTitle(resume.file, resume.title, lang)}
             </span>
           </Link>

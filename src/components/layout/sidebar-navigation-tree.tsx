@@ -7,29 +7,40 @@ import type { CurriculumPhase } from '@/types/content-schema-types';
 import { useT } from '@/lib/ui-strings';
 import { localizedPhaseTitle, localizedTopicTitle } from '@/lib/translation-overlay';
 import { LanguageSwitch } from '@/components/ui/language-switch';
+import { ThemeToggleButton } from '@/components/ui/theme-toggle-button';
+import { SearchTriggerButton } from '@/components/search/search-trigger-button';
+import { partColor } from '@/lib/part-colors';
+import { ChevronRight, CircleCheck, FileText, Folder } from 'lucide-react';
 
 function PartSection({ phase, partNumber, defaultOpen }: { phase: CurriculumPhase; partNumber: number; defaultOpen: boolean }) {
   const [open, setOpen] = useState(defaultOpen);
   const progress = useProgressStore((s) => s.progress);
   const { lang } = useT();
   const partTitle = localizedPhaseTitle(phase.id, phase.title, lang);
+  const chapters = topicsInPhase(phase.id);
+  const readCount = chapters.filter((c) => progress[topicIdFor(c.phaseId, c.slug)]?.read).length;
+  const color = partColor(partNumber - 1);
 
   return (
     <div>
       <button
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-baseline gap-2.5 rounded-btn px-3 py-2 text-left text-[14px] text-text-primary hover:bg-bg-panel"
+        className="flex w-full items-center gap-2 rounded-btn px-2 py-1.5 text-left text-[13.5px] text-text-primary hover:bg-bg-panel"
         aria-expanded={open}
       >
-        <span className="w-5 shrink-0 font-serif text-[15px] text-text-muted">{partNumber}</span>
+        <ChevronRight size={14} strokeWidth={2} className={`shrink-0 text-text-muted transition-transform ${open ? 'rotate-90' : ''}`} aria-hidden="true" />
+        <Folder size={17} fill={color} stroke={color} className="shrink-0" aria-hidden="true" />
         <span className="flex-1 truncate font-medium" title={partTitle}>
-          {partTitle}
+          {String(partNumber).padStart(2, '0')}. {partTitle}
+        </span>
+        <span className="shrink-0 text-[11px] tabular-nums text-text-muted">
+          {readCount}/{chapters.length}
         </span>
       </button>
 
       {open && (
-        <ol className="mb-2 mt-0.5">
-          {topicsInPhase(phase.id).map((c) => {
+        <ol className="mb-2 ml-[15px] mt-0.5 border-l border-border-subtle pl-2">
+          {chapters.map((c) => {
             const title = localizedTopicTitle(c.file, c.title, lang);
             const isRead = progress[topicIdFor(c.phaseId, c.slug)]?.read ?? false;
             return (
@@ -38,18 +49,21 @@ function PartSection({ phase, partNumber, defaultOpen }: { phase: CurriculumPhas
                   to={c.href}
                   className={({ isActive }) =>
                     [
-                      'flex items-baseline gap-2.5 border-l-2 py-1.5 pl-[38px] pr-3 text-[13.5px] leading-snug',
+                      'my-0.5 flex items-center gap-2 rounded-btn border px-2 py-1 text-[13px] leading-snug',
                       isActive
-                        ? 'border-accent bg-accent/[0.07] text-accent'
+                        ? 'border-edge bg-active font-medium text-text-primary shadow-pop'
                         : 'border-transparent text-text-secondary hover:text-text-primary',
                     ].join(' ')
                   }
                 >
-                  <span className="w-7 shrink-0 tabular-nums text-text-muted">{c.number}</span>
+                  {isRead ? (
+                    <CircleCheck size={14} className="shrink-0 text-success" aria-label="Read" />
+                  ) : (
+                    <FileText size={14} className="shrink-0 text-text-muted" aria-hidden="true" />
+                  )}
                   <span className="flex-1 truncate" title={title}>
                     {title}
                   </span>
-                  {isRead && <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full bg-marker" aria-label="Read" />}
                 </NavLink>
               </li>
             );
@@ -70,17 +84,22 @@ export function SidebarNavigationTree() {
 
   return (
     <nav className="flex h-full flex-col font-sans" aria-label={t('contents')}>
-      <div className="flex items-center gap-3 px-5 pb-4 pr-12 pt-5 md:pr-5">
-        <Link to="/" className="min-w-0 flex-1 truncate font-serif text-[19px] font-semibold text-text-primary hover:text-accent">
-          CS Learning Hub
+      <div className="flex items-center gap-2 px-4 pb-4 pr-12 pt-4 md:pr-4">
+        <Link to="/" className="min-w-0 flex-1 truncate font-serif text-[15.5px] font-bold text-text-primary hover:text-accent">
+          CS Learning <span className="marker-underline">Hub</span>
         </Link>
         {/* Desktop only — phones have the switch in the top bar */}
-        <div className="hidden md:block">
+        <div className="hidden items-center gap-2 md:flex">
           <LanguageSwitch />
+          <ThemeToggleButton />
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto overscroll-contain px-2 pb-4">
+      <div className="px-4 pb-3">
+        <SearchTriggerButton />
+      </div>
+
+      <div className="flex-1 overflow-y-auto overscroll-contain px-3 pb-4">
         {curriculum.phases.map((phase, i) => (
           <PartSection
             key={phase.id}
@@ -91,13 +110,16 @@ export function SidebarNavigationTree() {
         ))}
       </div>
 
-      <div className="border-t border-border-subtle px-5 py-4">
-        <div className="h-[3px] w-full bg-border-subtle" aria-hidden="true">
-          <div className="h-full bg-accent" style={{ width: `${pct}%` }} />
+      <div className="border-t border-border-subtle px-4 py-3">
+        <div className="rounded-card border border-border-subtle bg-bg-card px-3 py-2.5">
+          <p className="flex justify-between text-[11px] font-semibold uppercase tracking-wide text-text-primary">
+            <span>{t('progress')}</span>
+            <span className="tabular-nums">{read} / {total}</span>
+          </p>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full border border-edge/70 bg-bg-panel" aria-hidden="true">
+            <div className="h-full bg-marker" style={{ width: `${pct}%` }} />
+          </div>
         </div>
-        <p className="mt-2 text-xs text-text-muted">
-          {t('chaptersRead', { read, total })}
-        </p>
       </div>
     </nav>
   );

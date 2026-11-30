@@ -2,11 +2,13 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 import path from 'node:path';
+import { searchIndexPlugin } from './vite-plugin-search-index';
 
 // Vite config — React SPA + installable PWA. Alias `@` → src for clean imports.
 export default defineConfig({
   plugins: [
     react(),
+    searchIndexPlugin(path.resolve(__dirname, 'src/content')),
     VitePWA({
       registerType: 'autoUpdate',
       includeAssets: ['favicon.svg', 'apple-touch-icon.png'],
@@ -18,8 +20,8 @@ export default defineConfig({
         scope: '/',
         display: 'standalone',
         orientation: 'any',
-        background_color: '#f6f6f3',
-        theme_color: '#f6f6f3',
+        background_color: '#f4ebe0',
+        theme_color: '#f4ebe0',
         icons: [
           { src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' },
           { src: '/pwa-512x512.png', sizes: '512x512', type: 'image/png' },

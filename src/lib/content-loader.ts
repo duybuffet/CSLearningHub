@@ -88,6 +88,11 @@ const numberedTopics: NumberedTopic[] = curriculum.phases.flatMap((phase, p) =>
     })),
 );
 
+/** Every chapter in reading order. */
+export function allNumberedTopics(): NumberedTopic[] {
+  return numberedTopics;
+}
+
 export function topicsInPhase(phaseId: string): NumberedTopic[] {
   return numberedTopics.filter((t) => t.phaseId === phaseId);
 }

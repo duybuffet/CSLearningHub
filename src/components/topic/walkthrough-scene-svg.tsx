@@ -7,6 +7,11 @@ const W = 400;
 const H = 240;
 const BOX_W = 88;
 const BOX_H = 40;
+// Monospace glyphs are 0.6em wide; squeeze only the few labels that would overflow the box.
+const TEXT_MAX = BOX_W - 8;
+function fitText(text: string, fontPx: number) {
+  return text.length * fontPx * 0.6 > TEXT_MAX ? { textLength: TEXT_MAX, lengthAdjust: 'spacingAndGlyphs' as const } : {};
+}
 
 interface WalkthroughSceneSvgProps {
   nodes: WalkthroughNode[];
@@ -89,8 +94,8 @@ function FlowDot({ path, className, delay = '0s' }: { path: string; className: s
 function Node({ node, visible, state, tag }: { node: WalkthroughNode; visible: boolean; state?: string; tag?: string }) {
   const x = node.x - BOX_W / 2;
   const y = node.y - BOX_H / 2;
-  const stroke = state === 'hot' ? 'stroke-accent' : state === 'down' ? 'stroke-danger' : 'stroke-text-primary';
-  const fill = state === 'hot' ? 'fill-accent/10' : state === 'down' ? 'fill-danger/10' : 'fill-bg-card';
+  const stroke = state === 'hot' ? 'stroke-text-primary' : state === 'down' ? 'stroke-danger' : 'stroke-text-primary';
+  const fill = state === 'hot' ? 'fill-active' : state === 'down' ? 'fill-danger/10' : node.kind === 'db' ? 'fill-chip-violet' : 'fill-bg-card';
   const text = state === 'down' ? 'fill-danger line-through' : 'fill-text-primary';
   const opacity = !visible ? 0 : state === 'dim' ? 0.4 : 1;
 
@@ -98,26 +103,31 @@ function Node({ node, visible, state, tag }: { node: WalkthroughNode; visible: b
     <g style={{ opacity, transition: 'opacity 300ms ease-out' }} aria-hidden={!visible}>
       {node.kind === 'db' ? (
         <>
+          {/* hard ink shadow, like the buttons */}
+          <path d={`M${x + 1.5},${y + 8.5} v${BOX_H - 12} a${BOX_W / 2},6 0 0 0 ${BOX_W},0 v${-(BOX_H - 12)}`} className="fill-text-primary" />
           <path
             d={`M${x},${y + 6} v${BOX_H - 12} a${BOX_W / 2},6 0 0 0 ${BOX_W},0 v${-(BOX_H - 12)}`}
-            strokeWidth={state ? 2 : 1.3}
+            strokeWidth={state ? 2 : 1.5}
             className={`${fill} ${stroke}`}
           />
-          <ellipse cx={node.x} cy={y + 6} rx={BOX_W / 2} ry="6" strokeWidth={state ? 2 : 1.3} className={`fill-bg-card ${stroke}`} />
+          <ellipse cx={node.x} cy={y + 6} rx={BOX_W / 2} ry="6" strokeWidth={state ? 2 : 1.5} className={`fill-bg-card ${stroke}`} />
         </>
       ) : (
-        <rect x={x} y={y} width={BOX_W} height={BOX_H} rx="6" strokeWidth={state ? 2 : 1.3} strokeDasharray={state === 'down' ? '4 3' : undefined} className={`${fill} ${stroke}`} />
+        <>
+          <rect x={x + 1.5} y={y + 2.5} width={BOX_W} height={BOX_H} rx="8" className="fill-text-primary" />
+          <rect x={x} y={y} width={BOX_W} height={BOX_H} rx="8" strokeWidth={state ? 2 : 1.5} strokeDasharray={state === 'down' ? '4 3' : undefined} className={`${fill} ${stroke}`} />
+        </>
       )}
-      <text x={node.x} y={node.sub ? node.y + 1 : node.y + 4} textAnchor="middle" className={`${text} font-sans text-[12px] font-medium`}>
+      <text x={node.x} y={node.sub ? node.y + 1 : node.y + 4} textAnchor="middle" className={`${text} font-sans text-[11px] font-semibold`} {...fitText(node.label, 11)}>
         {node.label}
       </text>
       {node.sub && (
-        <text x={node.x} y={node.y + 13} textAnchor="middle" className="fill-text-muted font-mono text-[10px]">
+        <text x={node.x} y={node.y + 13} textAnchor="middle" className="fill-text-muted font-mono text-[9px]" {...fitText(node.sub, 9)}>
           {node.sub}
         </text>
       )}
       {tag && (
-        <text x={node.x} y={y - 6} textAnchor="middle" className={`font-mono text-[11px] ${state === 'down' ? 'fill-danger' : 'fill-accent'}`} paintOrder="stroke" stroke="rgb(var(--bg-card))" strokeWidth="4">
+        <text x={node.x} y={y - 6} textAnchor="middle" className={`font-mono text-[11px] font-semibold ${state === 'down' ? 'fill-danger' : 'fill-accent'}`} paintOrder="stroke" stroke="rgb(var(--bg-card))" strokeWidth="4">
           {tag}
         </text>
       )}

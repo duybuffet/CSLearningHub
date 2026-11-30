@@ -4,6 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { useProgressStore } from '@/store/progress-store-with-persist';
 import { SidebarNavigationTree } from './sidebar-navigation-tree';
 import { useT } from '@/lib/ui-strings';
+import { X } from 'lucide-react';
 
 export function MobileNavigationDrawer() {
   const sidebarOpen = useProgressStore((s) => s.sidebarOpen);
@@ -60,24 +61,17 @@ export function MobileNavigationDrawer() {
             animate={{ x: 0 }}
             exit={{ x: '-100%' }}
             transition={{ type: 'tween', duration: 0.22, ease: [0.32, 0.72, 0, 1] }}
-            className="fixed inset-y-0 left-0 z-50 w-80 max-w-[86vw] bg-bg-primary shadow-[4px_0_24px_rgb(0_0_0/0.12)] md:hidden"
+            className="fixed inset-y-0 left-0 z-50 w-80 max-w-[86vw] bg-bg-primary border-r border-edge md:hidden"
             aria-label="Navigation"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Close button */}
             <button
               onClick={() => toggleSidebar(false)}
-              className="absolute right-2 top-3 rounded-btn p-2.5 text-text-muted transition-colors hover:bg-bg-panel hover:text-text-primary"
+              className="btn absolute right-3 top-3.5 p-1.5"
               aria-label={t('closeContents')}
             >
-              <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-                <path
-                  d="M4 4l10 10M14 4L4 14"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  strokeLinecap="round"
-                />
-              </svg>
+<X size={18} aria-hidden="true" />
             </button>
 
             {/* Same nav tree as the desktop sidebar */}

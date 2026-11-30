@@ -25,9 +25,9 @@ export function ViewModeToggle() {
             onClick={() => setViewMode(opt.mode)}
             title={t(opt.hint)}
             className={
-              'rounded-[5px] px-3.5 py-1.5 text-sm transition-colors duration-150 ' +
+              'rounded-[6px] border border-transparent px-3.5 py-1.5 text-sm transition-colors duration-150 ' +
               (active
-                ? 'bg-bg-card font-medium text-text-primary shadow-[0_1px_2px_rgb(0_0_0/0.08)]'
+                ? 'seg-active'
                 : 'text-text-muted hover:text-text-primary')
             }
           >

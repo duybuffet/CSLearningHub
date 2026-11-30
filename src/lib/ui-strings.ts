@@ -23,6 +23,8 @@ const en = {
   chapter: 'Chapter {n}',
   readTime: 'About {min} read',
   minutes: '{n} min',
+  sectionsCount: '{n} sections',
+  progress: 'Progress',
   readingMode: 'Reading mode',
   fullChapter: 'Full chapter',
   fullChapterHint: 'Every section, examples and diagrams',
@@ -62,6 +64,12 @@ const en = {
   yourBest: 'Your best is {score}%.',
   nextChapter: 'Next: {number} {title}',
   language: 'Language',
+  darkMode: 'Dark mode',
+  searchPlaceholder: 'Search lessons & concepts…',
+  searchNoResults: 'Nothing found for “{q}”.',
+  searchHint: 'Chapter titles, section headings and key terms, in English or Vietnamese.',
+  search: 'Search',
+  lightMode: 'Light mode',
 };
 
 type Strings = typeof en;
@@ -87,6 +95,8 @@ const vi: Strings = {
   chapter: 'Chương {n}',
   readTime: 'Khoảng {min} đọc',
   minutes: '{n} phút',
+  sectionsCount: '{n} mục',
+  progress: 'Tiến độ',
   readingMode: 'Chế độ đọc',
   fullChapter: 'Đầy đủ',
   fullChapterHint: 'Toàn bộ các phần, ví dụ và diagram',
@@ -126,6 +136,12 @@ const vi: Strings = {
   yourBest: 'Điểm cao nhất của bạn là {score}%.',
   nextChapter: 'Tiếp: {number} {title}',
   language: 'Ngôn ngữ',
+  darkMode: 'Giao diện tối',
+  searchPlaceholder: 'Tìm bài học & khái niệm…',
+  searchNoResults: 'Không tìm thấy “{q}”.',
+  searchHint: 'Tìm theo tên chương, tiêu đề mục và thuật ngữ, tiếng Anh hoặc tiếng Việt.',
+  search: 'Tìm kiếm',
+  lightMode: 'Giao diện sáng',
 };
 
 const STRINGS: Record<Lang, Strings> = { en, vi };

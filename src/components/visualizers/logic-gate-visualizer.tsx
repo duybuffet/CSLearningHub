@@ -77,8 +77,8 @@ export function LogicGateVisualizer() {
             key={g}
             aria-pressed={gate === g}
             onClick={() => setGate(g)}
-            className={`rounded-[5px] px-3 py-1.5 font-mono text-[13px] ${
-              gate === g ? 'bg-bg-card text-text-primary shadow-[0_1px_2px_rgb(0_0_0/0.08)]' : 'text-text-muted hover:text-text-primary'
+            className={`rounded-[6px] border border-transparent px-3 py-1.5 font-mono text-[13px] ${
+              gate === g ? 'seg-active' : 'text-text-muted hover:text-text-primary'
             }`}
           >
             {g}
