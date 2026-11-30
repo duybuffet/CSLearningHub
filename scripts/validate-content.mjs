@@ -129,6 +129,7 @@ function validateTopic(file, entry, phaseId) {
     if (s.type === 'walkthrough') lintWalkthrough(file, i, s);
     const prose = [s.content, s.explanation, ...(s.items ?? [])].filter(Boolean).join('\n');
     if ((prose.match(/```/g) ?? []).length % 2) err(file, `#${i} unbalanced \`\`\` fence`);
+    for (const m of prose.matchAll(/\]\((\/[^)\s]*)\)/g)) if (!ROUTES.has(m[1])) err(file, `#${i} link ${m[1]} is not a chapter (use /phase/<phaseId>/<slug>)`);
     for (const m of prose.matchAll(/```(\w+)/g)) if (!CODE_LANGS.has(m[1])) warn(file, `#${i} fenced language "${m[1]}" not highlighted`);
   });
   for (const t of ['intro', 'key_takeaways']) if (!d.sections.some((s) => s.type === t)) err(file, `no ${t} section`);
@@ -150,6 +151,8 @@ function validateTopic(file, entry, phaseId) {
 }
 
 const curriculum = JSON.parse(fs.readFileSync(path.join(ROOT, 'curriculum.json'), 'utf8'));
+// Chapter routes that in-text links may point to
+const ROUTES = new Set(curriculum.phases.flatMap((p) => p.weeks.flatMap((w) => w.topics.map((t) => `/phase/${p.id}/${t.slug}`))));
 const referenced = new Set();
 let checked = 0;
 for (const phase of curriculum.phases) {

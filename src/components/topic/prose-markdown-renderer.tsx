@@ -2,6 +2,7 @@ import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
 import type { Element, Text } from 'hast';
+import { Link } from 'react-router-dom';
 import { SyntaxHighlightedCodeBlock } from '@/components/ui/syntax-highlighted-code-block';
 
 // Markdown renderer for topic prose. Content uses lists, GFM tables, fenced code,
@@ -21,15 +22,19 @@ function fencedCode(node: Element | undefined): { lang?: string; code: string } 
   return { lang, code };
 }
 
+const LINK_CLASS = 'text-accent underline decoration-accent/40 underline-offset-[3px] hover:decoration-accent';
+
+// Links to another chapter ("/phase/…") stay in the app; everything else opens in a new tab.
+function ProseLink({ href, children }: { href?: string; children: React.ReactNode }) {
+  if (href?.startsWith('/')) return <Link to={href} className={LINK_CLASS}>{children}</Link>;
+  return <a href={href} target="_blank" rel="noopener noreferrer" className={LINK_CLASS}>{children}</a>;
+}
+
 const BLOCK_COMPONENTS: Components = {
   p: ({ children }) => <p>{children}</p>,
   strong: ({ children }) => <strong className="font-semibold text-text-primary">{children}</strong>,
   em: ({ children }) => <em className="italic">{children}</em>,
-  a: ({ children, href }) => (
-    <a href={href} target="_blank" rel="noopener noreferrer" className="text-accent underline decoration-accent/40 underline-offset-[3px] hover:decoration-accent">
-      {children}
-    </a>
-  ),
+  a: ({ children, href }) => <ProseLink href={href}>{children}</ProseLink>,
   ul: ({ children }) => <ul className="list-disc space-y-1.5 pl-6 marker:text-text-muted">{children}</ul>,
   ol: ({ children }) => <ol className="list-decimal space-y-1.5 pl-6 marker:text-text-muted marker:font-sans marker:text-[0.85em]">{children}</ol>,
   li: ({ children }) => <li className="pl-1">{children}</li>,
