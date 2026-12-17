@@ -4,125 +4,374 @@
   "phase": 2,
   "week": 4,
   "icon": "memory",
-  "tagline": "Where your variables actually live — and why confusing value with reference silently breaks code.",
-  "readTime": "~16 min",
+  "tagline": "Where a function's variables and objects live in memory, and why copying an object variable shares the object instead of copying it.",
+  "readTime": "~15 min",
   "sections": [
     {
       "type": "intro",
-      "content": "Every time you declare a variable or create an object, the runtime has to find physical space for it somewhere in RAM. That *somewhere* is not random — virtually every modern language runtime splits memory into (at least) two fundamentally different regions: the **stack** and the **heap**. Each region has its own allocation strategy, its own lifetime rules, and its own performance profile. The choice of which region holds a given value shapes nearly every aspect of how your code behaves.\n\nUnderstanding the stack and heap is one of those rare topics where a single idea unlocks a dozen other things simultaneously. It explains why copying an integer is always safe while copying an object can surprise you. It explains why functions clean up after themselves automatically but forgetting to release heap memory causes memory leaks. It explains why `const` does not make an object immutable, why closures can outlive the function that created them, why recursion can crash with a stack overflow, and why garbage collectors exist at all.\n\nThis is also a perennial favourite in technical interviews — and for good reason. Engineers who understand this topic write fewer bugs, debug faster, and make better architectural decisions. The concept is simple in principle, but its implications run deep."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart TD\n  A[\"Process Memory Space\"] --> B[\"Stack Region\\n(small · fast · LIFO)\"] \n  A --> C[\"Heap Region\\n(large · flexible · GC-managed)\"]\n  B --> D[\"Function frames\\n(params · locals · return addr)\"]\n  B --> E[\"Small immediate values\\n(small ints, pointers to heap)\"]\n  C --> F[\"Objects & arrays\\n(reference types)\"]\n  C --> G[\"Closures & upvalues\\n(captured variables)\"]\n  G --> H[\"Garbage Collector\\nreclaims unreachable nodes\"]",
-      "caption": "A process's memory is partitioned: the stack holds function frames (locals, return addresses) with automatic, deterministic cleanup; the heap holds objects, strings, and captured variables whose lifetime is managed by the garbage collector. Exactly which values land where is up to the engine."
+      "content": "Run this:\n\n```javascript\nfunction addBonus(player, bonus) {\n  const total = player.score + bonus;\n  player.score = total;\n  return total;\n}\nfunction main() {\n  let lives = 3;\n  const p = { name: 'Bob', score: 200 };\n  const q = p;\n  const result = addBonus(q, 50);\n  console.log(p.score, lives, result);\n}\nmain();\n```\n\nIt prints `250 3 250`. But `main` never wrote to `p.score`. Why did it change?\n\nThe answer is **where each value lives in memory**. A program's memory has two main areas: the **stack** and the **heap**. This chapter follows this one program through both, step by step. Then it names the rules and shows what they mean for copying, `const`, closures and memory leaks.\n\nYou need two earlier chapters: [CPU & Fetch-Decode-Execute](/phase/phase1/cpu-fetch-decode-execute) (memory is a row of numbered boxes; the Program Counter holds the next instruction's address) and [Program Execution](/phase/phase1/program-execution), which first showed the stack and heap regions.\n\nWe use a **simplified textbook model** first: frames on the stack hold local variables, objects live on the heap. Near the end you will see what real engines do differently."
     },
     {
       "type": "analogy",
-      "title": "A Restaurant Kitchen and Its Walk-In Refrigerator",
-      "content": "Picture a restaurant kitchen. Each chef (function) gets a small prep station for their shift: a recipe card saying where to go when done (the return address) and a few pre-measured bowls (parameters and local primitives). When the chef finishes, the whole station is wiped in one motion by moving a single pointer. That is the **stack**.\n\nBig ingredients live in the walk-in refrigerator; a chef holds only a ticket with the item's location. Several chefs can hold tickets to the *same* vat of stock — if one adds salt, everyone's stock is saltier, just as two variables can reference one object. The manager periodically throws out anything no chef holds a ticket for: **garbage collection**. The fridge is the **heap**."
+      "title": "A restaurant kitchen and its walk-in fridge",
+      "content": "Each chef (a function call) gets a small prep station for the task: a note saying where to go when done (the return address) and a few bowls (parameters and local variables). When the task is done, the station is cleared in one move. The stations are the **stack**.\n\nBig ingredients live in the walk-in fridge. A chef holds only a ticket with the item's shelf number. Several chefs can hold tickets to the *same* pot of stock: if one adds salt, everyone's stock is saltier. The manager regularly throws out anything no chef holds a ticket for. The fridge is the **heap**, the ticket is a **reference**, and the manager is the **garbage collector**."
     },
     {
       "type": "explanation",
-      "title": "The Stack: Deterministic, Automatic, and Fast",
-      "content": "The **call stack** is a contiguous block of memory managed with a single moving pointer called the **stack pointer**. When a function is called, the runtime **pushes** a new **stack frame** onto the stack — it moves the pointer to claim a block of memory large enough for:\n\n- The function's **parameters** (copies of the arguments passed in — on x86-64 and ARM64 the first several arguments actually travel in registers and are only spilled to the frame when needed)\n- **Local variables** declared inside the function\n- The **return address** — the instruction pointer value to jump back to when the function returns\n- On some architectures, the **saved frame pointer** for the calling function\n\nWhen the function returns, the runtime **pops** the frame by simply moving the stack pointer back to where it was. The memory is not zeroed or individually freed; it is just abandoned in place and will be overwritten by the next push. This makes stack allocation essentially free — it is a single pointer arithmetic operation, with no searching for free space, no bookkeeping, and no per-variable cleanup.\n\nThe price of this simplicity is that the stack is **strictly LIFO**: you can only reclaim the most recently pushed frame. You cannot \"free\" a frame in the middle of the stack without first unwinding everything above it. This is why local variables have exactly the same lifetime as the function call that created them — no more, no less.\n\nEach **thread** has its own stack, typically 512 KB–8 MB (8 MB for the main thread on Linux/macOS, 1 MB on Windows; V8 caps JavaScript at roughly 1 MB). The heap, by contrast, is shared by all threads of a process — which is why data races are a heap problem, and stack data is thread-private unless you leak a pointer to it. That sounds large, but each recursive call pushes a new frame. A function that calls itself a million times — or even ten thousand times on a large-frame function — will exhaust the stack and trigger a **stack overflow** error: `RangeError: Maximum call stack size exceeded` in JavaScript, `RecursionError` in Python (a depth counter, default limit 1000, that fires before the real stack runs out), `StackOverflowError` in Java, a segmentation fault in C."
+      "title": "Four words before the example",
+      "content": "- **Stack**: a region of memory that grows and shrinks at one end only, like a stack of plates. Each function call adds a block on top; returning removes it.\n- **Stack frame**: the block one call adds. It holds that call's parameters, its local variables and its **return address** (where the CPU continues after the call: the Program Counter value to go back to).\n- **Heap**: a large region where objects can be created and removed in any order. An object there can outlive the call that created it.\n- **Reference**: a variable that holds an object's **address** (its box number in memory) instead of the object itself. A raw address like this is also called a **pointer**.\n\nIn the walkthrough, 0x4A20 is a made-up address for the Bob object. (`0x` means the number is written in hexadecimal, from [Binary & Bits](/phase/phase1/binary-and-bits).)"
+    },
+    {
+      "type": "walkthrough",
+      "title": "Running the example, step by step",
+      "caption": "Frames stack up on the left, the heap object sits on the right. Watch three variables end up pointing at one object.",
+      "nodes": [
+        {
+          "id": "addb",
+          "label": "addBonus()",
+          "sub": "stack frame",
+          "x": 90,
+          "y": 70
+        },
+        {
+          "id": "main",
+          "label": "main()",
+          "sub": "stack frame",
+          "x": 90,
+          "y": 165
+        },
+        {
+          "id": "obj",
+          "label": "Bob object",
+          "sub": "heap @ 0x4A20",
+          "kind": "db",
+          "x": 300,
+          "y": 115
+        },
+        {
+          "id": "gc",
+          "label": "GC",
+          "sub": "garbage collector",
+          "x": 300,
+          "y": 205
+        }
+      ],
+      "steps": [
+        {
+          "title": "main() starts",
+          "content": "Calling `main()` pushes its **stack frame**. `lives = 3` is a plain number, so the number itself is stored in the frame.",
+          "show": [
+            "main"
+          ],
+          "state": {
+            "main": "hot"
+          },
+          "tags": {
+            "main": "lives = 3"
+          }
+        },
+        {
+          "title": "Create the object",
+          "content": "`{ name: 'Bob', score: 200 }` is built on the **heap**, at address 0x4A20. The frame does not hold the object. `p` holds only its address: a **reference**.",
+          "show": [
+            "main",
+            "obj"
+          ],
+          "edges": [
+            {
+              "from": "main",
+              "to": "obj",
+              "flow": "forward",
+              "label": "p"
+            }
+          ],
+          "state": {
+            "obj": "hot"
+          },
+          "tags": {
+            "main": "p = 0x4A20",
+            "obj": "score: 200"
+          }
+        },
+        {
+          "title": "Copy the reference",
+          "content": "`const q = p` copies what is in `p`: the address 0x4A20. There is still only one object. `p` and `q` are two names for it.",
+          "show": [
+            "main",
+            "obj"
+          ],
+          "edges": [
+            {
+              "from": "main",
+              "to": "obj",
+              "flow": "forward",
+              "label": "p, q"
+            }
+          ],
+          "state": {
+            "main": "hot"
+          },
+          "tags": {
+            "main": "q = 0x4A20",
+            "obj": "score: 200"
+          }
+        },
+        {
+          "title": "Call addBonus(q, 50)",
+          "content": "A new frame is pushed on top of `main`'s. `player` gets a copy of `q` (the same address), `bonus` gets 50, and the frame stores the return address into `main`. `main` is paused.",
+          "show": [
+            "addb",
+            "main",
+            "obj"
+          ],
+          "edges": [
+            {
+              "from": "main",
+              "to": "obj",
+              "flow": "forward",
+              "label": "p, q"
+            },
+            {
+              "from": "addb",
+              "to": "obj",
+              "flow": "forward",
+              "label": "player"
+            }
+          ],
+          "state": {
+            "addb": "hot",
+            "main": "dim"
+          },
+          "tags": {
+            "addb": "bonus = 50",
+            "obj": "score: 200"
+          }
+        },
+        {
+          "title": "Change the object",
+          "content": "`total = 200 + 50 = 250` is a new local in the top frame. `player.score = total` follows the address and changes the heap object. `p` and `q` point to it too.",
+          "show": [
+            "addb",
+            "main",
+            "obj"
+          ],
+          "edges": [
+            {
+              "from": "main",
+              "to": "obj",
+              "flow": "forward",
+              "label": "p, q"
+            },
+            {
+              "from": "addb",
+              "to": "obj",
+              "flow": "forward",
+              "label": "player"
+            }
+          ],
+          "state": {
+            "obj": "hot",
+            "main": "dim"
+          },
+          "tags": {
+            "addb": "total = 250",
+            "obj": "score: 250"
+          }
+        },
+        {
+          "title": "Return: pop the frame",
+          "content": "`return total` hands 250 back and the top frame is **popped**: `player`, `bonus` and `total` are gone. The heap object stays, because `p` still points to it.",
+          "show": [
+            "main",
+            "obj"
+          ],
+          "edges": [
+            {
+              "from": "main",
+              "to": "obj",
+              "flow": "forward",
+              "label": "p, q"
+            }
+          ],
+          "state": {
+            "main": "hot"
+          },
+          "tags": {
+            "main": "result = 250",
+            "obj": "score: 250"
+          }
+        },
+        {
+          "title": "Print through p",
+          "content": "`p.score` follows `p` to the heap and reads 250. Output: `250 3 250`. The function changed the caller's object because both held the same address.",
+          "show": [
+            "main",
+            "obj"
+          ],
+          "edges": [
+            {
+              "from": "main",
+              "to": "obj",
+              "flow": "forward",
+              "label": "read p"
+            }
+          ],
+          "state": {
+            "obj": "hot"
+          },
+          "tags": {
+            "main": "prints 250 3 250",
+            "obj": "score: 250"
+          }
+        },
+        {
+          "title": "main() returns",
+          "content": "`main`'s frame is popped too. No variable holds 0x4A20 any more, so the object is **unreachable**. The **garbage collector** frees it at some later moment.",
+          "show": [
+            "obj",
+            "gc"
+          ],
+          "edges": [
+            {
+              "from": "gc",
+              "to": "obj",
+              "flow": "forward",
+              "label": "reclaim"
+            }
+          ],
+          "state": {
+            "obj": "dim",
+            "gc": "hot"
+          },
+          "tags": {
+            "obj": "unreachable"
+          }
+        }
+      ]
+    },
+    {
+      "type": "explanation",
+      "title": "The whole run in one table",
+      "content": "| Step | Stack (top frame first) | Heap object at 0x4A20 |\n|---|---|---|\n| 1 | main: lives = 3 | – |\n| 2 | main: lives = 3, p = 0x4A20 | `{ name: 'Bob', score: 200 }` |\n| 3 | main: + q = 0x4A20 | score 200 |\n| 4 | addBonus: player = 0x4A20, bonus = 50 · main | score 200 |\n| 5 | addBonus: + total = 250 · main | score **250** |\n| 6 | addBonus popped · main: + result = 250 | score 250 |\n| 7 | main: prints `250 3 250` | score 250 |\n| 8 | main popped: stack empty | unreachable, freed later by the GC |\n\nThree things to take from it:\n\n**1. Frames hold small values and addresses. Objects live on the heap.** `lives`, `bonus` and `total` are numbers stored in frames. `p`, `q` and `player` store only 0x4A20.\n\n**2. Copying a variable copies what is inside it.** For a number, that is the number. For an object, that is the address, so you get a second name for the *same* object (an **alias**). This is why `p.score` changed.\n\n**3. Frames and heap objects die at different times.** A frame dies the moment its call returns. A heap object lives until nothing can reach it."
+    },
+    {
+      "type": "explanation",
+      "title": "The stack in general",
+      "content": "The **call stack** is one block of memory with a **stack pointer** marking its top. A call **pushes** a frame by moving the pointer; a return **pops** it by moving the pointer back. A frame holds:\n\n- the **parameters** (on x86-64 and ARM64 the first few arguments actually travel in CPU registers),\n- the **local variables**,\n- the **return address**: the Program Counter value to continue from in the caller. x86 calls the Program Counter the *instruction pointer*; it is the same thing.\n\nPopping erases nothing; the next push simply overwrites the old bytes. So stack allocation costs one pointer move.\n\nThe price: the stack is **LIFO** (Last In, First Out). Only the top frame can be removed. That is why a local variable lives exactly as long as its call.\n\nEach **thread** (an independent line of execution inside one program, covered in [Processes & Threads](/phase/phase5/processes-threads)) has its own stack. It is small and fixed: often 8 MB for a program's main thread on Linux and macOS, 1 MB on Windows, and a little under 1 MB for JavaScript in V8 (the engine inside Chrome and Node.js). A function that calls itself thousands of times runs out of room: a **stack overflow**. JavaScript reports `RangeError: Maximum call stack size exceeded`, Python `RecursionError`, Java `StackOverflowError`, and C usually crashes with a segmentation fault."
     },
     {
       "type": "diagram",
-      "mermaid": "flowchart TD\n  SP[\"Stack Pointer →\"] --> F3[\"greet() frame\\nname = 'Alice'\\n[return addr: main+12]\"] \n  F3 --> F2[\"processUser() frame\\nid = 42\\n[return addr: main+8]\"]\n  F2 --> F1[\"main() frame\\nresult = ref-A\\n[return addr: OS entry]\"]",
-      "caption": "The call stack at the moment greet() is executing. Frames are stacked LIFO. When greet() returns its frame is popped and processUser() resumes. A small integer like id=42 can sit directly in its frame (or a register); name='Alice' is a reference to an immutable string object on the heap."
+      "mermaid": "flowchart TD\n  SP[\"stack pointer: top of the stack\"] --> F2[\"addBonus() frame\\nplayer = 0x4A20\\nbonus = 50, total = 250\\nreturn address: back into main()\"]\n  F2 --> F1[\"main() frame\\nlives = 3\\np = 0x4A20, q = 0x4A20\\nreturn address: whoever called main()\"]",
+      "caption": "The call stack during step 5 of the example. addBonus() is on top; its return address points back into main(), the function that called it. p, q and player hold the address of the one heap object."
     },
     {
       "type": "explanation",
-      "title": "The Heap: Flexible, Long-Lived, and GC-Managed",
-      "content": "The **heap** is a large, unstructured pool of memory — typically many hundreds of megabytes or more, limited primarily by available physical RAM and OS settings. Unlike the stack, there is no ordering constraint. You can allocate a block at any time, and it will persist until explicitly freed (in C/C++/Rust) or until the garbage collector determines it is unreachable (in Java, JavaScript, Python, Go).\n\nHeap allocation is more expensive than stack allocation, though how much depends on the allocator:\n1. **`malloc`-style allocators (C, C++, Rust)** must find a free block of the right size class (modern allocators like jemalloc/mimalloc use per-thread caches and size-class free lists), mark it used, and later accept it back via `free` — tens of nanoseconds per call, plus fragmentation.\n2. **Generational GCs (V8, the JVM, .NET)** allocate new objects in the young generation by **bumping a pointer** — almost as cheap as a stack push. The real cost is paid later: every live object must be traced, copied, or compacted by the collector.\n\nEither way, the caller gets back a **pointer** (memory address) to the new block.\n\nIn JavaScript you never call `malloc()` directly — the engine handles all of this automatically whenever you write `{}`, `[]`, or `new SomeClass()`. Allocation itself is cheap there, but every allocation brings the next garbage collection closer — which is why creating many tiny short-lived objects in a tight loop can still cost you.\n\nHeap objects are accessed **indirectly via references**. A variable on the stack does not hold the object itself — it holds the memory address of the heap location where the object lives. Two variables can hold the same address, meaning they both point to the same chunk of heap memory. Any mutation through one pointer is immediately visible through the other, because they are both looking at the same physical bytes.\n\nWhen no live variable holds a reference to a heap object — when it becomes **unreachable** — the memory it occupies is wasted until the garbage collector finds and reclaims it. The lag between an object becoming unreachable and its memory being freed is what makes heap lifetime *indefinite* rather than deterministic."
+      "title": "The heap in general",
+      "content": "The **heap** is a large pool of memory with no ordering rule. You can allocate a block at any time, and it stays until it is freed. Who frees it depends on the language:\n\n- **C and C++**: you call `malloc`/`new` to allocate and `free`/`delete` to release. Forget to free and memory **leaks** (it is never given back). Free too early and later code reads memory that now belongs to something else, a **use-after-free** bug.\n- **JavaScript, Python, Java, Go, C#**: a **garbage collector (GC)** frees objects that nothing can reach any more.\n\nEither way, the allocation returns the block's address, and your variable stores that address. In JavaScript every `{}`, `[]` and `new SomeClass()` allocates on the heap. Each allocation is cheap but brings the next garbage collection closer, so many short-lived objects in a hot loop still cost time.\n\nThe heap is shared by all threads of a program. That is why two threads changing the same object at once (a data race) is a heap problem."
     },
     {
       "type": "diagram",
-      "mermaid": "flowchart LR\n  SV1[\"Stack variable\\nuser1 (ref → 0x4A20)\"] --> H1[\"Heap object @ 0x4A20\\n{ name: 'Alice'\\n  score: 42 }\"]\n  SV2[\"Stack variable\\nuser2 (ref → 0x4A20)\"] --> H1\n  H2[\"Heap object @ 0x5B30\\n{ city: 'Tokyo' }\"]\n  SV3[\"Stack variable\\norder (ref → 0x5B30)\"] --> H2",
-      "caption": "Both user1 and user2 hold the same heap address. Mutating through user2 changes what user1 sees — there is only one object. order points to a separate heap object at a different address."
+      "mermaid": "flowchart TD\n  A[\"A running program's memory\"] --> B[\"Stack\\nsmall, fast, LIFO\\none per thread\"]\n  A --> C[\"Heap\\nlarge, any order\\nshared by all threads\"]\n  B --> D[\"Frames: parameters,\\nlocals, return address\"]\n  B --> E[\"Small values and references\\nsuch as lives = 3, p = 0x4A20\"]\n  C --> F[\"Objects and arrays\\nsuch as the Bob object\"]\n  C --> G[\"Variables captured\\nby closures\"]\n  F --> H[\"Garbage collector frees\\nwhat nothing reaches\"]\n  G --> H",
+      "caption": "Summary of the simplified model. The stack holds frames with small values and references; the heap holds objects and captured variables, and the garbage collector frees what nothing reaches."
     },
     {
       "type": "explanation",
-      "title": "Primitives vs. Reference Types in JavaScript",
-      "content": "JavaScript divides its value types into two categories with very different memory semantics.\n\n**Primitives** — `number`, `string`, `boolean`, `null`, `undefined`, `symbol`, and `bigint` — are stored and passed **by value**. When you assign a primitive to a new variable, the new variable behaves as an independent copy: nothing you do through one variable can affect the other. (Primitives are immutable, so there is no way to \"modify\" a primitive in place — you can only rebind a variable to a different value.)\n\n**Value semantics is not the same as \"lives on the stack\".** Where the bits physically sit is an engine detail. In V8, small integers (**Smis**) are stored directly inside the tagged value, but strings, BigInts, and non-small numbers (**HeapNumbers** such as `1.5`) are heap objects — assigning a string copies a pointer to the same immutable string, which is safe precisely because it can never change. The same split exists elsewhere: Java's `Integer` and C#'s boxed values live on the heap, while a C# `struct` or Swift `struct` that is a field of a class lives inside that heap object. Think of stack vs. heap as *lifetime and allocation strategy*, and value vs. reference as *copy semantics*.\n\n**Objects, arrays, and functions** — everything that is not a primitive — are **reference types**. The value that sits in a variable is not the object itself but a **reference**: a numeric memory address pointing to the object on the heap. When you assign a reference-type variable to another variable, only the reference (the address) is copied, not the heap data it points to. Both variables end up referencing the same object.\n\nThis distinction has huge practical consequences:\n- Passing a primitive to a function is always safe from the caller's perspective — the function gets its own copy.\n- Passing an object to a function gives the function access to the same heap data. A function that mutates `obj.count` modifies the original object seen by the caller.\n- Comparison with `===` for objects tests reference equality (\"are these the same object in memory?\"), not structural equality (\"do these objects have the same contents?\"). Two objects with identical properties return `false` from `===` if they occupy different heap addresses."
+      "title": "Value types and reference types in JavaScript",
+      "content": "JavaScript splits values into two groups.\n\n**Primitives**: `number`, `string`, `boolean`, `null`, `undefined`, `symbol` and `bigint`. Assignment behaves like a copy: changing one variable never affects another. Primitives are also immutable: you cannot change a primitive in place, only point the variable at a new value.\n\n**Reference types**: objects, arrays and functions (everything else). The variable holds a reference. Assignment copies the reference, so both variables share one object.\n\nConsequences:\n- Passing a number to a function is safe: the function gets its own copy.\n- Passing an object lets the function change the caller's object, as `addBonus` did.\n- `===` on objects asks \"same address?\", not \"same contents?\". Two separate `{ x: 1 }` objects are not `===`.\n\n**Arguments are always passed by value.** For an object, the value copied is the reference. So a function can change the object, but reassigning its parameter (`player = {}`) only changes its local copy, never the caller's variable. This is called **call-by-sharing**. It differs from true pass-by-reference, as in C++ `void f(int& x)`. More in [Functions, Scope & Closures](/phase/phase2/functions-scope-closures)."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart LR\n  A[\"objA: 0x5100\"] --> H1[\"heap @ 0x5100\\n{ x: 1 }\"]\n  C[\"objC: 0x5100\"] --> H1\n  B[\"objB: 0x5200\"] --> H2[\"heap @ 0x5200\\n{ x: 1 }\"]",
+      "caption": "objA and objC hold the same address, so objA === objC is true. objB has identical contents at a different address, so objA === objB is false."
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Example",
-      "code": "// ── Primitives: assignment copies the VALUE ───────────────────\nlet a = 10;\nlet b = a;    // b gets an independent copy of the number 10\nb = 99;\nconsole.log(a); // 10 — completely unaffected\n\n// ── Objects: assignment copies the REFERENCE ──────────────────\nconst user1 = { name: 'Alice', score: 42 };\nconst user2 = user1;   // user2 holds the SAME heap address as user1\nuser2.score = 100;\nconsole.log(user1.score); // 100 — same heap object!\n\n// ── Reference equality vs. structural equality ────────────────\nconst objA = { x: 1 };\nconst objB = { x: 1 };\nconst objC = objA;\nconsole.log(objA === objB); // false — different heap addresses\nconsole.log(objA === objC); // true  — same heap address\n\n// ── Passing objects to functions ──────────────────────────────\nfunction addBonus(player) {\n  player.score += 50;  // mutates the caller's object!\n}\nconst p = { name: 'Bob', score: 200 };\naddBonus(p);\nconsole.log(p.score); // 250 — caller sees the mutation\n\n// ── Strings look mutable but are immutable primitives ─────────\nlet s1 = 'hello';\nlet s2 = s1;\ns2 = s2.toUpperCase(); // creates a NEW string; does not mutate s1\nconsole.log(s1); // 'hello' — unchanged",
-      "explanation": "The first block shows that primitives copy their value. The second shows that objects share a reference — user2 is an alias for user1, not a copy. Reference equality (===) tests the address, not content. The function example shows the real-world danger: addBonus() modifies the caller's data because it received a reference, not a copy. Strings are heap-allocated in V8 yet behave like values because they are immutable — methods always return new strings, never mutate in place."
+      "label": "The example, plus value vs reference",
+      "code": "// ── The chapter's example: one object, three names for it ─────\nfunction addBonus(player, bonus) {\n  const total = player.score + bonus; // player, bonus, total live in this frame\n  player.score = total;               // changes the ONE object on the heap\n  return total;                       // this frame is popped here\n}\n\nfunction main() {\n  let lives = 3;                          // a number: stored by value\n  const p = { name: 'Bob', score: 200 };  // object on the heap; p holds a reference\n  const q = p;                            // copies the reference, not the object\n  const result = addBonus(q, 50);\n  console.log(p.score, lives, result);    // 250 3 250\n}\nmain();\n\n// ── Primitives: assignment copies the value ───────────────────\nlet a = 10;\nlet b = a;\nb = 99;\nconsole.log(a, b); // 10 99\n\n// ── === on objects compares references, not contents ─────────\nconst objA = { x: 1 };\nconst objB = { x: 1 };\nconst objC = objA;\nconsole.log(objA === objB, objA === objC); // false true\n\n// ── Reassigning a parameter cannot repoint the caller's variable\nfunction tryToReplace(obj) {\n  obj = { score: 0 }; // only the local copy of the reference changes\n}\nconst kept = { score: 7 };\ntryToReplace(kept);\nconsole.log(kept.score); // 7\n\n// ── Strings are immutable: methods return a NEW string ────────\nlet s1 = 'hello';\nlet s2 = s1;\ns2 = s2.toUpperCase();\nconsole.log(s1, s2); // hello HELLO",
+      "explanation": "The first block is the chapter's example; the rest show each rule on its own. Output from Node.js:\n\n```text\n250 3 250\n10 99\nfalse true\n7\nhello HELLO\n```\n\n`tryToReplace` prints 7: reassigning `obj` changed only the function's copy of the reference. Strings are heap objects in V8, yet they behave like values because nothing can change them: `toUpperCase()` returns a new string."
     },
     {
       "type": "explanation",
-      "title": "Shallow vs. Deep Cloning: Why Spread Is Not Enough",
-      "content": "Because assignment copies references, developers often want to **clone** an object to get an independent copy. There are three levels of copying to understand:\n\n**1. Reference copy (alias):** `const b = a;` — single heap object, two references. Any mutation through either is shared.\n\n**2. Shallow clone:** `const b = { ...a };` or `Object.assign({}, a)` — creates a new top-level heap object and copies each of `a`'s own enumerable property *values* into it. If those values are primitives, they are truly copied. If they are themselves references (nested objects or arrays), only the references are copied — `a` and `b` now share the same nested heap objects. Mutating a nested object through `b` still affects `a`.\n\n**3. Deep clone:** `const b = structuredClone(a);` — recursively creates new heap objects for every level of nesting. After a deep clone, `a` and `b` are completely independent trees. `structuredClone()` (available in all modern browsers and Node 17+) handles arrays, Maps, Sets, Dates, RegExps, typed arrays, and circular references. It **throws** a `DataCloneError` on functions and DOM nodes, and it copies class instances as **plain objects** — the prototype (and therefore its methods) is lost.\n\nFor JSON-safe data, `JSON.parse(JSON.stringify(a))` is the classic deep-clone hack — cheap to remember but has pitfalls: it drops `undefined` values and functions, converts `Date` objects to strings, turns `NaN`/`Infinity` into `null` and `Map`/`Set` into `{}`, and throws on `BigInt` values and circular references.\n\nKnowing which level of copying you need is a key skill. Most bugs come from accidentally sharing a reference when you intended independence."
+      "title": "Copying objects: alias, shallow clone, deep clone",
+      "content": "Since assignment copies the reference, you need a **clone** to get an independent object. There are three levels:\n\n**1. Alias:** `const b = a;` One object, two names.\n\n**2. Shallow clone:** `const b = { ...a };` or `Object.assign({}, a)`. A new top-level object; each property value is copied. A primitive value is truly copied. A nested object is copied as a reference, so `a` and `b` still share it.\n\n**3. Deep clone:** `const b = structuredClone(a);` New objects at every level: `a` and `b` share nothing. `structuredClone()` (all modern browsers, Node 17+) handles arrays, Maps, Sets, Dates and circular references. It **throws** `DataCloneError` on functions, and turns class instances into **plain objects** (their methods are lost).\n\nThe old trick `JSON.parse(JSON.stringify(a))` also deep-copies, but it drops `undefined` values and functions, turns a `Date` into a string, `NaN`/`Infinity` into `null` and `Map`/`Set` into `{}`, and throws on `BigInt` and circular references.\n\nMost copying bugs come from sharing a nested object by accident."
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Example",
-      "code": "// ── Shallow clone: nested objects remain shared ───────────────\nconst original = {\n  id: 1,\n  address: { city: 'Tokyo', zip: '100-0001' }\n};\n\nconst shallow = { ...original };\nshallow.id = 999;             // primitive — independent ✓\nshallow.address.city = 'Osaka'; // reference — shared ✗\n\nconsole.log(original.id);             // 1    — unaffected (primitive copied)\nconsole.log(original.address.city);   // 'Osaka' — oops! shared reference\n\n// ── Deep clone: fully independent tree ───────────────────────\nconst deep = structuredClone(original);\ndeep.address.city = 'Kyoto';\nconsole.log(original.address.city);   // 'Osaka' — truly independent now\n\n// ── JSON trick: works but has limitations ─────────────────────\nconst jsonClone = JSON.parse(JSON.stringify(original));\njsonClone.address.city = 'Nagoya';\nconsole.log(original.address.city);   // 'Osaka' — also works\n\n// ── JSON clone drops undefined and converts dates ─────────────\nconst tricky = { a: undefined, b: new Date() };\nconst jsonTricky = JSON.parse(JSON.stringify(tricky));\nconsole.log(jsonTricky);  // { b: '2024-...' }  — 'a' lost, Date is string now",
-      "explanation": "The first block demonstrates the shallow-clone trap: the top-level `id` (a primitive) is truly copied, but `address` (a reference) is shared, so renaming the city through `shallow` changes `original` too. `structuredClone()` then produces a fully independent tree. The last two blocks show the JSON trick and its two most common failure modes: `undefined` values are silently dropped and `Date` objects become ISO strings."
+      "label": "Shallow vs deep clone",
+      "code": "// ── Shallow clone: nested objects stay shared ────────────────\nconst original = {\n  id: 1,\n  address: { city: 'Tokyo', zip: '100-0001' }\n};\n\nconst shallow = { ...original };\nshallow.id = 999;               // primitive: independent copy\nshallow.address.city = 'Osaka'; // nested object: SHARED\n\nconsole.log(original.id);           // 1\nconsole.log(original.address.city); // Osaka  (changed through shallow!)\n\n// ── Deep clone: a fully independent tree ─────────────────────\nconst deep = structuredClone(original);\ndeep.address.city = 'Kyoto';\nconsole.log(original.address.city); // Osaka  (unaffected)\n\n// ── JSON trick: also deep, but lossy ─────────────────────────\nconst jsonClone = JSON.parse(JSON.stringify(original));\njsonClone.address.city = 'Nagoya';\nconsole.log(original.address.city); // Osaka  (unaffected)\n\nconst tricky = { a: undefined, b: new Date(0) };\nconsole.log(JSON.parse(JSON.stringify(tricky)));\n// { b: '1970-01-01T00:00:00.000Z' }  ('a' is gone, the Date became a string)",
+      "explanation": "Changing `shallow.id` leaves `original.id` at 1, because `id` is a primitive. Changing `shallow.address.city` also changes `original`, because `address` is shared. `structuredClone` and the JSON trick both give independent trees. The last line shows the JSON trick's losses. Output:\n\n```text\n1\nOsaka\nOsaka\nOsaka\n{ b: '1970-01-01T00:00:00.000Z' }\n```"
     },
     {
       "type": "explanation",
-      "title": "const, Immutability, and Object.freeze()",
-      "content": "In stack-vs-heap terms, `const` locks the **binding**, not the heap object: what cannot change is the reference stored in the variable. So `const arr = [1,2,3]; arr.push(4);` works — `arr` still points to the same heap array, you only changed its contents — while `const n = 5; n = 6;` throws a `TypeError`. (Binding rules, hoisting and the TDZ: [Functions, Scope & Closures](/phase/phase2/functions-scope-closures).)\n\nTo actually lock heap data, you need explicit immutability tools:\n\n- **`Object.freeze(obj)`**: makes all of `obj`'s own properties (enumerable or not) non-writable and non-configurable, and prevents new properties from being added. In strict mode, attempting to write throws a `TypeError`; in sloppy mode, the write is silently ignored. Freeze is **shallow** — nested objects are not frozen and can still be mutated.\n\n- **Deep freeze**: requires a recursive function that calls `Object.freeze()` on every nested object. There is no built-in deep freeze.\n\n- **Immutable data libraries**: libraries like Immer (used by Redux Toolkit) let you write code that *looks* like mutation but produces new immutable objects behind the scenes, using structural sharing to avoid copying unchanged branches.\n\nThe practical rule: use `const` for everything by default (it prevents accidental reassignment). When you need true immutability, use `Object.freeze()` for simple cases or Immer for complex state trees."
+      "title": "const and Object.freeze()",
+      "content": "`const` locks the **binding** (the variable's contents), not the heap object. For an object, the locked contents are the address. So `const arr = [1, 2, 3]; arr.push(4);` works: `arr` still points to the same array, only the array changed. But `const n = 5; n = 6;` throws a `TypeError`. That is exactly the example: `p` is `const`, yet `p.score` changed.\n\nTo lock the object itself:\n\n- **`Object.freeze(obj)`** makes the object's own properties read-only and blocks new ones. A write then throws a `TypeError` in **strict mode** and is silently ignored in **sloppy mode**. (Strict mode is JavaScript's stricter rule set, switched on by `'use strict'` and always on inside ES modules and classes; sloppy mode is the old default.) Freeze is **shallow**: nested objects can still change.\n- **Deep freeze** needs your own recursive function; there is no built-in one.\n- **Immutable-data libraries** such as Immer (used by Redux Toolkit) let you write code that looks like mutation but builds new objects, reusing unchanged parts.\n\nRule of thumb: use `const` by default to prevent reassignment; use `Object.freeze()` or Immer when the data itself must not change."
     },
     {
       "type": "diagram",
-      "mermaid": "stateDiagram-v2\n  [*] --> Declared\n  Declared --> ConstBinding: const x = obj\n  ConstBinding --> CannotReassign: x = other (TypeError)\n  ConstBinding --> CanMutate: x.prop = value (OK)\n  CanMutate --> Frozen: Object.freeze(x)\n  Frozen --> ThrowsInStrict: x.prop = value\n  Frozen --> SilentIgnore: x.prop = value (sloppy mode)",
-      "caption": "const prevents reassigning the binding (the reference); it says nothing about the heap object's mutability. Object.freeze() locks the heap object's own properties, but only one level deep."
+      "mermaid": "stateDiagram-v2\n  [*] --> Declared\n  Declared --> ConstBinding: const x = obj\n  ConstBinding --> CannotReassign: x = other (TypeError)\n  ConstBinding --> CanMutate: x.prop = value (OK)\n  CanMutate --> Frozen: Object.freeze(x)\n  Frozen --> ThrowsInStrict: x.prop = value (strict mode)\n  Frozen --> SilentIgnore: x.prop = value (sloppy mode)",
+      "caption": "const blocks reassigning the binding but allows changing the object. Object.freeze() locks the object’s own properties, one level deep; a write then throws in strict mode or is ignored in sloppy mode."
     },
     {
       "type": "explanation",
-      "title": "Garbage Collection: How the Heap Cleans Itself",
-      "content": "In C and C++ the programmer calls `malloc()` and `free()`: forgetting to free leaks memory, freeing too early causes **use-after-free** bugs. JavaScript, Python, Java, Go and C# use **automatic garbage collection** instead: the runtime reclaims heap objects that are no longer **reachable** from the **GC roots** — global variables, variables in active stack frames, and CPU registers. The foundation is **mark-and-sweep** (mark everything reachable from the roots, free the rest); modern collectors add generations (most objects die young, so a small nursery is collected often), incremental and concurrent work on background threads (pauses of a few milliseconds or less), and compaction against fragmentation.\n\n**What this means for your code**: GC frees only what is unreachable, so you can still leak in JavaScript by holding references longer than needed — global variables, event listeners never removed, closures that capture more than intended, or long-lived collections that only grow. Full treatment: [Garbage Collection & Memory Management](/phase/phase2/garbage-collection)."
+      "title": "Garbage collection: who frees the heap",
+      "content": "In step 8 of the example, the Bob object became unreachable. A **garbage collector** finds such objects and frees them. It starts from the **GC roots**: global variables, variables in frames that are still on the stack, and CPU registers. Everything it can reach by following references from the roots is alive. The rest is garbage.\n\nThe basic algorithm is **mark-and-sweep**: mark everything reachable, then sweep (free) the rest. Modern collectors also collect young objects more often (most objects die young) and work on background threads, so pauses stay at a few milliseconds or less.\n\n**You can still leak memory with a GC.** The GC frees only what is unreachable, so anything you keep a reference to stays: global variables, event listeners you never remove, closures that capture more than needed, caches that only grow. Full treatment: [Garbage Collection & Memory Management](/phase/phase2/garbage-collection)."
     },
     {
       "type": "diagram",
-      "mermaid": "flowchart TD\n  R[\"GC Roots\\n(globals · stack frames · registers)\"] --> O1[\"Object A\\n(reachable — LIVE)\"]\n  O1 --> O2[\"Object B\\n(reachable — LIVE)\"]\n  O1 --> O3[\"Object C\\n(reachable — LIVE)\"]\n  O4[\"Object D\\n(unreachable — GARBAGE)\"]\n  O5[\"Object E\\n(unreachable — GARBAGE)\"]\n  O4 --> O5",
-      "caption": "Mark phase: starting from roots, the GC traces all reachable objects (A, B, C) and marks them live. Objects D and E have no path from any root — they are garbage and will be swept. Note D→E is a reference between two garbage objects; neither is saved."
+      "mermaid": "flowchart TD\n  R[\"GC roots\\nglobals, live stack frames, registers\"] --> O1[\"Object A\\nreachable: LIVE\"]\n  O1 --> O2[\"Object B\\nreachable: LIVE\"]\n  O1 --> O3[\"Object C\\nreachable: LIVE\"]\n  O4[\"Object D\\nunreachable: GARBAGE\"]\n  O5[\"Object E\\nunreachable: GARBAGE\"]\n  O4 --> O5",
+      "caption": "Mark phase: from the roots, the GC reaches A, B and C and marks them live. D and E have no path from any root, so they are garbage, even though D points to E."
     },
     {
       "type": "explanation",
-      "title": "Closures and the Heap: Variables That Outlive Their Frame",
-      "content": "Closures are where stack-vs-heap rules bend: a local variable normally dies with its stack frame, but if an inner function that references it is returned and called later, the variable must outlive the frame. V8 decides this at **parse time** — any variable an inner function references is allocated from the start in a heap object called a **Context**, and every closure created in that scope points to it (and shares it).\n\nThe consequence: closures can keep large objects alive longer than you expect. An event listener closure that captures a huge `data` array prevents that array from being garbage collected as long as the listener stays registered, even if nothing else references `data` — so removing listeners you no longer need is memory hygiene. Closure mechanics and leak patterns: [Functions, Scope & Closures](/phase/phase2/functions-scope-closures).\n\nClosures are also why JavaScript can implement private state without classes:\n\n```javascript\nfunction makeCounter() {\n  let count = 0;       // captured on the heap\n  return {\n    increment() { count++; },\n    value()     { return count; }\n  };\n}\nconst c = makeCounter();\nc.increment(); c.increment();\nconsole.log(c.value()); // 2 — count persists on the heap\n```\n\n`count` survives because the returned object's methods hold a reference to it via their closure. The stack frame for `makeCounter()` is gone, but the heap keeps `count` alive as long as the returned object exists."
+      "title": "Closures: variables that outlive their frame",
+      "content": "A **closure** is a function that remembers the variables around the place it was created, even after the outer function has returned. (Covered properly in [Functions, Scope & Closures](/phase/phase2/functions-scope-closures).)\n\nThis bends the stack rule. In `makeCounter` below, the local `count` \"should\" die when `makeCounter` returns, but the returned methods still use it. So the engine stores `count` on the heap. The frame is popped as usual; `count` lives as long as the methods do.\n\nTwo consequences:\n- **Private state without classes**: nothing outside the methods can touch `count`.\n- **Leaks**: a long-lived closure keeps everything it captured reachable. A listener that captures a huge array keeps that array alive while the listener is registered. Capture only what you need, and remove listeners you no longer use."
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Example",
-      "code": "// ── Closure capturing a heap variable ────────────────────────\nfunction makeCounter(start = 0) {\n  let count = start;  // 'count' escapes to the heap (captured by closures)\n  return {\n    increment() { count += 1; },\n    decrement() { count -= 1; },\n    reset()     { count = start; },\n    value()     { return count; }\n  };\n}\n\nconst c = makeCounter(10);\nc.increment();\nc.increment();\nc.decrement();\nconsole.log(c.value()); // 11\n\n// ── Memory-leak pattern: closure capturing too much ───────────\nfunction registerHandler(bigData) {\n  const summary = bigData.length; // only need the length\n  // Bad: captures the entire bigData array through the closure\n  document.addEventListener('click', () => {\n    console.log('data length was', bigData.length);\n  });\n  // bigData cannot be GC'd as long as the listener is registered!\n}\n\n// Better: extract only what you need, avoid capturing the full object\nfunction registerHandlerFixed(bigData) {\n  const summary = bigData.length;\n  document.addEventListener('click', () => {\n    console.log('data length was', summary); // bigData can now be GC'd\n  });\n}\n\n// ── Stack overflow from deep recursion ────────────────────────\nfunction factorial(n) {\n  if (n <= 1) return 1;\n  return n * factorial(n - 1);  // each call pushes a new stack frame\n}\nconsole.log(factorial(10));   // 3628800 — fine\n// factorial(100000);          // RangeError: Maximum call stack size exceeded\n\n// Iterative version avoids stack growth (BigInt keeps the result exact):\nfunction factorialIter(n) {\n  let result = 1n;\n  for (let i = 2n; i <= BigInt(n); i++) result *= i;\n  return result;\n}\nconsole.log(factorialIter(1000).toString().length); // 2568 digits — O(1) stack space\n// (With plain numbers, anything above 170! overflows to Infinity.)",
-      "explanation": "The makeCounter closure keeps 'count' alive on the heap even after makeCounter() returns — demonstrating how closures extend object lifetimes. The registerHandler example shows a real memory-leak pattern: unnecessarily capturing a large object in a long-lived event listener. The factorial example contrasts recursive (stack-growing) vs. iterative (O(1) stack) implementations — a critical pattern for processing deep structures."
-    },
-    {
-      "type": "explanation",
-      "title": "Value vs. Reference in Function Arguments: Pass by Value of the Reference",
-      "content": "JavaScript always passes by value; for objects, the value copied is the reference (heap address). So a function can mutate the heap object, but reassigning its parameter cannot repoint the caller's variable:\n\n```javascript\nfunction tryToReplace(obj) {\n  obj = { brand: 'new object' };  // reassigns local copy of reference\n}                                  // caller's reference unchanged\n\nconst original = { value: 1 };\ntryToReplace(original);\nconsole.log(original); // { value: 1 } — caller unaffected\n```\n\n```javascript\nfunction mutate(obj) {\n  obj.value = 99;  // mutates the shared heap object\n}\n\nconst item = { value: 1 };\nmutate(item);\nconsole.log(item.value); // 99 — caller sees the change\n```\n\nThis is **call-by-sharing**, not true pass-by-reference (C++'s `void f(int& x)`). Full treatment: [Functions, Scope & Closures](/phase/phase2/functions-scope-closures)."
+      "label": "Closures, a leak pattern, and stack overflow",
+      "code": "const { EventEmitter } = require('node:events');\n\n// ── A closure keeps a local variable alive after its frame is gone\nfunction makeCounter(start = 0) {\n  let count = start;  // captured by the methods below, so it moves to the heap\n  return {\n    increment() { count += 1; },\n    decrement() { count -= 1; },\n    value()     { return count; }\n  };\n}\nconst c = makeCounter(10);\nc.increment();\nc.increment();\nc.decrement();\nconsole.log(c.value()); // 11\n\n// ── Leak pattern: a long-lived listener captures too much ─────\nconst bus = new EventEmitter(); // lives as long as the program\n\nfunction registerHandler(bigData) {\n  bus.on('report', () => {\n    console.log('rows:', bigData.length); // captures ALL of bigData\n  });\n  // bigData can never be collected while this listener is registered\n}\n\nfunction registerHandlerFixed(bigData) {\n  const rows = bigData.length;  // keep only what the listener needs\n  bus.on('report', () => {\n    console.log('rows:', rows); // bigData can now be collected\n  });\n}\nregisterHandler(new Array(1_000_000).fill(0));\nregisterHandlerFixed(new Array(1_000_000).fill(0));\nbus.emit('report'); // rows: 1000000  (printed twice)\n\n// ── Stack overflow: every call pushes one more frame ─────────\nfunction factorial(n) {\n  if (n <= 1) return 1;\n  return n * factorial(n - 1); // this frame waits for the next one\n}\nconsole.log(factorial(10)); // 3628800\ntry {\n  factorial(100000);\n} catch (e) {\n  console.log(e.constructor.name + ': ' + e.message);\n}\n\n// A loop uses one frame however large n is (BigInt keeps it exact)\nfunction factorialLoop(n) {\n  let result = 1n;\n  for (let i = 2n; i <= BigInt(n); i++) result *= i;\n  return result;\n}\nconsole.log(factorialLoop(1000).toString().length); // 2568 digits",
+      "explanation": "`makeCounter(10)` returns, yet `count` survives on the heap: 10 + 1 + 1 − 1 = 11. The `EventEmitter` (Node's built-in event system) lives for the whole program, so a listener registered on it stays reachable: the first version keeps a million-element array alive just to print its length; the fixed version keeps one number. `factorial` calls itself (that is **recursion**, the [next chapter](/phase/phase2/recursion)); each call pushes a frame, so 100,000 nested calls overflow the stack, while the loop version uses one frame. Output:\n\n```text\n11\nrows: 1000000\nrows: 1000000\n3628800\nRangeError: Maximum call stack size exceeded\n2568\n```"
     },
     {
       "type": "callout",
-      "variant": "info",
-      "content": "**Historical and cross-language context:** The stack-and-heap separation is not specific to JavaScript. In **C/C++**, every local variable goes on the stack by default; you use `malloc()`/`new` explicitly for heap allocation and `free()`/`delete` to reclaim it. In **Rust**, ownership and the borrow checker guarantee at compile time that heap data is freed exactly once and never used after freeing — eliminating use-after-free and double-free bugs without a GC, at the cost of a steeper learning curve. (Leaks are still possible and considered memory-safe: `Rc` reference cycles or `std::mem::forget`.) In **Python**, all objects — even small integers and strings — are heap-allocated reference-counted objects (CPython uses reference counting plus a cycle collector). In **Go**, the compiler performs **escape analysis**: if a local variable's address escapes the function (e.g., is returned or stored in a global), the compiler automatically allocates it on the heap; otherwise it stays on the stack. Java's JIT does something similar at runtime (escape analysis with scalar replacement), and C#/Swift `struct`s are value types that live inline wherever they are stored — on the stack as locals, inside the heap object when they are a field of a class. The trade-offs between GC, reference counting, and manual management are a major dimension along which languages differ."
-    },
-    {
-      "type": "callout",
+      "title": "What this means for your code and interviews",
       "variant": "tip",
-      "content": "**Interview insight — what interviewers actually want to hear:**\n\nWhen asked 'what is the difference between the stack and the heap?', lead with **lifetime and management**, not just speed:\n\n- Stack: automatic, deterministic lifetime tied to function-call scope; freed on return; LIFO; fast; fixed size; **one per thread**.\n- Heap: indefinite lifetime; freed explicitly or when GC detects no live references; arbitrary allocation order; slower to allocate and reclaim; much larger; **shared by all threads** (hence locks and data races).\n\nThen connect to JavaScript specifics: primitives are value types (copied on assignment), objects are reference types (reference is copied, heap data is shared). Mention that `const` prevents reference reassignment but does not freeze heap data.\n\nBonus points: mention closures as the mechanism that moves stack variables to the heap when they need to outlive their frame. Mention generational GC as why creating many short-lived objects can still be relatively efficient in V8.\n\nCommon wrong answer to avoid: 'the stack is fast and the heap is slow, therefore use the stack' — in JavaScript you do not choose where values go; the engine decides (based on type, closure capture, and escape analysis). The insight is understanding the *consequences* of that choice."
+      "content": "- **Passing an object to a function lets it change your data.** If that is not intended, clone first (`structuredClone`) or freeze.\n- **`const` is not immutability.** It only stops reassignment; the object can still change.\n- **Deep recursion on big input can overflow the stack.** Use a loop or your own array as a stack.\n- **A GC does not prevent leaks.** They come from references you forgot: listeners, globals, growing caches, closures.\n\nAsked \"stack vs heap?\" in an interview, lead with **lifetime and management**, not speed:\n- Stack: lifetime tied to the call, freed automatically on return, LIFO, small and fixed, one per thread.\n- Heap: lifetime until freed or unreachable, any order, large, shared by all threads.\n\nThen connect to JavaScript: primitives copy by value, objects copy the reference, `const` does not freeze, closures move captured variables to the heap. Avoid \"the stack is fast, so use the stack\": in JavaScript you do not choose; the engine does."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: what V8 actually stores where",
+      "content": "The simplified model said \"numbers in frames, objects on the heap\". V8 (the JavaScript engine in Chrome and Node.js) differs in a few ways. What your code prints does not change.\n\n- **Registers first.** Hot local variables and the first arguments often live only in CPU registers, never in the frame.\n- **Small integers vs other numbers.** A **Smi** (\"small integer\") is stored directly in the variable's slot, with one bit marking it as a number rather than an address. Any other number, such as `1.5` or a very large integer, becomes a **HeapNumber**: a tiny object on the heap.\n- **Strings and BigInts live on the heap.** Assigning a string copies a reference to it. That is safe because strings cannot change, which is why they still behave like values.\n- **Captured variables are decided early.** When V8 reads a function's source, before running it, it spots every variable an inner function uses. Those variables go into a heap object called a **Context**, shared by all closures from that scope. So one long-lived closure can keep alive a variable that only a *different* closure used.\n\nSo \"primitive\" means *copy behaviour*, not *location*. Think of stack vs heap as lifetime, and value vs reference as copying."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: how heap allocation works",
+      "content": "Heap allocation costs more than a stack push, but how much depends on the allocator:\n\n1. **`malloc`-style allocators (C, C++, Rust)** must find a free block of a suitable size, mark it used, and later take it back with `free`. Modern allocators such as jemalloc and mimalloc keep per-thread caches and lists of free blocks per size class. A call costs tens of nanoseconds, and freed holes of odd sizes waste space (**fragmentation**).\n2. **Generational GCs (V8, the JVM, .NET)** put new objects in a \"young\" area and allocate by **bumping a pointer**, almost as cheap as a stack push. The cost comes later, when the collector traces, copies or compacts the live objects.\n\nOn some platforms each stack frame also saves the caller's **frame pointer**, so debuggers can walk the chain of frames."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: stack and heap in other languages",
+      "content": "- **C/C++**: locals go on the stack; you allocate on the heap with `malloc`/`new` and release with `free`/`delete`.\n- **Rust**: **ownership** rules, checked at compile time, guarantee that heap data is freed exactly once and never used afterwards, without a GC. Leaks are still possible and allowed (an `Rc` reference cycle, or `std::mem::forget`).\n- **Python (CPython)**: every object, even small integers, is a heap object. Memory is freed by **reference counting** (each object counts how many references point to it) plus a cycle collector. `RecursionError` is a depth counter, 1,000 by default, that fires before the real stack runs out.\n- **Go**: the compiler runs **escape analysis**: if a local's address escapes the function (returned, or stored somewhere long-lived), the variable goes on the heap; otherwise it stays on the stack. Java's JIT compiler does a similar analysis at run time.\n- **C# and Swift `struct`s** are value types stored inline wherever they are: on the stack as a local, inside the heap object when they are a field of a class. Java's boxed `Integer` lives on the heap.\n\nGC, reference counting and manual management are one of the main trade-offs between languages."
+    },
+    {
+      "type": "explanation",
+      "title": "Common misconceptions",
+      "content": "**\"Primitives live on the stack, objects on the heap.\"** That is the simplified model. In V8, strings and non-small numbers are heap objects, and hot locals sit in registers. What is always true: a primitive *behaves* like a copied value.\n\n**\"JavaScript passes objects by reference.\"** It passes the reference *by value*. Reassigning the parameter does not affect the caller."
     },
     {
       "type": "key_takeaways",
       "items": [
-        "The **stack** is a small, fast, LIFO region — one per thread. Each call pushes a frame (parameters, locals, return address) that is reclaimed instantly on return; allocation is a single pointer move.",
-        "The **heap** is a large, flexible region for data that must outlive a single function call. Objects are allocated here and persist until the garbage collector determines no live reference reaches them.",
-        "JavaScript **primitives** (number, string, boolean, null, undefined, symbol, bigint) have **value semantics** — assignment behaves like a copy because primitives are immutable. That is about copy semantics, not location: V8 keeps strings, BigInts, and non-small numbers on the heap.",
-        "JavaScript **objects, arrays, and functions** are heap-allocated reference types — variables hold memory addresses. Assigning or passing an object copies the address, creating an alias; mutations through any alias affect the shared heap object.",
-        "`const` prevents **reference reassignment** only. The heap object a `const` variable points to is freely mutable. Use `Object.freeze()` for shallow immutability or `structuredClone()` for a fully independent deep copy.",
-        "**Closures** capture variables onto the heap so they outlive the function frame that created them. This enables private state and functional patterns but can cause memory leaks if closures unintentionally keep large objects reachable.",
-        "The **garbage collector** reclaims heap memory by reachability: starting from GC roots (globals, stack frames, registers), it marks reachable objects and reclaims the rest. V8's generational GC allocates by bumping a pointer and does most marking/sweeping concurrently, keeping main-thread pauses to a few milliseconds or less.",
-        "Closures in V8 keep captured variables in a heap **Context** shared by all closures from that scope — one long-lived closure can keep a large captured object alive even if it never uses it."
+        "The **stack** holds one **frame** per active call: parameters, local variables and the return address. A call pushes a frame, a return pops it by moving one pointer. It is LIFO, small, fixed in size, and one per thread.",
+        "The **heap** holds objects that can outlive the call that made them. Variables hold their **address** (a reference), not the object.",
+        "Copying a variable copies what is inside it: a primitive value, or an address. Copying an address creates an **alias**, so a change through one name shows through all of them (`p.score` became 250).",
+        "JavaScript passes arguments **by value**; for objects the value is the reference (**call-by-sharing**). A function can change your object, but reassigning its parameter cannot repoint your variable.",
+        "`===` on objects compares addresses. `const` blocks reassignment, not mutation. `Object.freeze()` is shallow; `structuredClone()` gives a fully independent deep copy.",
+        "A **garbage collector** frees objects that no reference chain from the roots (globals, live stack frames, registers) can reach. Forgotten references still leak memory.",
+        "**Closures** keep captured variables alive on the heap after their frame is gone: useful for private state, and a common source of leaks.",
+        "\"Primitive\" is about copy behaviour, not location: the stack-holds-locals model is simplified, and V8 keeps strings and non-small numbers on the heap and hot values in registers. Too many nested calls cause a **stack overflow**."
       ]
     }
   ],
@@ -133,111 +382,111 @@
   "quiz": [
     {
       "id": "q1",
-      "question": "Where are a function's local primitive variables stored during execution?",
+      "question": "In the simplified model of this chapter, where does a function's local variable (the variable itself, not the object it may point to) live while the call runs?",
       "type": "mcq",
       "options": [
-        "In the stack frame for that function call",
+        "In that call's stack frame",
         "On the heap, managed by the garbage collector",
         "In a global memory region shared by all functions",
         "In CPU registers only, never in RAM"
       ],
       "correct": 0,
-      "explanation": "Conceptually, each function call pushes a stack frame that holds its locals and parameters (engines may keep them in registers, and a local captured by a closure moves to the heap). The frame is popped and freed the instant the function returns — no GC involvement needed."
+      "explanation": "Each call pushes a frame holding its parameters and local variables; the frame is popped when the call returns. The variable holds either a value or a reference: in the example, `lives` holds 3 and `p` holds 0x4A20, while the Bob object itself is on the heap. Real engines may keep a local in a register, put a string's data on the heap, or move a variable captured by a closure to the heap."
     },
     {
       "id": "q2",
       "question": "After `const user1 = { score: 10 }; const user2 = user1; user2.score = 99;`, what is `user1.score`?",
       "type": "mcq",
       "options": [
-        "10 — user1 is protected by const",
-        "99 — user1 and user2 reference the same heap object",
-        "undefined — user1 was reassigned",
+        "10, because user1 is protected by const",
+        "99, because user1 and user2 reference the same heap object",
+        "undefined, because user1 was reassigned",
         "A TypeError is thrown because user2 is const"
       ],
       "correct": 1,
-      "explanation": "user1 and user2 both hold the same heap address. Mutating through user2 changes the shared heap object. const only prevents reassigning the reference — it does not freeze the heap data."
+      "explanation": "user1 and user2 hold the same address, exactly like p and q in the example. Changing the object through user2 changes the one shared object. const only stops reassigning the variable; it does not freeze the object."
     },
     {
       "id": "q3",
       "question": "What does `structuredClone(obj)` do that `{ ...obj }` does not?",
       "type": "mcq",
       "options": [
-        "It freezes the resulting object so it cannot be mutated",
+        "It freezes the resulting object so it cannot be changed",
         "It converts the object to JSON and back",
         "It copies the prototype chain and class methods",
-        "It recursively deep-copies all nested objects, producing a fully independent tree"
+        "It copies nested objects too, producing a fully independent tree"
       ],
       "correct": 3,
-      "explanation": "Spread ({ ...obj }) is a shallow clone — nested objects are still shared references. structuredClone() recursively copies all levels, so the clone and the original are completely independent. It also handles circular references, Maps, Sets, and Dates correctly."
+      "explanation": "Spread is a shallow clone: nested objects are still shared references. structuredClone() copies every level, so the clone and the original share nothing. It also handles Maps, Sets, Dates and circular references, but it drops class methods (instances become plain objects) and throws on functions."
     },
     {
       "id": "q4",
-      "question": "What does the garbage collector use to decide whether a heap object can be reclaimed?",
+      "question": "What does the garbage collector use to decide whether a heap object can be freed?",
       "type": "mcq",
       "options": [
         "How long the object has been alive in milliseconds",
         "The size of the object in bytes",
-        "Whether any live reference chain from a GC root reaches the object",
+        "Whether any chain of references from a GC root reaches the object",
         "Whether the variable was declared with let or const"
       ],
       "correct": 2,
-      "explanation": "JavaScript's GC uses reachability (mark-and-sweep). An object is collected only when no live path from a root — global, stack variable, or active closure — leads to it. Age and size do not determine collectability."
+      "explanation": "The GC works by reachability. An object is freed only when no path of references from a root (a global, a variable in a live stack frame, a register) leads to it. Age and size do not decide it."
     },
     {
       "id": "q5",
       "question": "Why does `const arr = [1, 2, 3]; arr.push(4);` not throw a TypeError?",
       "type": "mcq",
       "options": [
-        "Arrays are special — const does not apply to them",
+        "Arrays are special and const does not apply to them",
         "push() creates a new array, so arr is not modified",
-        "const only prevents reassigning the reference; mutating the heap array through push() is allowed",
+        "const only stops reassigning the variable; changing the array it points to is allowed",
         "const is only enforced in strict mode"
       ],
       "correct": 2,
-      "explanation": "const prevents arr = somethingElse (reassigning the binding). It does not prevent modifying the heap array that arr points to. push() mutates the existing array in place, which is perfectly legal."
+      "explanation": "const stops `arr = somethingElse`. It does not stop changing the heap array that arr points to. push() changes that array in place, which is allowed."
     },
     {
       "id": "q6",
-      "question": "What is the most likely cause of a 'Maximum call stack size exceeded' (RangeError) in JavaScript?",
+      "question": "What is the most likely cause of `RangeError: Maximum call stack size exceeded` in JavaScript?",
       "type": "mcq",
       "options": [
         "Allocating a very large array on the heap",
-        "Infinite or very deep recursion exhausting the call stack",
-        "Mutating a const variable",
+        "Infinite or very deep nested calls exhausting the call stack",
+        "Changing a const variable",
         "Calling JSON.parse on an invalid string"
       ],
       "correct": 1,
-      "explanation": "Each function call pushes a stack frame. Unbounded recursion keeps pushing frames until the thread's stack size limit (typically 1-8 MB) is exceeded — a stack overflow."
+      "explanation": "Each call pushes a stack frame. If calls keep nesting (a function that keeps calling itself, for example), frames pile up until the thread's fixed stack size (a little under 1 MB in V8) runs out: a stack overflow."
     },
     {
       "id": "q7",
-      "question": "A closure captures a large array in an event listener that is never removed. What memory problem can this cause?",
+      "question": "A closure in an event listener that is never removed captures a large array. What problem can this cause?",
       "type": "mcq",
       "options": [
-        "Stack overflow, because the array uses too much stack space",
-        "No problem — the GC detects this pattern and collects the array anyway",
+        "A stack overflow, because the array uses too much stack space",
+        "None: the GC detects this pattern and frees the array anyway",
         "A TypeError, because event listeners cannot capture variables",
-        "A memory leak, because the closure keeps the array reachable and the GC cannot collect it"
+        "A memory leak, because the closure keeps the array reachable"
       ],
       "correct": 3,
-      "explanation": "As long as the event listener is registered, the closure holds a reference to the array, making it reachable from a GC root (the event target). The GC will never collect it, causing heap memory to grow indefinitely — a classic JavaScript memory leak."
+      "explanation": "While the listener is registered, the emitter holds the closure and the closure holds the array, so the array stays reachable from a root. The GC never frees it. Fix: capture only what you need, or remove the listener."
     },
     {
       "id": "q8",
-      "question": "You call `function tryReplace(obj) { obj = { x: 99 }; }` with an object argument. After the call, what happens to the caller's variable?",
+      "question": "You call `function tryReplace(obj) { obj = { x: 99 }; }` with an object. After the call, what happens to the caller's variable?",
       "type": "mcq",
       "options": [
-        "The caller's variable now points to the new object { x: 99 }",
-        "The caller's variable is unchanged — only the local copy of the reference was reassigned",
-        "The original object is mutated to have x: 99",
+        "It now points to the new object { x: 99 }",
+        "It is unchanged: only the function's copy of the reference was reassigned",
+        "The original object now has x: 99",
         "A TypeError is thrown because obj is const inside the function"
       ],
       "correct": 1,
-      "explanation": "JavaScript passes a copy of the reference. Reassigning obj inside the function only changes the local copy; the caller's variable still holds the original heap address. To affect the caller, you must mutate the object's properties, not reassign obj."
+      "explanation": "JavaScript passes a copy of the reference (call-by-sharing). Reassigning obj changes only that copy; the caller's variable still holds the original address. To affect the caller, the function must change the object's properties, as addBonus did."
     },
     {
       "id": "q9",
-      "question": "Which JavaScript primitive is stored by value when assigned to a new variable?",
+      "question": "Which of these values is copied by value when assigned to a new variable?",
       "type": "mcq",
       "options": [
         "An array []",
@@ -246,20 +495,20 @@
         "A function () => {}"
       ],
       "correct": 2,
-      "explanation": "Booleans are primitives — they are copied by value. Arrays, plain objects, and functions are all heap-allocated reference types; assignment copies the reference, not the data."
+      "explanation": "Booleans are primitives, so assignment behaves like a copy. Arrays, plain objects and functions are reference types: assignment copies the reference, and both variables share the object."
     },
     {
       "id": "q10",
-      "question": "After `const cfg = Object.freeze({ host: 'localhost', port: 3000 }); cfg.port = 9999;`, what is the outcome?",
+      "question": "After `const cfg = Object.freeze({ host: 'localhost', port: 3000 }); cfg.port = 9999;`, what happens?",
       "type": "mcq",
       "options": [
-        "3000 — the write is silently ignored (sloppy mode) or throws TypeError (strict mode)",
-        "9999 — Object.freeze only affects future Object.freeze calls",
-        "undefined — freeze removes all property values",
+        "cfg.port stays 3000: the write is ignored in sloppy mode or throws a TypeError in strict mode",
+        "cfg.port becomes 9999: freeze only affects later freeze calls",
+        "cfg.port becomes undefined: freeze removes all values",
         "A ReferenceError is thrown because cfg is const"
       ],
       "correct": 0,
-      "explanation": "Object.freeze() makes the object's own properties non-writable. In sloppy mode the write is silently ignored and cfg.port remains 3000. In strict mode a TypeError is thrown. Either way, cfg.port is 3000 if the code continues — not 9999."
+      "explanation": "Object.freeze() makes the object's own properties read-only. In sloppy mode the write is silently ignored; in strict mode ('use strict', ES modules, classes) it throws a TypeError. Either way cfg.port is still 3000."
     }
   ]
 }

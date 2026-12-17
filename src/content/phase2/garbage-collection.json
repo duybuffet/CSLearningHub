@@ -4,69 +4,360 @@
   "phase": 2,
   "week": 5,
   "icon": "memory",
-  "tagline": "Who frees your memory, when, and at what cost — from malloc and reference counting to V8, the JVM, Go, and Rust's ownership model.",
-  "readTime": "~25 min",
+  "tagline": "Who frees your memory, when, and at what cost: from malloc and reference counting to V8, the JVM, Go and Rust's ownership model.",
+  "readTime": "~21 min",
   "sections": [
     {
       "type": "intro",
-      "content": "Every object your program creates occupies memory, and memory is finite. At some point that memory must be given back so it can be reused. **Memory management** is the question of *who* decides when an object is no longer needed, and *how* its space is reclaimed. Get it wrong in one direction and you **leak**: memory grows until the process slows down or is killed. Get it wrong in the other and you free something still in use — a **use-after-free** that corrupts data, crashes, or opens a security hole.\n\nThere are three broad answers. In **manual** memory management (C, C++ without smart pointers), the programmer calls `free` or `delete`. In **automatic** memory management, a **garbage collector (GC)** in the runtime finds objects the program can no longer reach and reclaims them — JavaScript, Java, C#, Go, Python, and most modern languages work this way. And in **ownership-based** management (Rust, and C++ RAII), the compiler inserts the frees at statically known points, giving deterministic cleanup with no runtime collector.\n\nGarbage collection removes an entire class of bugs, but it is not free and not magic. Collectors spend CPU time, sometimes pause your program, need extra memory headroom, and cannot save you from the most common kind of leak in managed languages: objects that are *still reachable* but that you will never use again — a forgotten listener, an unbounded cache, a closure holding a huge array."
+      "content": "Every object your program creates takes memory, and memory is finite. At some point it must be given back. **Memory management** is the question of *who* decides an object is no longer needed, and *how* its space is reclaimed. Get it wrong one way and you **leak**: memory grows until the process slows down or is killed. Get it wrong the other way and you free something still in use, a **use-after-free** that corrupts data, crashes or opens a security hole.\n\nThis chapter follows four objects (an app, its cache, and a parent and child that point at each other) through the two main automatic strategies, **reference counting** and **tracing**, and shows where each one fails. Then it covers the algorithms real runtimes use (V8, the JVM, Go), Rust's compile-time alternative, weak references, and how to find leaks.\n\nYou need [Memory: Stack & Heap](/phase/phase2/memory-stack-heap) (objects live on the heap; variables hold references to them) and [Functions, Scope & Closures](/phase/phase2/functions-scope-closures) (closures keep variables alive)."
     },
     {
       "type": "analogy",
-      "title": "Cleaning a Shared Office",
-      "content": "Picture an open-plan office where people leave documents on desks. **Manual management** is \"everyone shreds their own\" — someone forgets (a leak) or shreds a document a colleague is still reading (use-after-free). **Reference counting** is a sticky note counting readers, shredded at zero — but two documents that say \"see each other\" keep each other's count at one forever (a cycle). **Tracing GC** is the night cleaner who starts from desks of people in the building (the **roots**), follows every \"see also\", and shreds whatever was not reached, cycles included. A **generational** cleaner sweeps the inbox tray often and the archive rarely; a **concurrent** one works while people are at their desks and asks them to flag documents added to folders already checked — a **write barrier**."
+      "title": "Cleaning a shared office",
+      "content": "Picture an office where people leave documents on desks. **Manual management** is \"everyone shreds their own\": someone forgets (a leak) or shreds a document a colleague is still reading (use-after-free). **Reference counting** is a sticky note on each document counting its readers, shredded at zero; but two documents that say \"see each other\" keep each other's count at one forever (a cycle). **Tracing** is the night cleaner who starts from the desks of people in the building (the **roots**), follows every \"see also\", and shreds whatever was not reached, cycles included."
     },
     {
       "type": "explanation",
-      "title": "Manual vs Automatic Memory Management",
-      "content": "In **manual** memory management, the programmer requests heap memory (`malloc`, `new`) and must explicitly release it (`free`, `delete`). It gives full control and predictable performance — no collector pauses, no extra headroom — which is why kernels, embedded systems, game engines, and databases are still written this way. But the error modes are severe:\n\n- **Memory leak** — forgetting to free. Memory grows until exhaustion.\n- **Use-after-free / dangling pointer** — using memory after freeing it; the space may already hold another object.\n- **Double free** — freeing twice, corrupting the allocator's bookkeeping.\n- **Buffer overflow** — writing past an allocation's end (not strictly a lifetime bug, but the same unsafety).\n\nThese are not just crashes: Microsoft (2019) and the Chromium project (2020) each reported that roughly **70% of their serious security vulnerabilities were memory-safety bugs**, which is why governments and industry now push memory-safe languages for new code.\n\nC++ mitigates manual management with **RAII** (Resource Acquisition Is Initialization): a destructor runs automatically when an object goes out of scope, so `std::unique_ptr` frees its pointee deterministically and `std::shared_ptr` adds reference counting. That handles most cases but cannot prevent every dangling reference.\n\n**Automatic** memory management hands the job to the runtime. The two families are **reference counting** (free an object when its count of incoming references reaches zero) and **tracing GC** (periodically find everything reachable and reclaim the rest). Most production runtimes use tracing — V8, JVM, .NET, Go — while CPython, Swift, and Objective-C are built on reference counting.\n\nThe trade-offs of automatic management, in one list: **CPU overhead** (often a few percent to tens of percent of runtime, depending on allocation rate and tuning), **pauses** (from milliseconds down to sub-millisecond in modern concurrent collectors), **memory headroom** (tracing collectors typically perform well only when the heap is noticeably larger than the live data — frequently cited as 2x or more), and **non-deterministic timing** of reclamation, which is why you must never rely on GC to close files or sockets."
+      "title": "Five words you need first",
+      "content": "- **Reference**: a variable or field that points to an object on the heap (see [Memory: Stack & Heap](/phase/phase2/memory-stack-heap)). `app.cache = cache` creates a reference from `app` to `cache`.\n- **Root**: a reference the program can use directly, without going through another heap object: local variables on the stack, global variables.\n- **Reachable**: an object is reachable if some chain of references leads to it from a root. Unreachable objects are **garbage**: the program can never touch them again.\n- **Reference counting (RC)**: each object keeps a count of references pointing at it, and is freed the moment the count reaches zero.\n- **Tracing**: from time to time, follow every reference from the roots, mark what you reach, and free the rest. The simplest version is **mark-sweep**.\n\nThe example: a root variable points to `app`. `app` points to `cache` and to `parent`. `parent` points to `child`, and `child` points back to `parent` (a \"who is my parent?\" field). Then the program drops `cache`, then drops `parent`."
+    },
+    {
+      "type": "walkthrough",
+      "title": "Reference counting vs tracing, step by step",
+      "caption": "The numbers are reference counts. Watch the parent-child cycle: reference counting cannot free it, tracing can.",
+      "nodes": [
+        {
+          "id": "root",
+          "label": "Root",
+          "sub": "stack variable",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "app",
+          "label": "app",
+          "x": 180,
+          "y": 120
+        },
+        {
+          "id": "cache",
+          "label": "cache",
+          "x": 320,
+          "y": 40
+        },
+        {
+          "id": "parent",
+          "label": "parent",
+          "x": 320,
+          "y": 130
+        },
+        {
+          "id": "child",
+          "label": "child",
+          "x": 320,
+          "y": 210
+        }
+      ],
+      "steps": [
+        {
+          "title": "The starting graph",
+          "content": "Counts: `app` 1 (the root), `cache` 1, `child` 1. `parent` has **2**: one from `app` and one from `child`'s back-pointer. Everything is reachable from the root.",
+          "show": [
+            "root",
+            "app",
+            "cache",
+            "parent",
+            "child"
+          ],
+          "edges": [
+            {
+              "from": "root",
+              "to": "app",
+              "flow": "forward"
+            },
+            {
+              "from": "app",
+              "to": "cache",
+              "flow": "forward"
+            },
+            {
+              "from": "app",
+              "to": "parent",
+              "flow": "forward"
+            },
+            {
+              "from": "parent",
+              "to": "child",
+              "flow": "both"
+            }
+          ],
+          "tags": {
+            "app": "rc 1",
+            "cache": "rc 1",
+            "parent": "rc 2",
+            "child": "rc 1"
+          }
+        },
+        {
+          "title": "app drops cache",
+          "content": "`app` removes its reference to `cache`. RC decrements `cache` from 1 to **0**.",
+          "show": [
+            "root",
+            "app",
+            "cache",
+            "parent",
+            "child"
+          ],
+          "edges": [
+            {
+              "from": "root",
+              "to": "app",
+              "flow": "forward"
+            },
+            {
+              "from": "app",
+              "to": "parent",
+              "flow": "forward"
+            },
+            {
+              "from": "parent",
+              "to": "child",
+              "flow": "both"
+            }
+          ],
+          "state": {
+            "cache": "down"
+          },
+          "tags": {
+            "cache": "rc 1 → 0"
+          }
+        },
+        {
+          "title": "RC frees cache at once",
+          "content": "A count of zero means nobody can reach it, so RC frees `cache` immediately. No pause, no search. This is RC's strength: prompt, predictable freeing.",
+          "show": [
+            "root",
+            "app",
+            "parent",
+            "child"
+          ],
+          "edges": [
+            {
+              "from": "root",
+              "to": "app",
+              "flow": "forward"
+            },
+            {
+              "from": "app",
+              "to": "parent",
+              "flow": "forward"
+            },
+            {
+              "from": "parent",
+              "to": "child",
+              "flow": "both"
+            }
+          ],
+          "state": {
+            "app": "hot"
+          },
+          "tags": {
+            "app": "cache freed"
+          }
+        },
+        {
+          "title": "app drops parent",
+          "content": "`app` removes its reference to `parent`. RC decrements `parent` from 2 to **1**, not 0, because `child` still points back at it.",
+          "show": [
+            "root",
+            "app",
+            "parent",
+            "child"
+          ],
+          "edges": [
+            {
+              "from": "root",
+              "to": "app",
+              "flow": "forward"
+            },
+            {
+              "from": "parent",
+              "to": "child",
+              "flow": "both"
+            }
+          ],
+          "state": {
+            "parent": "hot"
+          },
+          "tags": {
+            "parent": "rc 2 → 1"
+          }
+        },
+        {
+          "title": "The cycle leaks under RC",
+          "content": "Nothing outside reaches `parent` or `child` any more: they are garbage. But each keeps the other's count at 1, so RC never frees them. A **reference cycle** is RC's blind spot.",
+          "show": [
+            "root",
+            "app",
+            "parent",
+            "child"
+          ],
+          "edges": [
+            {
+              "from": "root",
+              "to": "app",
+              "flow": "forward"
+            },
+            {
+              "from": "parent",
+              "to": "child",
+              "flow": "both"
+            }
+          ],
+          "state": {
+            "parent": "down",
+            "child": "down"
+          },
+          "tags": {
+            "parent": "rc 1, unreachable",
+            "child": "rc 1, unreachable"
+          }
+        },
+        {
+          "title": "Tracing: mark from the root",
+          "content": "A tracing collector ignores counts. It starts at the root and marks every object it can reach: here only `app`.",
+          "show": [
+            "root",
+            "app",
+            "parent",
+            "child"
+          ],
+          "edges": [
+            {
+              "from": "root",
+              "to": "app",
+              "flow": "forward",
+              "label": "mark"
+            }
+          ],
+          "state": {
+            "app": "hot",
+            "parent": "dim",
+            "child": "dim"
+          },
+          "tags": {
+            "app": "marked"
+          }
+        },
+        {
+          "title": "The cycle is never reached",
+          "content": "No path from the root leads to `parent` or `child`. They stay unmarked, whatever their counts say.",
+          "show": [
+            "root",
+            "app",
+            "parent",
+            "child"
+          ],
+          "edges": [
+            {
+              "from": "root",
+              "to": "app",
+              "flow": "forward"
+            },
+            {
+              "from": "parent",
+              "to": "child",
+              "flow": "both"
+            }
+          ],
+          "state": {
+            "parent": "down",
+            "child": "down"
+          },
+          "tags": {
+            "parent": "unmarked",
+            "child": "unmarked"
+          }
+        },
+        {
+          "title": "Sweep the unmarked",
+          "content": "The sweep frees every unmarked object: `parent` and `child`. Live after the collection: only `app`. Tracing handles cycles for free.",
+          "show": [
+            "root",
+            "app"
+          ],
+          "edges": [
+            {
+              "from": "root",
+              "to": "app",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "app": "hot"
+          },
+          "tags": {
+            "app": "only live object"
+          }
+        }
+      ]
     },
     {
       "type": "explanation",
-      "title": "Reachability and GC Roots",
-      "content": "A collector cannot know which objects you *will* use in the future, so every real GC uses a conservative stand-in: an object is **live** if it is **reachable** — if some chain of references leads to it from a **root**. Everything unreachable is garbage, because the program has no way to ever touch it again.\n\n**Roots** are references the program can use directly without going through another heap object:\n\n- **Local variables and temporaries** in every active stack frame (and CPU registers) of every thread.\n- **Global variables** — in JavaScript, properties of `globalThis` and module-level bindings of loaded modules.\n- **Runtime-internal references** — the job and task queues (pending promise reactions, scheduled timers), active event listeners registered with the browser or Node, handles held by native code, compiled code that embeds object constants.\n\nFrom the roots, the object graph is followed transitively. Note what this implies:\n\n1. **Reachable is not the same as useful.** An entry in a global `Map` you will never read again is reachable, so it is never collected. This is the root cause of essentially every leak in GC'd languages.\n2. **Cycles are fine for tracing collectors.** Two objects referencing each other but unreachable from any root are garbage like anything else.\n3. **A single root can retain a huge subgraph.** One forgotten listener on `window` can keep alive its closure, which holds a component, which holds a detached DOM tree with thousands of nodes. In a heap snapshot this appears as a large **retained size** — the memory that would be freed if that object were collected.\n\nSome collectors are **precise** (they know exactly which words are pointers — V8, the JVM, Go) and some are **conservative** (they treat any word that *looks like* a pointer as one, as the Boehm collector for C does). Conservative scanning can keep garbage alive by accident but works without compiler cooperation."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart TD\n  R1[\"Root: stack frame of main\"] --> A[\"app object\"]\n  R2[\"Root: globalThis\"] --> L[\"listener registry\"]\n  A --> B[\"user session\"]\n  B --> C[\"profile\"]\n  L --> H[\"handler closure\"]\n  H --> T[\"big table - still reachable\"]\n  X[\"parent node\"] --> Y[\"child node\"]\n  Y --> X\n  Z[\"old buffer\"]",
-      "caption": "Reachability from the roots. app, session, profile, and the listener chain are live; the big table stays alive only because a forgotten handler references it. The parent and child cycle and the old buffer are unreachable, so a tracing collector reclaims them."
-    },
-    {
-      "type": "explanation",
-      "title": "Reference Counting: Immediate, Simple, and Blind to Cycles",
-      "content": "**Reference counting (RC)** stores a counter in each object: the number of references pointing at it. Creating a reference increments it; dropping one decrements it; when the count reaches **zero**, the object is freed immediately and the counts of everything it pointed to are decremented in turn (possibly cascading).\n\nStrengths:\n\n- **Prompt, deterministic reclamation.** Memory is returned the moment the last reference disappears, so peak memory stays low and destructors run at predictable times (CPython closes a file when its last reference dies — although you should still use `with`).\n- **No global pauses** for tracing, and work is spread evenly across the program.\n- **Simple to implement** and easy to integrate with native code.\n\nWeaknesses:\n\n- **Cycles leak.** A parent that references its child and a child that references its parent keep each other's counts at 1 forever, even when nothing else can reach them. Doubly linked lists, trees with parent pointers, observer pairs, and closures that capture themselves all create cycles.\n- **Overhead on every pointer write.** Each assignment updates two counters; in multithreaded code those updates must be **atomic**, which is expensive. Cache traffic increases because even reading-only code touches counts.\n- **Cascading frees** can still cause pauses: dropping the root of a million-node tree frees a million objects right there.\n\nHow real systems handle cycles:\n\n- **CPython** uses reference counting as its primary mechanism and adds a **cycle collector** (the `gc` module) that periodically looks for groups of container objects referenced only by each other. It is generational: young container objects are examined most often. The free-threaded build (PEP 703, officially supported since Python 3.14) switches to **biased reference counting** to make counts cheap without the GIL.\n- **Swift and Objective-C** use **ARC** (Automatic Reference Counting): the *compiler* inserts retain/release calls. There is **no cycle collector**, so programmers break cycles explicitly with `weak` references (which become `nil` when the target is freed) or `unowned` references. The classic iOS leak is a closure stored on `self` that captures `self` strongly; the fix is `[weak self]`.\n- **C++ `shared_ptr`/`weak_ptr`** and **Rust `Rc`/`Arc`/`Weak`** are library-level reference counting with the same rule: back-pointers must be weak.\n\nEarly JavaScript engines (old Internet Explorer's DOM/COM objects) were reference counted, which made DOM ↔ JavaScript cycles leak. All modern JS engines use tracing collectors, so cycles are not a leak source in JavaScript today."
+      "title": "The whole run in one table",
+      "content": "| Step | Action | Counts after (app, cache, parent, child) | RC frees | Tracing frees |\n|---|---|---|---|---|\n| 0 | start | 1, 1, 2, 1 | – | – |\n| 1 | `app` drops `cache` | 1, **0**, 2, 1 | `cache` at once | (would free it at the next run) |\n| 2 | `app` drops `parent` | 1, –, **1**, 1 | nothing: cycle | – |\n| 3 | tracing run | (ignored) | – | `parent`, `child` |\n\n1. **RC frees early and predictably, but misses cycles.**\n2. **Tracing finds all garbage, cycles included, but only when it runs**, and the run costs time.\n3. **Both define garbage the same way in the end: unreachable.** RC just uses \"count is zero\" as a cheap shortcut that is right except for cycles.\n\nReal runtimes combine the ideas. CPython uses RC plus a tracing cycle collector; V8, the JVM and Go use tracing only."
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Reference counting vs tracing",
+      "label": "The example, run: RC vs tracing",
       "code": "// A toy heap that supports BOTH reference counting and mark-sweep tracing,\n// so we can watch how each one handles a reference cycle.\nclass Heap {\n  objects = new Map();   // id -> { refs: Set<id>, rc: number }\n  roots = new Set();     // ids referenced from \"stack/global\" variables\n\n  alloc(id) { this.objects.set(id, { refs: new Set(), rc: 0 }); return id; }\n\n  addRoot(id) { this.roots.add(id); this.objects.get(id).rc++; }\n  dropRoot(id) { this.roots.delete(id); this.#decRef(id); }\n\n  link(from, to) { this.objects.get(from).refs.add(to); this.objects.get(to).rc++; }\n  unlink(from, to) { this.objects.get(from).refs.delete(to); this.#decRef(to); }\n\n  // Reference counting: free an object the moment its count hits zero,\n  // then decrement everything it pointed to (which may cascade).\n  #decRef(id) {\n    const obj = this.objects.get(id);\n    if (!obj || --obj.rc > 0) return;\n    this.objects.delete(id);\n    console.log(`  RC freed ${id}`);\n    for (const child of obj.refs) this.#decRef(child);\n  }\n\n  // Tracing: mark everything reachable from the roots, sweep the rest.\n  markSweep() {\n    const marked = new Set();\n    const stack = [...this.roots];\n    while (stack.length) {\n      const id = stack.pop();\n      if (marked.has(id)) continue;\n      marked.add(id);\n      stack.push(...this.objects.get(id).refs);\n    }\n    for (const id of [...this.objects.keys()]) {\n      if (!marked.has(id)) { this.objects.delete(id); console.log(`  GC swept ${id}`); }\n    }\n  }\n\n  live() { return [...this.objects.keys()].join(', ') || '(empty)'; }\n}\n\nconst heap = new Heap();\nheap.alloc('app'); heap.alloc('cache'); heap.alloc('parent'); heap.alloc('child');\nheap.addRoot('app');\nheap.link('app', 'cache');\nheap.link('app', 'parent');\nheap.link('parent', 'child');\nheap.link('child', 'parent');    // child.parent back-pointer -> a cycle\n\nconsole.log('1) app drops its cache (no cycle):');\nheap.unlink('app', 'cache');     // cache rc 1 -> 0, freed immediately\n\nconsole.log('2) app drops parent (parent <-> child is a cycle):');\nheap.unlink('app', 'parent');    // parent rc 2 -> 1: child still points to it\nconsole.log('  live after RC:', heap.live());   // app, parent, child  (leaked!)\n\nconsole.log('3) run a tracing collection:');\nheap.markSweep();                // nothing reaches the cycle from a root\nconsole.log('  live after GC:', heap.live());   // app",
-      "explanation": "The toy heap tracks a count per object. Dropping `cache` takes its count to zero and RC frees it instantly. Dropping `parent` only lowers its count from 2 to 1, because `child` still points back at it — so the unreachable cycle survives reference counting. `markSweep()` ignores counts, walks from the root `app`, never reaches the cycle, and sweeps both objects. This is the same division of labour as CPython: refcounting for the common case, a tracing cycle collector for the rest."
+      "explanation": "A toy heap that runs the walkthrough. Dropping `cache` takes its count to zero and RC frees it instantly. Dropping `parent` only lowers its count from 2 to 1, so the cycle survives RC. `markSweep()` ignores counts, walks from the root `app`, never reaches the cycle, and sweeps both. Output:\n\n```text\n1) app drops its cache (no cycle):\n  RC freed cache\n2) app drops parent (parent <-> child is a cycle):\n  live after RC: app, parent, child\n3) run a tracing collection:\n  GC swept parent\n  GC swept child\n  live after GC: app\n```"
     },
     {
       "type": "explanation",
-      "title": "Tracing GC: Mark-Sweep, Mark-Compact, and Copying",
-      "content": "A **tracing collector** finds live objects by traversing the graph from the roots, then reclaims everything else. All tracing collectors share a **mark** (or trace) phase and differ in what they do with the result.\n\n**Mark-sweep** (John McCarthy, Lisp, 1960). Mark every reachable object (usually a bit in the header or a side bitmap), then **sweep** the heap linearly, adding unmarked blocks to **free lists** for reuse. Objects never move, which is simple and plays well with native code holding raw pointers. The downside is **fragmentation**: free space ends up as many small holes, so a large allocation can fail even when total free memory is plentiful, and allocation needs a free-list search. Sweeping cost is proportional to the *heap size*.\n\n**Mark-compact.** Mark, then **slide** all live objects together to one end of the region and update every pointer to them. Fragmentation disappears and allocation becomes a **bump pointer** (just increment an address — as fast as stack allocation). The cost is extra passes over the heap and the need to fix up every reference, so it is the most expensive per collection. Collectors often compact selectively — only regions that are badly fragmented.\n\n**Copying / semispace** (Cheney's algorithm, 1970). Split the space in two halves: allocate in *from-space*; when it fills, copy every reachable object into *to-space* (compacting them as a side effect), leave forwarding addresses behind, then swap roles. Cost is proportional to the **live data only** — dead objects are never even touched — which makes it ideal when most objects are dead. The catch: half the space is always idle, and copying long-lived large objects repeatedly is wasteful.\n\n| | Moves objects | Fragmentation | Cost proportional to | Space overhead |\n|---|---|---|---|---|\n| Mark-sweep | No | Yes | Heap size (sweep) | Low |\n| Mark-compact | Yes | No | Heap size, multiple passes | Low |\n| Copying | Yes | No | Live objects only | 2x for the copied region |\n\nReal collectors combine them: copy the young generation where almost everything is dead, mark-sweep the old generation most of the time, and compact the fragmented parts occasionally."
+      "title": "Manual, automatic and ownership-based management",
+      "content": "There are three broad answers to \"who frees memory?\".\n\n**Manual** (C, C++ without smart pointers): the program asks for heap memory (`malloc`, `new`) and must release it (`free`, `delete`). Full control and predictable speed, so kernels, embedded systems, game engines and databases still work this way. The failure modes are severe:\n\n- **Memory leak**: forgetting to free.\n- **Use-after-free / dangling pointer**: using memory after freeing it; the space may already hold another object.\n- **Double free**: freeing twice, corrupting the allocator's bookkeeping.\n- **Buffer overflow**: writing past the end of an allocation (not a lifetime bug, but the same unsafety).\n\nMicrosoft (2019) and the Chromium project (2020) each reported that about **70% of their serious security vulnerabilities were memory-safety bugs**, which is why governments and industry now push memory-safe languages. C++ softens manual management with **RAII** (Resource Acquisition Is Initialization): a destructor runs automatically when an object goes out of scope, so `std::unique_ptr` frees deterministically and `std::shared_ptr` adds reference counting.\n\n**Automatic**: a **garbage collector (GC)** in the runtime finds unreachable objects and reclaims them. JavaScript, Java, C#, Go and Python work this way. Its costs: **CPU** (a few percent to tens of percent, depending on allocation rate), **pauses** (from hundreds of milliseconds down to under a millisecond in modern collectors), **memory headroom** (tracing works well only when the heap is noticeably bigger than the live data, often cited as 2× or more), and **unpredictable timing**, which is why you must never rely on GC to close files or sockets.\n\n**Ownership-based** (Rust, C++ RAII): the compiler inserts the frees at points known before the program runs. Covered below."
+    },
+    {
+      "type": "explanation",
+      "title": "Reachability and roots in detail",
+      "content": "A collector cannot know which objects you *will* use, so every real GC uses a safe stand-in: an object is **live** if it is **reachable** from a root. The full list of roots:\n\n- **Local variables and temporaries** in every active stack frame (and CPU registers) of every thread.\n- **Global variables**: in JavaScript, properties of `globalThis` and the top-level variables of loaded modules.\n- **Runtime-internal references**: queued callbacks (pending promise reactions, timers), event listeners registered with the browser or Node, handles held by native code.\n\nWhat this implies:\n\n1. **Reachable is not the same as useful.** An entry in a global `Map` you will never read again is reachable, so it is never collected. This causes essentially every leak in GC'd languages.\n2. **Cycles are fine for tracing**, as the walkthrough showed.\n3. **One root can keep a huge subgraph alive.** One forgotten listener on `window` keeps its closure, which holds a component, which holds a removed DOM tree with thousands of nodes. A heap snapshot shows this as a large **retained size**: the memory that would be freed if that object were collected.\n\nSome collectors are **precise**: they know exactly which memory words are pointers (V8, the JVM, Go). Others are **conservative**: they treat any word that *looks like* a pointer as one (the Boehm collector for C). Conservative scanning can keep garbage alive by accident but needs no help from the compiler."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  R1[\"Root: stack frame of main\"] --> A[\"app object\"]\n  R2[\"Root: globalThis\"] --> L[\"listener registry\"]\n  A --> B[\"user session\"]\n  B --> C[\"profile\"]\n  L --> H[\"handler closure\"]\n  H --> T[\"big table - still reachable\"]\n  X[\"parent node\"] --> Y[\"child node\"]\n  Y --> X\n  Z[\"old buffer\"]",
+      "caption": "Reachability from the roots. app, session, profile and the listener chain are live; the big table stays alive only because a forgotten handler references it. The parent and child cycle and the old buffer are unreachable, so a tracing collector reclaims them."
+    },
+    {
+      "type": "explanation",
+      "title": "Reference counting in detail",
+      "content": "Strengths of RC:\n\n- **Prompt, predictable freeing**: memory comes back the moment the last reference goes, so peak memory stays low and destructors run at known times.\n- **No global pauses** for tracing; the work is spread evenly.\n- **Simple** and easy to mix with native code.\n\nWeaknesses:\n\n- **Cycles leak**: doubly linked lists, trees with parent pointers, observer pairs, closures that capture themselves.\n- **Cost on every pointer write**: each assignment updates two counters, and with several threads those updates must be **atomic** (indivisible, so two threads cannot corrupt a count), which is slow.\n- **Cascading frees** can still pause: dropping the root of a million-node tree frees a million objects right there.\n\nHow real systems handle cycles:\n\n- **CPython** uses RC first and adds a **cycle collector** (the `gc` module) that periodically looks for groups of objects referenced only by each other.\n- **Swift and Objective-C** use **ARC** (Automatic Reference Counting): the *compiler* inserts the count updates. There is **no cycle collector**, so programmers break cycles with `weak` references (which become `nil` when the target is freed) or `unowned` ones. The classic iOS leak is a closure stored on `self` that captures `self`; the fix is `[weak self]`.\n- **C++ `shared_ptr`/`weak_ptr`** and **Rust `Rc`/`Arc`/`Weak`** follow the same rule: back-pointers must be weak.\n\nOld Internet Explorer reference-counted its DOM objects, so DOM ↔ JavaScript cycles leaked. All modern JS engines use tracing, so cycles are not a leak source in JavaScript today."
+    },
+    {
+      "type": "explanation",
+      "title": "Tracing algorithms: mark-sweep, mark-compact and copying",
+      "content": "All tracing collectors share a **mark** phase (find what is reachable) and differ in what they do next.\n\n**Mark-sweep** (John McCarthy, Lisp, 1960): mark reachable objects, then **sweep** the heap and add unmarked blocks to **free lists** for reuse. Objects never move, which is simple and safe for native code holding raw addresses. The downside is **fragmentation**: free space becomes many small holes, so a large allocation can fail even with plenty of total free memory. Sweep cost grows with the *heap size*.\n\n**Mark-compact**: mark, then **slide** live objects together to one end and update every pointer to them. No fragmentation, and allocation becomes a **bump pointer** (just increment an address, as fast as stack allocation). The most expensive per collection, so collectors often compact only badly fragmented regions.\n\n**Copying / semispace** (Cheney, 1970): split the space in two halves. Allocate in one; when it fills, copy every reachable object into the other (compacting them), then swap roles. Cost grows with **live data only**: dead objects are never touched. Ideal when most objects are dead. The catch: half the space is always idle.\n\n| | Moves objects | Fragmentation | Cost grows with | Space overhead |\n|---|---|---|---|---|\n| Mark-sweep | no | yes | heap size (sweep) | low |\n| Mark-compact | yes | no | heap size, several passes | low |\n| Copying | yes | no | live objects only | 2× for the copied region |\n\nReal collectors combine them: copy the young objects (almost all dead), mark-sweep the old ones most of the time, compact the fragmented parts occasionally."
     },
     {
       "type": "diagram",
       "mermaid": "flowchart TD\n  S[\"GC triggered\"] --> M[\"Mark: trace from roots, flag live objects\"]\n  M --> Q{\"What to do with dead space?\"}\n  Q -->|\"mark-sweep\"| SW[\"Sweep: dead blocks to free lists\"]\n  Q -->|\"mark-compact\"| CO[\"Slide live objects together, fix pointers\"]\n  Q -->|\"copying\"| CP[\"Copy live objects to to-space, swap halves\"]\n  SW --> R1[\"Fast, no moves, but fragments\"]\n  CO --> R2[\"No fragmentation, bump allocation, slowest pass\"]\n  CP --> R3[\"Cost scales with live data, needs 2x space\"]",
-      "caption": "The three classic tracing strategies share a mark or trace step and differ in how they reclaim space, trading fragmentation, pause cost, and memory overhead."
+      "caption": "The three classic tracing strategies share a mark or trace step and differ in how they reclaim space, trading fragmentation, pause cost and memory overhead."
     },
     {
       "type": "explanation",
-      "title": "The Generational Hypothesis",
-      "content": "Measurements across many languages show the **weak generational hypothesis**: **most objects die young**. Temporary strings, intermediate arrays from `map`/`filter`, request-scoped objects, closures for callbacks — the vast majority become garbage within moments of being allocated, while a small fraction (caches, application state, loaded modules) live for the whole program.\n\n**Generational collectors** (David Ungar's \"generation scavenging\", 1984) exploit this by splitting the heap:\n\n- The **young generation** (nursery) receives all new allocations. It is small and collected often by a **minor GC** — usually a copying collector, since cost is proportional to the few survivors.\n- Objects that survive one or more minor GCs are **promoted** (tenured) into the **old generation**, which is large and collected rarely by a **major GC** (usually mark-sweep with occasional compaction).\n\nThe payoff is large: minor collections are cheap and short because they only touch live young objects, and the old generation is not scanned at all during them.\n\nThe complication is **old-to-young pointers**. To collect only the young generation, the GC must know about every old object that points into it — those references are effectively extra roots. Scanning the whole old generation would defeat the purpose, so runtimes track these pointers as they are created using a **write barrier** (a small piece of code the compiler emits on pointer stores) that records them in a **remembered set** or marks a **card table** entry (\"this 512-byte card of old space contains a pointer into young space\").\n\nPractical consequences for you:\n\n- **Short-lived allocation is cheap** in generational runtimes. Do not contort code to avoid small temporary objects.\n- **Medium-lived objects are the expensive kind**: they survive long enough to be copied and promoted, then die in the old generation where reclamation is costlier. Caches with short TTLs and large per-request buffers kept across a few await points often fall here.\n- **Premature promotion**: a burst of allocation can promote objects that would have died soon, bloating the old generation. Tuning young-generation size is a common GC knob for this reason."
+      "title": "The generational hypothesis",
+      "content": "Measurements across many languages show the **weak generational hypothesis**: **most objects die young**. Temporary strings, intermediate arrays from `map`/`filter`, request-scoped objects and callback closures become garbage within moments; a small fraction (caches, app state, loaded modules) live for the whole program.\n\n**Generational collectors** (David Ungar, 1984) split the heap:\n\n- The **young generation** (nursery) gets all new objects. It is small and collected often by a **minor GC**, usually copying, since the cost is only the few survivors.\n- Objects that survive one or more minor GCs are **promoted** into the **old generation**, which is large and collected rarely by a **major GC** (usually mark-sweep with occasional compaction).\n\nMinor GCs are cheap because they touch only live young objects and never scan the old generation.\n\nThe complication is **old-to-young pointers**: an old object pointing into the young generation acts like an extra root. Scanning all old objects to find these would defeat the purpose, so the compiler emits a **write barrier**: a few instructions run on every pointer store that record such pointers in a **remembered set** or mark a **card table** entry (\"this 512-byte card of old space points into young space\").\n\nWhat it means for you:\n\n- **Short-lived allocation is cheap.** Do not contort code to avoid small temporary objects.\n- **Medium-lived objects are the expensive kind**: they get copied and promoted, then die in the old generation where freeing costs more. Short-TTL caches and big per-request buffers kept across a few `await`s often land here.\n- **Premature promotion**: a burst of allocation can promote objects that would have died soon. Young-generation size is a common tuning knob for this reason."
     },
     {
       "type": "diagram",
       "mermaid": "stateDiagram-v2\n  [*] --> Nursery: new object allocated\n  Nursery --> Reclaimed: dead at minor GC\n  Nursery --> Intermediate: survives 1st scavenge\n  Intermediate --> Reclaimed: dead at next minor GC\n  Intermediate --> OldGen: survives 2nd scavenge, promoted\n  OldGen --> OldGen: survives major GC\n  OldGen --> Reclaimed: unreachable at major GC\n  Reclaimed --> [*]",
-      "caption": "Object lifecycle in V8's generational heap. Most objects die in the nursery and are never copied; survivors of two scavenges are promoted to the old generation, which is collected rarely by the major mark-compact collector."
+      "caption": "Object lifecycle in V8's generational heap. Most objects die in the nursery and are never copied; survivors of two scavenges are promoted to the old generation, which is collected rarely by the major collector (V8 calls it mark-compact; see the V8 section)."
     },
     {
       "type": "explanation",
-      "title": "Stop-the-World, Incremental, and Concurrent Collection",
-      "content": "The simplest collector **stops the world (STW)**: it pauses every application thread (the **mutator**, in GC terminology), collects, then resumes. While paused, the object graph cannot change, so correctness is easy. The cost is **latency**: a 200 ms pause on a large heap means a dropped animation frame, a missed request deadline, or a timed-out health check.\n\nModern collectors reduce pauses with three techniques, often combined:\n\n- **Parallel** — use multiple GC threads during the pause. Same pause model, shorter pause.\n- **Incremental** — split the work into many small slices interleaved with the program (for example, 1 ms of marking every few milliseconds of JavaScript).\n- **Concurrent** — run GC work on background threads *at the same time* as the program.\n\nIncremental and concurrent marking introduce a hard problem: **the program keeps changing the graph while the collector is tracing it**. The standard model is **tri-color marking** (Dijkstra et al., 1978):\n\n- **White** — not yet visited. Anything still white when marking finishes is garbage.\n- **Grey** — visited, but its outgoing references have not been scanned yet (the worklist).\n- **Black** — visited and fully scanned.\n\nMarking finishes when no grey objects remain. The danger: if the program stores a reference to a **white** object into an already-**black** object *and* removes every other path to it from grey objects, the collector never revisits the black object and frees a live object. To prevent this, the compiler emits a **write barrier** on pointer stores:\n\n- **Insertion (Dijkstra) barrier** — when a pointer to a white object is stored into a black object, shade the target grey. V8's marking barrier works this way.\n- **Deletion / snapshot-at-the-beginning (Yuasa) barrier** — when a pointer is overwritten, shade the *old* target grey, so everything reachable at the start of marking survives. The JVM's G1 uses SATB.\n- **Hybrid** — Go (since 1.8) combines both, which let it eliminate stack rescanning and cut pauses to sub-millisecond.\n\nMoving collectors running concurrently also need **read barriers** or load barriers (ZGC, Shenandoah) so the program always sees an object's new address. Barriers cost a few percent of throughput — the price of short pauses. Every collector sits somewhere on the **throughput vs latency vs memory** triangle; you can usually pick two."
+      "title": "Stop-the-world, incremental and concurrent collection",
+      "content": "The simplest collector **stops the world (STW)**: it pauses every application thread (the **mutator**, in GC terms: the program that mutates the object graph), collects, then resumes. While paused, the graph cannot change, so correctness is easy. The cost is **latency**: a 200 ms pause means a dropped animation frame or a missed request deadline.\n\nModern collectors shorten pauses with three techniques, often combined:\n\n- **Parallel**: several GC threads work during the pause. Same pause model, shorter pause.\n- **Incremental**: split the work into small slices between bits of program (for example, 1 ms of marking every few milliseconds of JavaScript).\n- **Concurrent**: GC work runs on background threads *at the same time* as the program.\n\nIncremental and concurrent marking have a hard problem: **the program changes the graph while the collector traces it**. The standard model is **tri-color marking** (Dijkstra et al., 1978):\n\n- **White**: not yet visited. Still white at the end = garbage.\n- **Grey**: visited, but its references not yet scanned (the worklist).\n- **Black**: visited and fully scanned.\n\nMarking ends when nothing is grey. The danger: the program stores a reference to a **white** object into an already **black** object *and* removes every other path to it. The collector never revisits black objects, so it frees a live object. A **write barrier** prevents this:\n\n- **Insertion (Dijkstra) barrier**: when a pointer to a white object is stored into a black object, shade the target grey. V8's marking barrier works this way.\n- **Deletion / snapshot-at-the-beginning (Yuasa) barrier**: when a pointer is overwritten, shade the *old* target grey, so everything reachable at the start survives. The JVM's G1 uses this.\n- **Hybrid**: Go (since 1.8) combines both, which let it avoid rescanning stacks and cut pauses below a millisecond.\n\nMoving collectors that run concurrently also need **read (load) barriers** so the program always sees an object's new address. Barriers cost a few percent of throughput: the price of short pauses. Every collector picks a point on the **throughput vs latency vs memory** triangle; you can usually have two."
     },
     {
       "type": "diagram",
@@ -78,62 +369,63 @@
       "language": "javascript",
       "label": "Tri-color marking & write barrier",
       "code": "// Incremental tri-color marking, and why the mutator needs a write barrier.\n// white = not yet seen (garbage if still white at the end)\n// grey  = seen, children not yet scanned (the marker's worklist)\n// black = seen and all children scanned\nfunction run({ barrier }) {\n  const objs = {\n    A: { color: 'white', refs: ['B'] },  // A is a root\n    B: { color: 'white', refs: ['C'] },\n    C: { color: 'white', refs: [] },\n  };\n  const grey = [];\n  const shade = (id) => { if (objs[id].color === 'white') { objs[id].color = 'grey'; grey.push(id); } };\n\n  // One unit of incremental marking work: scan a single grey object.\n  const markStep = () => {\n    const id = grey.shift();\n    objs[id].refs.forEach(shade);\n    objs[id].color = 'black';\n  };\n\n  // The program (\"mutator\") writes pointers through this function.\n  const writeRef = (from, to, add) => {\n    if (add) {\n      objs[from].refs.push(to);\n      // Dijkstra-style insertion barrier: never let a black object point to a white one\n      if (barrier && objs[from].color === 'black') shade(to);\n    } else {\n      objs[from].refs = objs[from].refs.filter((r) => r !== to);\n    }\n  };\n\n  shade('A');      // GC starts: roots become grey\n  markStep();      // A scanned -> black, B grey   (GC pauses, program runs)\n\n  writeRef('A', 'C', true);   // program: A.c = B.c\n  writeRef('B', 'C', false);  // program: B.c = null  -> C now reachable ONLY via black A\n\n  while (grey.length) markStep();  // GC resumes and finishes marking\n\n  const swept = Object.keys(objs).filter((id) => objs[id].color === 'white');\n  const stillReferenced = swept.filter((id) => Object.values(objs).some((o) => o.refs.includes(id)));\n  return { swept, stillReferenced };\n}\n\nconsole.log('without barrier:', run({ barrier: false }));\n// without barrier: { swept: [ 'C' ], stillReferenced: [ 'C' ] }  <- live object freed!\nconsole.log('with barrier:   ', run({ barrier: true }));\n// with barrier:    { swept: [], stillReferenced: [] }",
-      "explanation": "The marker scans root `A` (now black) and greys `B`, then pauses. The program moves the only reference to `C` from grey `B` into black `A`. Without a barrier, the marker never rescans `A`, `C` stays white, and it is swept even though `A` still points to it — a live object freed, the worst possible GC bug. With the Dijkstra insertion barrier, storing `C` into a black object shades it grey, so marking finds it and nothing live is swept."
+      "explanation": "A new, three-object example (A, B, C) for the barrier. The marker scans root `A` (now black) and greys `B`, then pauses. The program moves the only reference to `C` from grey `B` into black `A`. Without a barrier, `C` stays white and is swept even though `A` still points to it: a live object freed, the worst possible GC bug. With the insertion barrier, storing `C` into a black object shades it grey, so nothing live is swept. Output:\n\n```text\nwithout barrier: { swept: [ 'C' ], stillReferenced: [ 'C' ] }\nwith barrier:    { swept: [], stillReferenced: [] }\n```"
     },
     {
       "type": "explanation",
-      "title": "Inside V8: Orinoco, the Scavenger, and Concurrent Marking",
-      "content": "V8 (Chrome, Node.js, Deno, Edge) has a generational heap and a collector project called **Orinoco**, whose goal is to move as much GC work as possible off the main thread.\n\n**Young generation — the Scavenger.** New objects are bump-allocated in a small semi-space young generation. When it fills, a **minor GC (scavenge)** copies live objects into the other semi-space — a Cheney-style copying collector. The scavenger is **parallel**: several helper threads copy objects and update pointers simultaneously, so minor pauses are typically around a millisecond or less. Objects that survive **two** scavenges are **promoted** to the old generation. Old-to-young pointers are tracked by a write barrier and remembered sets, so a scavenge never scans old space.\n\n**Old generation — the major mark-compact collector.**\n\n- **Concurrent marking**: helper threads trace the old generation while JavaScript keeps running; the write barrier (an insertion-style marking barrier) keeps the tri-color invariant. Marking can also proceed incrementally on the main thread.\n- A short **final atomic pause** finishes marking (rescanning roots, processing weak references).\n- **Parallel compaction** of the most fragmented pages (evacuation) during the pause, and **concurrent sweeping** of the rest on background threads afterwards.\n\n**Idle-time GC.** Chrome tells V8 when the main thread is idle (for example, between frames), and V8 schedules incremental GC work there so it does not compete with rendering.\n\nIn practice: the old generation is capped by `--max-old-space-size=<MB>` (near the cap V8 runs ever more aggressive major GCs, then dies with *\"JavaScript heap out of memory\"*), `--trace-gc` shows each collection's pause, and `Buffer`/`ArrayBuffer` data lives outside the JS heap as \"external memory\". `node --expose-gc` exposes a global `gc()` for tests and demos only — calling it in production is almost always a mistake. Sizing these flags in containers and reading GC traces: [Node.js Runtime Internals](/phase/phase22/nodejs-runtime-internals)."
+      "title": "Inside V8: Orinoco, the Scavenger and concurrent marking",
+      "content": "V8 (Chrome, Node.js, Deno, Edge) has a generational heap and a GC project called **Orinoco**, whose goal is to move as much GC work as possible off the main thread.\n\n**Young generation: the Scavenger.** New objects are bump-allocated in a small semispace young generation. When it fills, a **minor GC (scavenge)** copies live objects into the other half: a Cheney-style copying collector. The scavenger is **parallel**, so minor pauses are typically around a millisecond or less. Objects that survive **two** scavenges are **promoted**. A write barrier plus remembered sets track old-to-young pointers, so a scavenge never scans old space.\n\n**Old generation: the major collector.** V8 calls it **mark-compact**, but in practice it sweeps most pages and compacts only the badly fragmented ones:\n\n- **Concurrent marking**: helper threads trace the old generation while JavaScript keeps running; the insertion-style write barrier keeps the tri-color rule. Marking can also run incrementally on the main thread.\n- A short **final pause** finishes marking (rescanning roots, processing weak references).\n- **Parallel compaction** of the most fragmented pages during that pause, and **concurrent sweeping** of the rest on background threads afterwards.\n\n**Idle-time GC**: Chrome tells V8 when the main thread is idle (between frames), and V8 schedules GC work there.\n\nIn practice: `--max-old-space-size=<MB>` caps the old generation (near the cap V8 runs ever more major GCs, then dies with *\"JavaScript heap out of memory\"*); `--trace-gc` prints each collection's pause; `Buffer`/`ArrayBuffer` data lives outside the JS heap as \"external memory\". `node --expose-gc` exposes a global `gc()` for tests and demos only. Container sizing and GC traces: [Node.js Runtime Internals](/phase/phase22/nodejs-runtime-internals)."
     },
     {
       "type": "explanation",
-      "title": "JVM and Go: Two Different Philosophies",
-      "content": "**The JVM** offers several production collectors and lets you choose per workload (status as of JDK 25 LTS, September 2025):\n\n- **G1 (Garbage-First)** — the **default** since JDK 9 on server-class machines. The heap is divided into equal-size regions, each acting as young or old; G1 collects the regions with the most garbage first and aims at a configurable pause target (`-XX:MaxGCPauseMillis`, default 200 ms). It uses concurrent marking with an SATB barrier and evacuates (copies) regions during pauses. A good balance of throughput and latency for most services.\n- **ZGC** — a low-latency concurrent compacting collector using colored pointers and load barriers. Pause times are typically **well under a millisecond** and do not grow with heap size (heaps up to 16 TB). Generational ZGC arrived in JDK 21, became the default ZGC mode in JDK 23, and the non-generational mode was removed in JDK 24. Enable with `-XX:+UseZGC`.\n- **Shenandoah** — Red Hat's concurrent compacting low-pause collector (`-XX:+UseShenandoahGC`); its generational mode became a product feature in JDK 25.\n- **Parallel** (maximum throughput, longer pauses — batch jobs) and **Serial** (single-threaded; chosen automatically on very small machines or containers with under 2 CPUs or about 1.8 GB of memory, which surprises people running JVMs in tiny containers).\n\n**Go** takes the opposite approach: **one collector, very few knobs**. It is a **concurrent, non-generational, non-moving tri-color mark-sweep** collector with a hybrid write barrier. Stop-the-world phases are short (typically well under a millisecond); most marking runs concurrently, using about 25% of available CPU while active, and goroutines that allocate heavily are drafted into \"mark assist\" to keep up. Because it does not move objects, Go relies on a size-class allocator (derived from TCMalloc) to limit fragmentation, and on **escape analysis** to keep many values on the stack so they never become garbage.\n\nGo's two tuning knobs: **`GOGC`** (default 100 — start a cycle when the heap has grown 100% over the live heap after the last GC) and **`GOMEMLIMIT`** (since Go 1.19 — a soft total memory limit that makes the GC work harder as you approach it, essential in containers). Go 1.25 introduced the **\"Green Tea\"** collector as an experiment, which scans memory in page-sized batches for better cache locality, and Go 1.26 (February 2026) made it the default; the release notes expect roughly a 10–40% reduction in GC overhead for programs that lean heavily on the collector (opt out with `GOEXPERIMENT=nogreenteagc`, which is slated for removal in Go 1.27).\n\nThe contrast is instructive: the JVM optimises throughput and offers many trade-off points; Go optimises for low latency and simplicity, accepting more GC CPU and memory headroom in exchange."
+      "title": "Rust: ownership and borrowing instead of a collector",
+      "content": "Rust gets memory safety **without a garbage collector** by answering \"when can this be freed?\" at compile time.\n\n1. **Ownership.** Every value has exactly one **owner** (a variable or field). When the owner goes out of scope, the value is **dropped**: its destructor runs and its memory is freed, at a point the compiler knows. RAII made mandatory.\n2. **Moves.** Assigning or passing a heap-owning value (`let b = a;` for a `String` or `Vec`) **moves** ownership; `a` becomes unusable, so there is never a second owner to free it again (no double free).\n3. **Borrowing.** Code can *borrow* a value without owning it: **any number of shared references** (`&T`, read-only) **or exactly one mutable reference** (`&mut T`), never both at once. The **borrow checker** proves at compile time that no reference outlives its value (no use-after-free) and that nothing is changed while shared (no data races).\n\nResult: prompt, predictable freeing like C, safety like a GC'd language, and **no collector, no pauses, no headroom**. Costs: a steeper learning curve, and structures that fight single ownership (graphs, doubly linked lists).\n\nFor truly shared ownership Rust has **`Rc<T>`** (single-threaded reference counting) and **`Arc<T>`** (atomic, thread-safe). Being RC, they leak on cycles; break them with **`Weak<T>`** back-pointers. A leak counts as **memory-safe** in Rust (`Box::leak` is a safe function): it wastes memory but cannot corrupt it. Swift (ARC) and modern C++ sit in between: RC with programmer-managed weak references, but fewer compile-time guarantees."
     },
     {
       "type": "explanation",
-      "title": "Rust: Ownership and Borrowing Instead of a Collector",
-      "content": "Rust gets memory safety **without a garbage collector** by moving the \"when can this be freed?\" question to compile time.\n\n1. **Ownership.** Every value has exactly one **owner** (a variable or a field). When the owner goes out of scope, the value is **dropped** — its destructor runs and its memory is freed, at a point the compiler knows statically. This is RAII made mandatory.\n2. **Moves.** Assigning or passing a heap-owning value (`let b = a;` for a `String` or `Vec`) **moves** ownership; `a` becomes unusable, so there is never a second owner that could free it again (no double free).\n3. **Borrowing.** Code can temporarily *borrow* a value without taking ownership: either **any number of shared references** (`&T`, read-only) **or exactly one mutable reference** (`&mut T`), never both at once. The **borrow checker** proves at compile time that no reference outlives the value it points to (no use-after-free, no dangling pointers) and that no data is mutated while aliased (no data races).\n\nThe result: deterministic, prompt freeing like C, safety like a GC'd language, and **no runtime collector, no pauses, and no heap headroom**. The costs are a steeper learning curve and patterns (graphs, doubly linked lists, observer webs) that fight single ownership.\n\nFor genuinely shared ownership, Rust provides **`Rc<T>`** (single-threaded reference counting) and **`Arc<T>`** (atomic, thread-safe), usually combined with `RefCell`/`Mutex` for mutation. Being reference counted, they leak on cycles; break cycles with **`Weak<T>`** back-pointers. Note that leaking is considered **memory-safe** in Rust — `std::mem::forget` and `Box::leak` are safe functions — because a leak cannot cause undefined behaviour, only waste.\n\nSwift (ARC) and modern C++ (smart pointers plus RAII) sit in between: deterministic reference counting with programmer-managed weak references, but fewer compile-time guarantees than Rust's borrow checker."
-    },
-    {
-      "type": "explanation",
-      "title": "Weak References, Finalizers, WeakRef, and FinalizationRegistry",
-      "content": "Sometimes you need to *refer to* an object without *keeping it alive*. That is what **weak references** are for. JavaScript offers three tools:\n\n- **`WeakMap` / `WeakSet`** (ES2015) — keys are held weakly. When a key object becomes otherwise unreachable, its entry disappears. Keys must be objects (or non-registered symbols, since ES2023), and the collections are not iterable — you cannot observe which keys exist, which keeps GC timing unobservable. Ideal for attaching metadata to objects you do not own (DOM nodes, library objects) and for caches keyed by object identity.\n- **`WeakRef`** (ES2021) — wraps a target; `ref.deref()` returns the object or `undefined` once collected. A target dereferenced during a synchronous job is kept alive until that job ends, so a freshly dereferenced object never vanishes mid-function.\n- **`FinalizationRegistry`** (ES2021) — `registry.register(obj, heldValue)` asks for a callback with `heldValue` some time after `obj` is collected. Used to release *external* resources tied to JS objects (native handles, WebAssembly memory), and as a safety net, not a primary mechanism.\n\nThe specification is blunt about the limits: callbacks may run **late, in batches, or never** (for example, if the page closes or the registry itself is collected). Never put program logic in finalizers, never depend on them for closing files or connections, and remember that the held value must not reference the target (that would keep it alive). The TC39 proposal itself warns that correct use \"takes careful thought, and they are best avoided if possible\".\n\nOther languages learned the same lesson. **Java's `finalize()`** was deprecated in JDK 9 and **deprecated for removal** in JDK 18 (JEP 421) because finalizers are slow, unpredictable, can resurrect objects, and may never run; use `try`-with-resources for deterministic cleanup and `java.lang.ref.Cleaner` as a fallback. C# pairs finalizers with `IDisposable` and `using`. Python's `__del__` runs promptly under refcounting but not reliably for cycles or at interpreter shutdown; use `with` blocks.\n\nThe general rule in every language: **use deterministic, explicit cleanup for resources** (`try/finally`, `with`, `using`, RAII; in JavaScript also the `using` declaration from the Explicit Resource Management proposal, already shipping in recent V8-based runtimes), and treat GC-triggered callbacks as best-effort hints."
+      "title": "Weak references, WeakRef and FinalizationRegistry",
+      "content": "Sometimes you need to *refer to* an object without *keeping it alive*: a **weak reference**. JavaScript has three tools:\n\n- **`WeakMap` / `WeakSet`** (ES2015): keys are held weakly; when a key object is otherwise unreachable, its entry disappears. Keys must be objects (or non-registered symbols, since ES2023), and you cannot list the keys, so GC timing stays invisible. Ideal for attaching data to objects you do not own (DOM nodes) and for caches keyed by object.\n- **`WeakRef`** (ES2021): `ref.deref()` returns the object, or `undefined` once it is collected. An object dereferenced during a synchronous job stays alive until that job ends, so it never vanishes mid-function.\n- **`FinalizationRegistry`** (ES2021): `registry.register(obj, heldValue)` asks for a callback with `heldValue` some time after `obj` is collected. Use it to release *external* resources (native handles, WebAssembly memory), as a safety net only.\n\nThe specification is blunt: callbacks may run **late, in batches, or never** (for example if the page closes). Never put program logic in finalizers or rely on them to close files or connections, and the held value must not reference the target (that would keep it alive).\n\nOther languages learned the same lesson. **Java's `finalize()`** was deprecated in JDK 9 and **deprecated for removal** in JDK 18 (JEP 421); use `try`-with-resources, with `java.lang.ref.Cleaner` as a fallback. C# pairs finalizers with `IDisposable` and `using`. Python's `__del__` runs promptly under RC but not reliably for cycles or at shutdown; use `with`.\n\nThe rule everywhere: **clean up resources explicitly** (`try/finally`, `with`, `using`, RAII; in JavaScript also the `using` declaration from the Explicit Resource Management proposal, already shipping in recent V8-based runtimes as of 2026; check your runtime). GC callbacks are best-effort hints."
     },
     {
       "type": "code_example",
       "language": "javascript",
       "label": "WeakRef & FinalizationRegistry",
       "code": "// Run with: node --expose-gc weak-refs.js   (exposes global gc() for the demo)\n// WeakMap, WeakRef, and FinalizationRegistry observe objects WITHOUT keeping them alive.\nconst registry = new FinalizationRegistry((label) => {\n  console.log(`finalizer ran for: ${label}`);   // timing is up to the engine\n});\nglobalThis.registry = registry;  // a registry that is itself collected never calls back\n\nconst metadata = new WeakMap();  // keys are held weakly: entry dies with its key\n\nfunction createPayload() {\n  const big = { payload: new Array(1_000_000).fill(42) };\n  metadata.set(big, { createdAt: Date.now() });\n  registry.register(big, 'big payload');\n  return new WeakRef(big);       // only a weak reference escapes this function\n}\nconst weak = createPayload();\n\nconsole.log('before gc, alive:', weak.deref() !== undefined);  // before gc, alive: true\n\n// A WeakRef target stays alive until the current synchronous job ends\n// (the spec's KeepDuringJob set), so collect in a later macrotask.\nsetTimeout(async () => {\n  globalThis.gc();\n  console.log('after gc, deref():', weak.deref());       // after gc, deref(): undefined\n  await new Promise((r) => setTimeout(r, 100));         // give cleanup callbacks a chance\n  console.log('done');\n}, 0);\n// Typical output on Node 22+ (finalizer timing is NOT guaranteed by the spec):\n// before gc, alive: true\n// after gc, deref(): undefined\n// finalizer ran for: big payload\n// done",
-      "explanation": "`createPayload` makes a large object, records metadata in a `WeakMap`, registers it for finalization, and returns only a `WeakRef`, so no strong reference survives the call. The collection happens in a later macrotask because a target dereferenced in the current job is kept alive until the job ends. After `gc()`, `deref()` returns `undefined` and the `WeakMap` entry is gone with it. The finalizer then runs in a separate task — on current Node it reliably appears before `done`, but the spec allows engines to delay or skip it, so never depend on it. Run with `node --expose-gc`; `gc()` is for demos only."
+      "explanation": "`createPayload` makes a large object, records data about it in a `WeakMap`, registers it for finalization and returns only a `WeakRef`, so no strong reference survives. The collection happens in a later task because a target dereferenced in the current job stays alive until the job ends. After `gc()`, `deref()` returns `undefined` and the `WeakMap` entry is gone too. The finalizer then runs in a separate task; on current Node it appears before `done`, but the spec allows engines to delay or skip it. Run with `node --expose-gc`. Output on Node 23:\n\n```text\nbefore gc, alive: true\nafter gc, deref(): undefined\nfinalizer ran for: big payload\ndone\n```"
     },
     {
       "type": "explanation",
-      "title": "Common JavaScript Memory Leaks and How to Find Them",
-      "content": "In a garbage-collected language a \"leak\" means **memory that is still reachable but no longer needed**. The usual suspects:\n\n1. **Unbounded caches and maps** — module-level `Map`s, memoization caches, or arrays that only grow (per user, per URL, per request). Fix with size limits (LRU), TTLs, or `WeakMap` when keyed by objects.\n2. **Forgotten event listeners and subscriptions** — `addEventListener`, `emitter.on`, RxJS/store subscriptions added on mount and never removed. In Node, a `MaxListenersExceededWarning` (\"Possible EventEmitter memory leak detected\") is a strong hint; raising the limit hides the leak. Fix with `removeEventListener`/`off`, an `AbortController` `signal`, or framework cleanup (React effect cleanup functions).\n3. **Timers** — `setInterval` callbacks are roots until cleared, along with everything their closures capture.\n4. **Closures retaining large data** — a long-lived callback that captures (or shares a scope with) a big array or response body.\n5. **Detached DOM nodes** — elements removed from the document but still referenced from JavaScript (a cached element, a listener, a component instance), keeping the whole subtree alive.\n6. **Accidental globals** — assigning to an undeclared variable in sloppy mode creates a global property (strict mode and modules turn this into an error).\n7. **Retained logs** — objects passed to `console.log` stay alive while DevTools is open so you can inspect them.\n\n**Finding leaks with heap snapshots.** A **heap snapshot** is a full dump of the JS heap: every object, its **shallow size** (its own bytes), its **retained size** (bytes freed if it were collected), and its **retainers** (who references it).\n\n- **Browser**: DevTools → **Memory** → *Heap snapshot*. Filter by \"Detached\" to find detached DOM trees. *Allocations on timeline* shows which allocations survive.\n- **Node**: start with `node --inspect` and open `chrome://inspect`, or write snapshots from code with `v8.writeHeapSnapshot()`, on a signal with `--heapsnapshot-signal=SIGUSR2`, or automatically near the limit with `--heapsnapshot-near-heap-limit=3`. Load the `.heapsnapshot` file in DevTools.\n- **Technique (three snapshots)**: take a snapshot, perform the suspect action several times, take a second, repeat, take a third. In **Comparison** view, look for constructors whose count grows by a multiple of the repetitions. Pick one leaked object and read its **retainer chain** up to a root — the first link you did not expect (a `Map`, a listener array, a `(closure)` context) is the bug.\n\nBefore snapshots, confirm the leak: watch `process.memoryUsage().heapUsed` (or the browser's performance monitor) over time — a sawtooth that returns to the same baseline is healthy; a baseline that climbs after every major GC is a leak. Snapshots pause the process and can be as large as the heap, so be careful taking them in production."
+      "title": "Common JavaScript memory leaks and how to find them",
+      "content": "In a GC'd language a \"leak\" means **memory that is still reachable but no longer needed**. The usual suspects:\n\n1. **Unbounded caches and maps**: module-level `Map`s, memo caches or arrays that only grow. Fix with size limits (LRU: drop the least recently used entry), TTLs, or `WeakMap` when keyed by objects.\n2. **Forgotten listeners and subscriptions** added on mount and never removed. In Node, `MaxListenersExceededWarning` (\"Possible EventEmitter memory leak detected\") is a strong hint; raising the limit hides the leak. Fix with `removeEventListener`/`off`, an `AbortController` `signal`, or framework cleanup.\n3. **Timers**: `setInterval` callbacks are roots until cleared, with everything their closures capture.\n4. **Closures holding large data**, as in the previous chapter.\n5. **Detached DOM nodes**: removed from the page but still referenced from JavaScript, keeping the whole subtree alive.\n6. **Accidental globals** in sloppy mode.\n7. **Retained logs**: objects passed to `console.log` stay alive while DevTools is open.\n\n**Heap snapshots.** A snapshot is a full dump of the JS heap: every object, its **shallow size** (its own bytes), its **retained size** (bytes freed if it were collected) and its **retainers** (who references it).\n\n- **Browser**: DevTools → **Memory** → *Heap snapshot*; filter by \"Detached\" for detached DOM trees.\n- **Node**: `node --inspect` plus `chrome://inspect`, or write snapshots with `v8.writeHeapSnapshot()`, `--heapsnapshot-signal=SIGUSR2` or `--heapsnapshot-near-heap-limit=3`, and load the file in DevTools.\n- **Three-snapshot technique**: snapshot, repeat the suspect action several times, snapshot, repeat, snapshot. In **Comparison** view, look for types whose count grows by a multiple of the repetitions. Pick one leaked object and read its **retainer chain** up to a root: the first link you did not expect (a `Map`, a listener array, a closure context) is the bug.\n\nFirst confirm the leak: watch `process.memoryUsage().heapUsed` over time. A sawtooth that returns to the same baseline is healthy; a baseline that climbs after every major GC is a leak. Snapshots pause the process and can be as big as the heap, so take care in production."
     },
     {
       "type": "code_example",
       "language": "javascript",
       "label": "Leak and fix, measured",
       "code": "// Run with: node --expose-gc leak-demo.js\n// Two classic Node.js leaks and their fixes, measured with heapUsed after a full GC.\nconst { EventEmitter } = require('node:events');\n\nconst heapMB = () => { globalThis.gc(); return process.memoryUsage().heapUsed / 2 ** 20; };\n\n// ── Leak 1: an unbounded module-level cache ──\nconst cache = new Map();\nfunction handleRequestLeaky(id) {\n  const result = { id, body: 'x'.repeat(10_000) + id };  // ~10 KB per entry\n  cache.set(id, result);       // every unique id is kept forever\n  return result.body.length;\n}\n\n// Fix: bound the cache (simple LRU using Map insertion order)\nconst MAX = 100;\nconst lru = new Map();\nfunction handleRequestBounded(id) {\n  const result = { id, body: 'x'.repeat(10_000) + id };\n  lru.delete(id);\n  lru.set(id, result);                                   // newest at the end\n  if (lru.size > MAX) lru.delete(lru.keys().next().value); // evict the oldest\n  return result.body.length;\n}\n\n// ── Leak 2: listeners added per request and never removed ──\nconst bus = new EventEmitter();\nbus.setMaxListeners(0);   // silences MaxListenersExceededWarning: don't do this to hide a leak!\nfunction subscribeLeaky(id) {\n  const ctx = { id, scratch: new Array(1_000).fill(id) }; // captured by the closure\n  bus.on('config', () => ctx.id);                         // never removed\n}\nfunction subscribeFixed(id) {\n  const ctx = { id, scratch: new Array(1_000).fill(id) };\n  const handler = () => ctx.id;\n  bus.on('config', handler);\n  return () => bus.off('config', handler);  // caller unsubscribes when the request ends\n}\n\nconst base = heapMB();\nfor (let i = 0; i < 5_000; i++) { handleRequestLeaky(i); subscribeLeaky(i); }\nconst leaked = heapMB() - base;\nconst leakedEntries = cache.size;\nconst leakedListeners = bus.listenerCount('config');\n\ncache.clear(); bus.removeAllListeners(); // reset before measuring the fixed version\nconst base2 = heapMB();\nfor (let i = 0; i < 5_000; i++) {\n  handleRequestBounded(i);\n  const unsubscribe = subscribeFixed(i);\n  unsubscribe();                       // request finished\n}\nconst fixed = heapMB() - base2;\n\nconsole.log(`leaky: +${leaked.toFixed(1)} MB, ${leakedEntries} cache entries, ${leakedListeners} listeners`);\nconsole.log(`fixed: +${fixed.toFixed(1)} MB, ${lru.size} cache entries, ${bus.listenerCount('config')} listeners`);\n// Typical output (exact MB varies by Node version and platform):\n// leaky: +42.0 MB, 5000 cache entries, 5000 listeners\n// fixed: +0.1 MB, 100 cache entries, 0 listeners\nconsole.log('leak retains 20x+ more memory:', leaked > fixed * 20); // true",
-      "explanation": "`heapMB()` forces a full GC before reading `heapUsed`, so the numbers show *retained* memory rather than garbage waiting to be collected. The leaky handler stores every response in a module-level `Map` and adds a listener per request whose closure holds a 1,000-element array; after 5,000 requests about 42 MB is retained along with 5,000 listeners. The fixed version caps the cache at 100 entries (evicting the oldest via `Map` insertion order) and unsubscribes when each request ends, retaining almost nothing. Note `setMaxListeners(0)`: it silences Node's leak warning, which is exactly what you should *not* do in real code. Run with `node --expose-gc`; exact MB values vary by Node version."
+      "explanation": "`heapMB()` forces a full GC before reading `heapUsed`, so the numbers show *retained* memory. The leaky handler keeps every response in a module-level `Map` and adds a listener per request whose closure holds a 1,000-element array; after 5,000 requests about 42 MB is retained with 5,000 listeners. The fixed version caps the cache at 100 entries (evicting the oldest via `Map` insertion order) and unsubscribes when each request ends. `setMaxListeners(0)` silences Node's leak warning, which you should *not* do in real code. Run with `node --expose-gc`; MB values vary by version. Output on Node 23:\n\n```text\nleaky: +42.0 MB, 5000 cache entries, 5000 listeners\nfixed: +0.1 MB, 100 cache entries, 0 listeners\nleak retains 20x+ more memory: true\n```"
     },
     {
       "type": "callout",
       "variant": "warning",
-      "content": "**Common misconceptions**\n\n- **\"Setting a variable to `null` frees the object.\"** It only removes one reference; the object is freed when *no* references remain and the collector runs.\n- **\"Call `gc()` to fix memory problems.\"** Forcing collections cannot free reachable objects and usually hurts performance.\n- **\"More heap is always better.\"** A larger heap means fewer collections but potentially longer major pauses and more memory cost; in containers, a heap limit above the container limit gets the process OOM-killed instead of a clean error."
+      "title": "Common misconceptions",
+      "content": "- **\"Setting a variable to `null` frees the object.\"** It removes one reference; the object is freed when *no* references remain and the collector runs.\n- **\"Call `gc()` to fix memory problems.\"** Forcing collections cannot free reachable objects and usually hurts performance.\n- **\"More heap is always better.\"** A larger heap means fewer collections but possibly longer major pauses; in containers, a heap limit above the container limit gets the process killed (OOM, out of memory) instead of a clean error."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: the JVM, Go and CPython collectors",
+      "content": "**The JVM** ships several collectors and lets you choose per workload (as of JDK 25 LTS, September 2025):\n\n- **G1 (Garbage-First)**: the **default** since JDK 9 on server-class machines. The heap is split into equal regions, each young or old; G1 collects the regions with the most garbage first, aiming at a pause target (`-XX:MaxGCPauseMillis`, default 200 ms). Concurrent marking with a snapshot-at-the-beginning barrier; regions are copied during pauses.\n- **ZGC**: low-latency, concurrent and compacting, using colored pointers and load barriers. Pauses are typically **well under a millisecond** and do not grow with heap size (up to 16 TB). Generational ZGC arrived in JDK 21, became the default ZGC mode in JDK 23, and the non-generational mode was removed in JDK 24. `-XX:+UseZGC`.\n- **Shenandoah**: Red Hat's concurrent compacting low-pause collector (`-XX:+UseShenandoahGC`); its generational mode became a product feature in JDK 25.\n- **Parallel** (maximum throughput, longer pauses: batch jobs) and **Serial** (one thread; picked automatically on machines or containers with under 2 CPUs or about 1.8 GB of memory, which surprises people running JVMs in tiny containers).\n\n**Go** takes the opposite approach: **one collector, few knobs**. It is a **concurrent, non-generational, non-moving tri-color mark-sweep** collector with a hybrid write barrier. Stop-the-world phases are typically well under a millisecond; marking uses about 25% of CPU while active, and goroutines (Go's lightweight threads) that allocate heavily are drafted into \"mark assist\". Because it does not move objects, Go limits fragmentation with size-class allocation and uses **escape analysis** (proving a value never outlives its function) to keep many values on the stack. Knobs: **`GOGC`** (default 100: start a cycle when the heap has grown 100% over the live heap) and **`GOMEMLIMIT`** (since Go 1.19: a soft memory limit, essential in containers). Go 1.25 added the **\"Green Tea\"** collector as an experiment (it scans memory in page-sized batches for better cache use); per the Go 1.26 release notes (February 2026) it is now the default, with an expected 10–40% cut in GC overhead for GC-heavy programs. Check the current release notes before relying on version details.\n\n**CPython's free-threaded build** (PEP 703, officially supported since Python 3.14) runs without the **GIL** (Global Interpreter Lock: a lock that lets only one thread run Python bytecode at a time). To keep counts cheap without that lock it uses **biased reference counting**: the owning thread updates counts without atomic instructions, other threads use atomic ones.\n\nThe contrast: the JVM optimises throughput and offers many trade-off points; Go optimises for low latency and simplicity, accepting more GC CPU and headroom."
     },
     {
       "type": "key_takeaways",
       "items": [
         "**Manual** management (`malloc`/`free`) is fast but invites leaks, use-after-free and double frees (~70% of serious vulnerabilities at Microsoft and Chromium are memory-safety bugs). **GC** trades CPU, pauses and headroom for safety; **ownership** (Rust, C++ RAII) frees at compile-time-known points.",
-        "Collectors treat **reachable as live**: anything reachable from **roots** (stack, registers, globals, runtime queues, listeners) survives — so reachable-but-unused data causes essentially all leaks in GC'd languages.",
-        "**Reference counting** frees at zero instantly but cannot reclaim **cycles**: CPython adds a cycle collector, Swift ARC needs `weak`/`unowned`, `shared_ptr`/`Rc` need weak back-pointers.",
-        "**Tracing** algorithms: **mark-sweep** (no moving, fragments), **mark-compact** (no fragmentation, most expensive), **copying** (cost ∝ live data, needs 2x space); real collectors combine them per generation.",
-        "The **generational hypothesis** (most objects die young) justifies a small, frequently copied young generation and a rarely collected old one; old-to-young pointers are tracked by a **write barrier** and remembered set.",
-        "**Concurrent** collectors shrink stop-the-world pauses using **tri-color** marking plus a write barrier so a live object is never freed. V8 (Orinoco) pairs a parallel **Scavenger** with concurrent mark-compact; tune with `--max-old-space-size`, inspect with `--trace-gc`.",
-        "`WeakMap`/`WeakSet`/`WeakRef` reference objects without keeping them alive; `FinalizationRegistry` callbacks may run late or never, so clean up resources with `try/finally`, `with`, `using`, or RAII.",
+        "Collectors treat **reachable as live**: anything reachable from **roots** (stack, registers, globals, runtime queues, listeners) survives, so reachable-but-unused data causes essentially all leaks in GC'd languages.",
+        "**Reference counting** frees at zero instantly but cannot reclaim **cycles** (the parent-child example): CPython adds a cycle collector, Swift ARC needs `weak`/`unowned`, `shared_ptr`/`Rc` need weak back-pointers.",
+        "**Tracing** algorithms: **mark-sweep** (no moving, fragments), **mark-compact** (no fragmentation, most expensive), **copying** (cost ∝ live data, needs 2× space); real collectors combine them per generation.",
+        "The **generational hypothesis** (most objects die young) justifies a small, often-copied young generation and a rarely collected old one; old-to-young pointers are tracked by a **write barrier** and remembered set.",
+        "**Concurrent** collectors shorten stop-the-world pauses using **tri-color** marking plus a write barrier so a live object is never freed. V8 (Orinoco) pairs a parallel **Scavenger** with a concurrent mostly-sweeping \"mark-compact\" old-generation collector; tune with `--max-old-space-size`, inspect with `--trace-gc`.",
+        "`WeakMap`/`WeakSet`/`WeakRef` refer to objects without keeping them alive; `FinalizationRegistry` callbacks may run late or never, so clean up resources with `try/finally`, `with`, `using` or RAII.",
         "Common JS leaks: unbounded caches, forgotten listeners, uncleared intervals, closures over big data, detached DOM nodes. Find them with the **three-snapshot** comparison and the leaked object's **retainer chain**."
       ]
     }
@@ -200,7 +492,7 @@
       "question": "During concurrent tri-color marking, the program stores a reference to a white object into a black object and deletes the only other path to it. What happens without a write barrier?",
       "type": "mcq",
       "options": [
-        "The collector detects the change at the next safepoint and rescans everything",
+        "The collector notices the change by itself and rescans everything",
         "The white object is freed even though it is still reachable",
         "The black object is turned back to white automatically",
         "Nothing; black objects are rescanned before sweeping"
