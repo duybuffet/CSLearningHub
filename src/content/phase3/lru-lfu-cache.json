@@ -4,119 +4,413 @@
   "phase": 3,
   "week": 10,
   "icon": "stack",
-  "tagline": "O(1) get and put with smart eviction — LRU via hashmap + doubly linked list, LFU adding a frequency layer.",
-  "readTime": "~16 min",
+  "tagline": "Keep the most useful items in a small, fast store, and decide in O(1) which one to throw out when it is full.",
+  "readTime": "~12 min",
   "sections": [
     {
       "type": "intro",
-      "content": "Every piece of software that cares about speed eventually runs into the same wall: the data you need most is stored somewhere slow, and fetching it every time kills performance. The solution is a **cache** — a small, fast store that keeps a subset of your data close at hand. The hard part is not building the fast store; it is deciding what to keep and what to throw away when the store is full. That decision is the **eviction policy**, and it sits at the heart of some of the most important engineering in modern systems.\n\nTwo eviction policies dominate both real-world engineering and technical interviews: **LRU (Least Recently Used)** and **LFU (Least Frequently Used)**. LRU discards the item that has gone the longest without being touched. The philosophy is **temporal locality** — if you accessed something a moment ago, you are likely to access it again soon; if you have not touched it in a while, it is probably safe to drop. LFU discards the item that has been accessed the fewest total times. The philosophy is **frequency stability** — items that are genuinely popular should stay; items that happened to be accessed recently but are rarely needed overall should go.\n\n(For contrast: the theoretically optimal policy, Belady's MIN, evicts the item whose *next* use is furthest in the future. It needs knowledge of the future, so real caches use LRU, LFU, or hybrids as practical stand-ins.)\n\nBoth sound simple as policies. The engineering challenge is implementing them at **O(1) time for every operation** — both reads and writes. A cache that takes O(n) to update is nearly useless in practice, and even O(log n) is a noticeable tax on every hit; the overhead erases the benefit of caching. Achieving genuine O(1) for LRU requires combining two data structures in a non-obvious way. LFU raises the bar further, demanding a third layer of bookkeeping."
+      "content": "Your app reads user profiles from a database that takes 20 ms per read. Most requests ask for the same few users, so you keep the last few profiles in memory. Memory is limited: say room for **3**. When a 4th profile arrives, one must go. Which one?\n\nThat choice is the **eviction policy**. This chapter teaches the two that interviews ask about most:\n\n- **LRU (Least Recently Used)**: throw out the item that has gone unused for the longest time.\n- **LFU (Least Frequently Used)**: throw out the item used the fewest times.\n\nYou follow one sequence of 9 requests through both, and build each so that every operation is **O(1)**.\n\nYou need: hash maps ([Hash Tables](/phase/phase3/hash-tables)), doubly linked lists and the sentinel node ([Arrays & Linked Lists](/phase/phase3/arrays-linked-lists)), and temporal locality ([Memory Hierarchy](/phase/phase1/memory-hierarchy))."
+    },
+    {
+      "type": "analogy",
+      "title": "Two chefs with a small counter",
+      "content": "A chef's counter holds five ingredients; everything else is in the fridge. Each time the chef uses an ingredient, it moves to the front of the counter. When the counter is full, the one at the back, untouched the longest, goes back to the fridge. That is **LRU**.\n\nA second chef keeps a tally of uses and puts back the ingredient with the fewest ticks (on a tie, the one that reached that count first). That is **LFU**."
+    },
+    {
+      "type": "explanation",
+      "title": "Cache words you need",
+      "content": "- **Cache**: a small, fast store holding copies of some data from a slow store.\n- **Capacity**: how many items fit. Our example uses **3**.\n- **Hit**: the requested key is in the cache. **Miss**: it is not, so you fetch it from the slow store.\n- **Eviction**: removing an item to make room. The **eviction policy** chooses which.\n- **MRU / LRU item**: the most / least recently used item.\n\nThe interface is two operations, as in the classic interview problem: `get(key)` returns the value, or −1 on a miss; `put(key, value)` adds or updates, evicting first if the cache is full.\n\n**Why LRU usually works:** **temporal locality**, from Memory Hierarchy: something used a moment ago is likely to be used again soon. **Why LFU:** some items are popular over a long time and should stay even after a quiet moment.\n\nThe goal is **O(1)** for both operations. A cache that spends O(n) per request wastes much of the time it was meant to save.\n\n(For comparison, the best possible policy, **Belady's MIN**, evicts the item whose next use is furthest in the future. It needs to know the future, so real caches use LRU, LFU or mixes as practical guesses.)"
     },
     {
       "type": "diagram",
       "mermaid": "flowchart TD\n  A[\"Cache request for key K\"]\n  A --> B{\"K in cache?\"}\n  B -- \"HIT\" --> C[\"Return value\\nupdate recency/freq\"]\n  B -- \"MISS\" --> D[\"Fetch from slow store\"]\n  D --> E{\"Cache full?\"}\n  E -- \"NO\" --> F[\"Insert K into cache\"]\n  E -- \"YES\" --> G[\"Run eviction policy\"]\n  G --> H[\"Remove LRU or LFU item\"]\n  H --> F",
-      "caption": "The cache request lifecycle. A hit returns immediately after updating bookkeeping metadata. A miss on a full cache triggers eviction before insertion — the eviction policy determines which item is removed."
+      "caption": "What happens on each request. A hit updates the bookkeeping and returns; a miss on a full cache evicts one item before inserting."
     },
     {
-      "type": "analogy",
-      "title": "The Whiteboard, the Sticky-Note Stack, and the Tally Sheet",
-      "content": "Picture a chef's counter with room for five ingredients; everything else is in the walk-in fridge. Each time the chef grabs an ingredient, it moves to the front. When the counter is full, the chef returns whatever has sat untouched the longest — that is **LRU**: recency decides what stays.\n\nA second chef keeps a tally sheet, ticking each use, and returns the ingredient with the fewest ticks (the older one on a tie) — that is **LFU**: frequency, with recency as tiebreaker.\n\nThe first chef needs an always-ordered line where moving an item to the front is O(1) (a **doubly linked list**) plus labels to jump straight to any item (a **hash map**); the second chef also needs the tally sheet grouped by tick count."
+      "type": "walkthrough",
+      "title": "LRU on the example, step by step",
+      "caption": "Capacity 3. The three boxes are list positions from most to least recently used; tags show which key is in each. HEAD and TAIL are sentinels that never hold data.",
+      "nodes": [
+        {
+          "id": "map",
+          "label": "Map",
+          "sub": "key → node",
+          "kind": "db",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "head",
+          "label": "HEAD",
+          "sub": "sentinel",
+          "x": 60,
+          "y": 40
+        },
+        {
+          "id": "s1",
+          "label": "1st",
+          "sub": "most recent",
+          "x": 60,
+          "y": 130
+        },
+        {
+          "id": "s2",
+          "label": "2nd",
+          "x": 200,
+          "y": 205
+        },
+        {
+          "id": "s3",
+          "label": "3rd",
+          "sub": "least recent",
+          "x": 340,
+          "y": 130
+        },
+        {
+          "id": "tail",
+          "label": "TAIL",
+          "sub": "sentinel",
+          "x": 340,
+          "y": 40
+        }
+      ],
+      "steps": [
+        {
+          "title": "Fill the cache",
+          "content": "put(1, a), put(2, b), put(3, c). Each new key goes to the front, so the order is **3, 2, 1**. The map has 3 keys: the cache is full.",
+          "show": [
+            "map",
+            "head",
+            "s1",
+            "s2",
+            "s3",
+            "tail"
+          ],
+          "edges": [
+            {
+              "from": "head",
+              "to": "s1",
+              "flow": "forward"
+            },
+            {
+              "from": "s1",
+              "to": "s2",
+              "flow": "forward"
+            },
+            {
+              "from": "s2",
+              "to": "s3",
+              "flow": "forward"
+            },
+            {
+              "from": "s3",
+              "to": "tail",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "map": "hot"
+          },
+          "tags": {
+            "map": "{1, 2, 3} full",
+            "s1": "key 3",
+            "s2": "key 2",
+            "s3": "key 1"
+          }
+        },
+        {
+          "title": "get(1): a hit",
+          "content": "The map gives us key 1's list node directly, with no searching. Key 1 is at the back: the least recently used.",
+          "show": [
+            "map",
+            "head",
+            "s1",
+            "s2",
+            "s3",
+            "tail"
+          ],
+          "edges": [
+            {
+              "from": "map",
+              "to": "s3",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "s3": "hot",
+            "s1": "dim",
+            "s2": "dim"
+          },
+          "tags": {
+            "s1": "key 3",
+            "s2": "key 2",
+            "s3": "key 1 (hit)"
+          }
+        },
+        {
+          "title": "Move key 1 to the front",
+          "content": "Unlink key 1 from its place and insert it right after HEAD. Order: **1, 3, 2**. A second get(1) finds it already at the front, so nothing moves.",
+          "show": [
+            "map",
+            "head",
+            "s1",
+            "s2",
+            "s3",
+            "tail"
+          ],
+          "edges": [
+            {
+              "from": "head",
+              "to": "s1",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "s1": "hot"
+          },
+          "tags": {
+            "s1": "key 1",
+            "s2": "key 3",
+            "s3": "key 2"
+          }
+        },
+        {
+          "title": "get(2): move to front",
+          "content": "Hit. Key 2 moves to the front. Order: **2, 1, 3**.",
+          "show": [
+            "map",
+            "head",
+            "s1",
+            "s2",
+            "s3",
+            "tail"
+          ],
+          "edges": [
+            {
+              "from": "map",
+              "to": "s3",
+              "flow": "forward"
+            },
+            {
+              "from": "head",
+              "to": "s1",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "s1": "hot"
+          },
+          "tags": {
+            "s1": "key 2",
+            "s2": "key 1",
+            "s3": "key 3"
+          }
+        },
+        {
+          "title": "get(3): move to front",
+          "content": "Hit. Key 3 moves to the front. Order: **3, 2, 1**. Key 1 is now at the back, although it is the most-used key (3 gets).",
+          "show": [
+            "map",
+            "head",
+            "s1",
+            "s2",
+            "s3",
+            "tail"
+          ],
+          "edges": [
+            {
+              "from": "map",
+              "to": "s3",
+              "flow": "forward"
+            },
+            {
+              "from": "head",
+              "to": "s1",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "s1": "hot",
+            "s3": "hot"
+          },
+          "tags": {
+            "s1": "key 3",
+            "s2": "key 2",
+            "s3": "key 1"
+          }
+        },
+        {
+          "title": "put(4, d): evict",
+          "content": "Key 4 is new and the cache is full. The LRU item is always **TAIL.prev**: key 1. Unlink it and delete it from the map.",
+          "show": [
+            "map",
+            "head",
+            "s1",
+            "s2",
+            "s3",
+            "tail"
+          ],
+          "edges": [
+            {
+              "from": "tail",
+              "to": "s3",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "s3": "hot",
+            "s1": "dim",
+            "s2": "dim"
+          },
+          "tags": {
+            "s1": "key 3",
+            "s2": "key 2",
+            "s3": "key 1 → out",
+            "map": "{2, 3}"
+          }
+        },
+        {
+          "title": "Insert key 4 at the front",
+          "content": "Key 4 goes right after HEAD and into the map. Order: **4, 3, 2**.",
+          "show": [
+            "map",
+            "head",
+            "s1",
+            "s2",
+            "s3",
+            "tail"
+          ],
+          "edges": [
+            {
+              "from": "head",
+              "to": "s1",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "s1": "hot"
+          },
+          "tags": {
+            "s1": "key 4",
+            "s2": "key 3",
+            "s3": "key 2",
+            "map": "{2, 3, 4}"
+          }
+        },
+        {
+          "title": "get(1): a miss",
+          "content": "Key 1 is not in the map, so get returns **−1**. LRU looked only at recency and threw out the key used most often. LFU will decide differently.",
+          "show": [
+            "map",
+            "head",
+            "s1",
+            "s2",
+            "s3",
+            "tail"
+          ],
+          "edges": [],
+          "state": {
+            "map": "hot",
+            "s1": "dim",
+            "s2": "dim",
+            "s3": "dim"
+          },
+          "tags": {
+            "s1": "key 4",
+            "s2": "key 3",
+            "s3": "key 2",
+            "map": "key 1? miss"
+          }
+        }
+      ]
     },
     {
       "type": "explanation",
-      "title": "Why O(1) Demands Two Data Structures for LRU",
-      "content": "The naive LRU implementation most people first imagine is an ordered list: on every access, find the item and move it to the front; on eviction, remove from the back. This works logically but fails on performance.\n\nWith a plain array or linked list, **finding** the item by key requires scanning from the front — O(n). With a hash map alone you get O(1) lookup, but the map has no concept of order; you cannot determine which item is least recently used without additional bookkeeping.\n\nThe insight is that these two requirements are complementary and neither structure can satisfy both:\n- **Hash map**: O(1) lookup by key, no ordering.\n- **Doubly linked list**: O(1) insertion at head, O(1) removal from any position (given a pointer to the node), maintains order. But O(n) lookup by key.\n\nCombining them gives the best of both worlds. The hash map stores `key → node_pointer`. The doubly linked list stores nodes in recency order (head = MRU, tail = LRU). When you access a key:\n1. Look up the node pointer in the map — O(1).\n2. Use the pointer to directly remove the node from its current list position — O(1) because you have the node itself and a doubly linked list lets you update `node.prev.next` and `node.next.prev`.\n3. Re-insert the node at the head — O(1).\n\nWhy doubly and not singly linked? With a **singly linked list**, to remove a node you need its predecessor (to update `predecessor.next`). But the node only knows its successor, not its predecessor. Finding the predecessor requires O(n) traversal. A doubly linked list stores `prev` and `next` in every node, so removing any node is two pointer reassignments — truly O(1).\n\nEviction is then trivial: the tail sentinel's `prev` is always the LRU node. Remove it, delete from the map, done — O(1)."
+      "title": "The whole LRU run in one table",
+      "content": "| # | Request | Hit / miss | Order after (MRU → LRU) | Evicted |\n|---|---|---|---|---|\n| 1 | put(1, a) | new | 1 | – |\n| 2 | put(2, b) | new | 2, 1 | – |\n| 3 | put(3, c) | new | 3, 2, 1 | – |\n| 4 | get(1) | hit → a | 1, 3, 2 | – |\n| 5 | get(1) | hit → a | 1, 3, 2 | – |\n| 6 | get(2) | hit → b | 2, 1, 3 | – |\n| 7 | get(3) | hit → c | 3, 2, 1 | – |\n| 8 | put(4, d) | new, full | 4, 3, 2 | **1** |\n| 9 | get(1) | **miss → −1** | 4, 3, 2 | – |\n\nEvery step only needed two things: find a key's node fast, and move a node to the front or remove the back one fast. The next section shows which structures give both in O(1)."
+    },
+    {
+      "type": "explanation",
+      "title": "Why LRU needs two data structures",
+      "content": "Each structure alone fails one requirement:\n\n| Structure | Find by key | Keep order and move an item |\n|---|---|---|\n| Hash map | O(1) | no order at all |\n| Linked list | O(n) scan | O(1) move, given the node |\n\nSo combine them. The **map** stores `key → list node`. The **doubly linked list** keeps nodes in recency order: front = MRU, back = LRU. A hit is:\n\n1. Map lookup gives the node: O(1).\n2. Unlink the node: `node.prev.next = node.next; node.next.prev = node.prev`: O(1).\n3. Insert it after HEAD: four pointer writes, O(1).\n\n**Why doubly linked?** To unlink a node you must update the node *before* it. In a singly linked list a node knows only its successor, so finding the predecessor is an O(n) walk. A doubly linked node stores `prev` too.\n\n**Why sentinels?** As in Arrays & Linked Lists, a **sentinel** is a permanent dummy node holding no data. With a dummy HEAD and a dummy TAIL, every real node always has a non-null `prev` and `next`, so insert and remove need no special cases for an empty list or the last node. And eviction is just \"remove **TAIL.prev**\"."
     },
     {
       "type": "diagram",
       "mermaid": "flowchart LR\n  H[\"HashMap\\nkey -> node ptr\"]\n  H -.->|\"O(1) lookup\"| N2[\"node B\"]\n  DH[\"dummy HEAD\\n(MRU sentinel)\"]\n  DH --> NA[\"node A\\n(most recent)\"]\n  NA --> N2\n  N2 --> N3[\"node C\"]\n  N3 --> DT[\"dummy TAIL\\n(LRU sentinel)\"]\n  DT -.->|\"tail.prev = LRU\"| N3",
-      "caption": "LRU internals: the HashMap gives direct O(1) access to any node by key. The doubly linked list maintains recency order. Dummy head and tail sentinels mean every real node always has non-null prev and next pointers — no edge-case code needed."
-    },
-    {
-      "type": "explanation",
-      "title": "The Sentinel Node Pattern — Eliminating Edge Cases",
-      "content": "A subtle but important implementation detail: every production LRU cache uses **dummy sentinel nodes** at the head and tail of the doubly linked list. Why does this matter so much?\n\nConsider what happens without sentinels when inserting the very first node into an empty list. You would need to handle the case where `head` is null — set `head = newNode`, `tail = newNode`, `newNode.prev = null`, `newNode.next = null`. When removing the last node, you set `head = null`, `tail = null`. These special cases pollute every insert and remove function with null-checks.\n\nWith sentinel nodes, `head` and `tail` are permanent dummy nodes that never hold real data. They are created in the constructor and live forever. The real nodes live between them. Inserting at the front means: `newNode.next = head.next; newNode.prev = head; head.next.prev = newNode; head.next = newNode;` — four pointer assignments, no null checks, identical code whether the cache has 0 or 1000 real nodes. Removing any real node is always: `node.prev.next = node.next; node.next.prev = node.prev;` — two assignments, guaranteed non-null because sentinels are always there.\n\nThis pattern generalises: **sentinel nodes are a standard technique** in doubly linked list implementations to simplify boundary logic. You will see it in language standard libraries (C++ `std::list`, Java `LinkedList`) and in every clean LRU cache implementation in interview settings."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "stateDiagram-v2\n  [*] --> Empty\n  Empty --> HasItems: put(key,val)<br/>cap not reached\n  HasItems --> HasItems: get(key) hit<br/>move node to HEAD\n  HasItems --> HasItems: get(key) miss<br/>return -1\n  HasItems --> Full: size reaches capacity\n  Full --> Full: get(key) hit<br/>move node to HEAD\n  Full --> Full: put(new key)<br/>evict TAIL.prev<br/>insert at HEAD",
-      "caption": "LRU cache state transitions. The key invariant: after every get or put, the accessed node is always at the HEAD. The TAIL.prev is always the eviction candidate."
+      "caption": "The map jumps straight to any node; the list keeps recency order between the dummy HEAD and TAIL. TAIL.prev is always the LRU item."
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Example",
-      "code": "// ── LRU Cache: O(1) get and put ────────────────────────────────\nclass LRUCache {\n  #cap;\n  #map;   // key -> DLL node\n  #head;  // dummy MRU sentinel\n  #tail;  // dummy LRU sentinel\n\n  constructor(capacity) {\n    this.#cap  = capacity;\n    this.#map  = new Map();\n    // Sentinel nodes — never hold real data\n    this.#head = { key: null, val: null, prev: null, next: null };\n    this.#tail = { key: null, val: null, prev: null, next: null };\n    this.#head.next = this.#tail;   // empty list: head <-> tail\n    this.#tail.prev = this.#head;\n  }\n\n  // Remove a node from its current position — O(1)\n  // Works for any node because prev and next are always non-null\n  #remove(node) {\n    node.prev.next = node.next;\n    node.next.prev = node.prev;\n  }\n\n  // Insert a node immediately after head (= MRU position) — O(1)\n  #insertFront(node) {\n    node.next            = this.#head.next;\n    node.prev            = this.#head;\n    this.#head.next.prev = node;\n    this.#head.next      = node;\n  }\n\n  // O(1): one hash-map lookup (expected O(1)) + a few pointer writes\n  get(key) {\n    if (!this.#map.has(key)) return -1;     // cache miss\n    const node = this.#map.get(key);        // O(1) map lookup\n    this.#remove(node);                     // splice out\n    this.#insertFront(node);                // re-insert as MRU\n    return node.val;\n  }\n\n  // O(1): constant number of map operations and pointer writes\n  put(key, val) {\n    if (this.#cap <= 0) return;             // capacity 0: never store anything\n    if (this.#map.has(key)) {\n      // Update existing key: refresh value and move to MRU\n      const node = this.#map.get(key);\n      node.val   = val;\n      this.#remove(node);\n      this.#insertFront(node);\n    } else {\n      if (this.#map.size === this.#cap) {\n        // Evict LRU: always this.#tail.prev\n        const lru = this.#tail.prev;\n        this.#remove(lru);\n        this.#map.delete(lru.key);\n      }\n      const node = { key, val, prev: null, next: null };\n      this.#insertFront(node);\n      this.#map.set(key, node);\n    }\n  }\n}\n\n// ── Walkthrough with capacity 3 ────────────────────────────────\nconst lru = new LRUCache(3);\nlru.put(1, 'a');  // list: [1]        map: {1}\nlru.put(2, 'b');  // list: [2,1]      map: {1,2}\nlru.put(3, 'c');  // list: [3,2,1]    map: {1,2,3}  — FULL\n\nconsole.log(lru.get(1));  // 'a'  list: [1,3,2]   — 1 becomes MRU\n\nlru.put(4, 'd');           // evict LRU=2  list: [4,1,3]  map: {1,3,4}\nconsole.log(lru.get(2));  // -1   — 2 was evicted\nconsole.log(lru.get(3));  // 'c'  list: [3,4,1]   — 3 becomes MRU\nconsole.log(lru.get(4));  // 'd'  list: [4,3,1]",
-      "explanation": "Every get and put is exactly: one or two Map operations (expected O(1) — `Map` is a hash table), plus at most two calls to #remove and #insertFront (each O(1) — four pointer reassignments total). The eviction on a full cache is O(1) because this.#tail.prev is always the LRU node. The `#cap <= 0` guard matters: without it, a zero-capacity cache would try to \"evict\" the head sentinel and crash. The Map stores the actual node object reference, not a copy, so pointer manipulation from the list side is immediately visible through the Map."
+      "label": "LRU cache: map + doubly linked list",
+      "code": "// ── LRU Cache: O(1) get and put ────────────────────────────────\nclass LRUCache {\n  #cap;\n  #map;   // key -> DLL node\n  #head;  // dummy MRU sentinel\n  #tail;  // dummy LRU sentinel\n\n  constructor(capacity) {\n    this.#cap  = capacity;\n    this.#map  = new Map();\n    // Sentinel nodes — never hold real data\n    this.#head = { key: null, val: null, prev: null, next: null };\n    this.#tail = { key: null, val: null, prev: null, next: null };\n    this.#head.next = this.#tail;   // empty list: head <-> tail\n    this.#tail.prev = this.#head;\n  }\n\n  // Remove a node from its current position — O(1)\n  // Works for any node because prev and next are always non-null\n  #remove(node) {\n    node.prev.next = node.next;\n    node.next.prev = node.prev;\n  }\n\n  // Insert a node immediately after head (= MRU position) — O(1)\n  #insertFront(node) {\n    node.next            = this.#head.next;\n    node.prev            = this.#head;\n    this.#head.next.prev = node;\n    this.#head.next      = node;\n  }\n\n  // O(1): one hash-map lookup (expected O(1)) + a few pointer writes\n  get(key) {\n    if (!this.#map.has(key)) return -1;     // cache miss\n    const node = this.#map.get(key);        // O(1) map lookup\n    this.#remove(node);                     // splice out\n    this.#insertFront(node);                // re-insert as MRU\n    return node.val;\n  }\n\n  // O(1): constant number of map operations and pointer writes\n  put(key, val) {\n    if (this.#cap <= 0) return;             // capacity 0: never store anything\n    if (this.#map.has(key)) {\n      // Update existing key: refresh value and move to MRU\n      const node = this.#map.get(key);\n      node.val   = val;\n      this.#remove(node);\n      this.#insertFront(node);\n    } else {\n      if (this.#map.size === this.#cap) {\n        // Evict LRU: always this.#tail.prev\n        const lru = this.#tail.prev;\n        this.#remove(lru);\n        this.#map.delete(lru.key);\n      }\n      const node = { key, val, prev: null, next: null };\n      this.#insertFront(node);\n      this.#map.set(key, node);\n    }\n  }\n}\n\n// The chapter's sequence, capacity 3. List order: MRU first.\nconst lru = new LRUCache(3);\nlru.put(1, 'a');           // [1]\nlru.put(2, 'b');           // [2,1]\nlru.put(3, 'c');           // [3,2,1]  FULL\nconsole.log(lru.get(1));   // 'a'  [1,3,2]\nconsole.log(lru.get(1));   // 'a'  [1,3,2]  already MRU\nconsole.log(lru.get(2));   // 'b'  [2,1,3]\nconsole.log(lru.get(3));   // 'c'  [3,2,1]  key 1 is now the LRU\nlru.put(4, 'd');           // evicts key 1  [4,3,2]\nconsole.log(lru.get(1));   // -1   key 1 was used 3 times, but not recently",
+      "explanation": "This runs the 9-request example. Output:\n\n```text\na\na\nb\nc\n-1\n```\n\nEvery operation is a constant number of map operations and pointer writes. The `#cap <= 0` guard matters: with capacity 0, `tail.prev` is the HEAD sentinel, and \"evicting\" it would break the list. The map stores the node object itself, so a pointer change made through the list is visible through the map."
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Example",
+      "label": "Shortcut: LRU with only a JavaScript Map",
       "code": "// ── Minimal LRU using only a JavaScript Map ────────────────────\n// Map iterates in insertion order, so the FIRST key is the least recently used.\nclass MapLRU {\n  #cap; #map = new Map();\n  constructor(capacity) { this.#cap = capacity; }\n\n  get(key) {\n    if (!this.#map.has(key)) return -1;\n    const val = this.#map.get(key);\n    this.#map.delete(key);        // re-insert to move key to the \"newest\" end\n    this.#map.set(key, val);\n    return val;\n  }\n\n  put(key, val) {\n    if (this.#cap <= 0) return;\n    this.#map.delete(key);        // no-op if absent; refreshes position if present\n    this.#map.set(key, val);\n    if (this.#map.size > this.#cap) {\n      const oldest = this.#map.keys().next().value;  // LRU key\n      this.#map.delete(oldest);\n    }\n  }\n}\n\nconst c2 = new MapLRU(2);\nc2.put(1, 1); c2.put(2, 2);\nc2.put(1, 10);              // update refreshes key 1\nc2.put(3, 3);               // evicts key 2, not key 1\nconsole.log(c2.get(2), c2.get(1), c2.get(3)); // -1 10 3",
-      "explanation": "This version is short and fast in practice because V8's `Map` is itself an insertion-ordered hash table (a hash index over an entries array). It is a perfectly good production choice in JavaScript; in interviews, present it as a shortcut and be ready to explain — or write — the hash map + doubly linked list version above, which is what the Map is effectively doing for you."
+      "explanation": "A JavaScript `Map` remembers insertion order, so the **first** key is the least recently used. Delete and re-insert a key to make it the newest. Output: `-1 10 3`. Here the update `put(1, 10)` refreshed key 1, so `put(3, 3)` evicted key 2.\n\nThis is fine in production JavaScript. In an interview, present it as a shortcut and be ready to write the map + list version, which is what `Map` does for you inside."
     },
     {
       "type": "explanation",
-      "title": "Tracing Through get and put Step by Step",
-      "content": "Let us trace through a concrete sequence to make the pointer mechanics completely explicit. Suppose capacity = 2 and we run `put(1, 'X')`, `put(2, 'Y')`, `get(1)`, `put(3, 'Z')`.\n\n**After put(1, 'X')**: Map: `{1 -> nodeA}`. List: `HEAD <-> nodeA <-> TAIL`. nodeA.val = 'X'.\n\n**After put(2, 'Y')**: Map: `{1 -> nodeA, 2 -> nodeB}`. List: `HEAD <-> nodeB <-> nodeA <-> TAIL`. nodeB inserted at front, nodeA moves back. nodeB is MRU, nodeA is LRU.\n\n**get(1)**: Map lookup gives nodeA directly. `#remove(nodeA)` — sets `nodeB.next = TAIL` and `TAIL.prev = nodeB`. Then `#insertFront(nodeA)` — sets `nodeA.next = nodeB`, `nodeA.prev = HEAD`, `HEAD.next = nodeA`, `nodeB.prev = nodeA`. List: `HEAD <-> nodeA <-> nodeB <-> TAIL`. nodeA is now MRU. Returns 'X'.\n\n**put(3, 'Z')**: Cache is full (size = 2). LRU = `this.#tail.prev` = nodeB (key=2). `#remove(nodeB)` — splices nodeB out. `this.#map.delete(2)` — removes key 2 from map. Create nodeC, `#insertFront(nodeC)`. List: `HEAD <-> nodeC <-> nodeA <-> TAIL`. Map: `{1 -> nodeA, 3 -> nodeC}`.\n\nNotice: get(2) now returns -1 because key 2 was evicted. The node for key 1 (nodeA) survived because it was accessed in the get(1) step, making key 2 the LRU candidate.\n\nThis trace reveals the critical invariant: **the order in the doubly linked list always matches the access timeline**. MRU at head, LRU at tail, and every operation maintains this invariant in O(1) time."
-    },
-    {
-      "type": "explanation",
-      "title": "LFU: Adding the Frequency Dimension",
-      "content": "LRU is elegant but has one weakness: it is myopic about history. If a hot item was not accessed in the last 60 seconds but is accessed thousands of times per hour, LRU might evict it during a cold gap. **LFU** solves this by tracking the **total access count** of every item over its lifetime in the cache.\n\nThe naive LFU implementation is straightforward: keep a `(key, frequency)` pair and a min-heap. On access, increment the frequency and sift up in the heap; on eviction, pop the heap minimum. This gives O(log n) per operation — faster than O(n) linear scan but still not O(1).\n\nAchieving O(1) LFU requires a cleverer structure. The key insight is: instead of sorting items by frequency, **group items by frequency**. Maintain a bucket for each frequency value, containing all items at that frequency. To find the eviction candidate, look up the minimum-frequency bucket. Within a bucket, apply LRU ordering (insertion order) for tie-breaking.\n\nThe O(1) LFU uses three components:\n1. **`keyMap: Map<key, {value, freq}>`** — O(1) lookup of any key's value and current frequency.\n2. **`freqMap: Map<freq, Set<key>>`** — groups keys by their current frequency. `Set` in JavaScript maintains insertion order, giving LRU within each bucket.\n3. **`minFreq: number`** — tracks the lowest frequency bucket. Used to find the eviction target without scanning all buckets.\n\nThe `minFreq` variable is the most subtle part. It can only be updated in two ways: (a) when a get or put-update increments a key's frequency and the old frequency bucket becomes empty, `minFreq` might need to increase by 1; (b) when a new key is inserted, `minFreq` is always reset to 1 because new keys always start with frequency 1, which is always the minimum.\n\nCritically: incrementing `minFreq` is valid after an access only because the item that was at `minFreq` just moved to `minFreq + 1`. If the old bucket is now empty, the new minimum is `minFreq + 1`. If the old bucket still has other items, `minFreq` does not change. This logic is captured in the `#incrFreq` helper."
+      "title": "LFU: count the uses",
+      "content": "LFU keeps a **frequency** (use count) per key and evicts the key with the lowest count. On a tie, it evicts the key that reached that count first, which is LRU order inside the group.\n\nRun the **same 9 requests**. Each put of a new key starts at count 1; each get, or put on an existing key, adds 1:\n\n| # | Request | Counts after | Lowest count (minFreq) | Evicted |\n|---|---|---|---|---|\n| 1–3 | put 1, 2, 3 | 1:1, 2:1, 3:1 | 1 | – |\n| 4 | get(1) | 1:**2**, 2:1, 3:1 | 1 | – |\n| 5 | get(1) | 1:**3**, 2:1, 3:1 | 1 | – |\n| 6 | get(2) | 1:3, 2:**2**, 3:1 | 1 | – |\n| 7 | get(3) | 1:3, 2:2, 3:**2** | **2** | – |\n| 8 | put(4, d) | 1:3, 3:2, 4:1 | 1 | **2** |\n| 9 | get(1) | 1:**4**, 3:2, 4:1 | 1 | – (hit → a) |\n\nAt step 8, keys 2 and 3 tie at count 2. Key 2 reached 2 first (step 6), so it goes. Key 1, the popular one, **stays**, and step 9 is a hit. Under LRU the same step was a miss.\n\n**Doing it in O(1).** A min-heap ordered by count would give O(log n). Instead, **group** keys by count:\n\n1. `keyMap: key → {value, freq}`: find any key's value and count.\n2. `freqMap: freq → Set of keys`: all keys with that count. A JavaScript `Set` keeps insertion order, so its first key is the oldest in the group.\n3. `minFreq`: the lowest count present, so eviction knows which group to look in without scanning.\n\n**The minFreq rules** (the subtle part):\n\n- On a hit, the key moves from group f to group f + 1. If group f is now empty **and** f was minFreq, minFreq becomes f + 1. That is step 7: group 1 emptied, minFreq became 2.\n- On inserting a new key, minFreq becomes **1**, because a new key has count 1, the smallest possible. That is step 8."
     },
     {
       "type": "diagram",
-      "mermaid": "flowchart TD\n  KM[\"keyMap\\nkey -> value, freq\"]\n  FM[\"freqMap\\nfreq -> Set of keys\"]\n  MF[\"minFreq = 1\"]\n  FM --> F1[\"freq=1: Set{C, D}\"]\n  FM --> F2[\"freq=2: Set{A}\"]\n  FM --> F3[\"freq=5: Set{B}\"]\n  MF -.->|\"evict from here\"| F1\n  KM -.->|\"lookup\"| FM",
-      "caption": "LFU internal state example. keyMap gives O(1) access to any key's frequency. freqMap groups keys by frequency; insertion-ordered Sets give LRU tiebreaking within each bucket. minFreq=1 means the next eviction targets Set{C,D}, removing C (oldest insertion)."
+      "mermaid": "flowchart TD\n  KM[\"keyMap\\nkey -> value, freq\"]\n  FM[\"freqMap\\nfreq -> Set of keys\"]\n  MF[\"minFreq = 2\"]\n  FM --> F2[\"freq=2: Set{2, 3}\"]\n  FM --> F3[\"freq=3: Set{1}\"]\n  MF -.->|\"evict from here\"| F2\n  KM -.->|\"lookup\"| FM",
+      "caption": "The LFU state just before step 8. minFreq = 2 points at the group {2, 3}; its oldest key, 2, is the one evicted."
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Example",
-      "code": "// ── LFU Cache: O(1) get and put ────────────────────────────────\nclass LFUCache {\n  #cap;\n  #minFreq;\n  #keyMap;   // key -> { value, freq }\n  #freqMap;  // freq -> Set<key>  (insertion-order = LRU within bucket)\n\n  constructor(capacity) {\n    this.#cap     = capacity;\n    this.#minFreq = 0;\n    this.#keyMap  = new Map();\n    this.#freqMap = new Map();\n  }\n\n  // Move key from its current freq bucket to freq+1 bucket — O(1)\n  #incrFreq(key) {\n    const entry = this.#keyMap.get(key);\n    const oldF  = entry.freq;\n\n    // Remove from old bucket\n    const oldBucket = this.#freqMap.get(oldF);\n    oldBucket.delete(key);\n    if (oldBucket.size === 0) {\n      this.#freqMap.delete(oldF);\n      // If we just emptied the min-freq bucket, min goes up by 1\n      // (Only valid here because the trigger was an access, not a new insert)\n      if (this.#minFreq === oldF) this.#minFreq++;\n    }\n\n    // Add to new bucket\n    entry.freq++;\n    const newF = entry.freq;\n    if (!this.#freqMap.has(newF)) this.#freqMap.set(newF, new Set());\n    this.#freqMap.get(newF).add(key);\n  }\n\n  // O(1): constant number of Map/Set operations (expected O(1) each)\n  get(key) {\n    if (!this.#keyMap.has(key)) return -1;\n    this.#incrFreq(key);\n    return this.#keyMap.get(key).value;\n  }\n\n  // O(1): constant number of Map/Set operations\n  put(key, value) {\n    if (this.#cap <= 0) return;\n\n    if (this.#keyMap.has(key)) {\n      // Update existing — increment frequency\n      this.#keyMap.get(key).value = value;\n      this.#incrFreq(key);\n      return;\n    }\n\n    // New key — may need to evict\n    if (this.#keyMap.size >= this.#cap) {\n      // Evict LRU key from the min-freq bucket\n      const minBucket = this.#freqMap.get(this.#minFreq);\n      // Set.values().next().value = oldest insertion (LRU) — O(1)\n      const evictKey  = minBucket.values().next().value;\n      minBucket.delete(evictKey);\n      if (minBucket.size === 0) this.#freqMap.delete(this.#minFreq);\n      this.#keyMap.delete(evictKey);\n    }\n\n    // Insert new key with frequency 1\n    this.#keyMap.set(key, { value, freq: 1 });\n    if (!this.#freqMap.has(1)) this.#freqMap.set(1, new Set());\n    this.#freqMap.get(1).add(key);\n    this.#minFreq = 1;  // new key always has the minimum frequency\n  }\n}\n\n// ── Walkthrough: capacity 3 ────────────────────────────────────\nconst lfu = new LFUCache(3);\nlfu.put(1, 'a');  // freq[1]=1  minFreq=1\nlfu.put(2, 'b');  // freq[2]=1  minFreq=1\nlfu.put(3, 'c');  // freq[3]=1  minFreq=1  FULL\n\nlfu.get(1);       // freq[1]=2  minFreq=1  (key 2 or 3 is LFU)\nlfu.get(1);       // freq[1]=3  minFreq=1  (key 2 or 3 is LFU)\nlfu.get(2);       // freq[2]=2  minFreq=1  (key 3 is LFU with freq=1)\n\nlfu.put(4, 'd');  // evict LFU=key3 (freq=1, oldest in bucket)\n                  // insert key4 with freq=1, minFreq=1\nconsole.log(lfu.get(3));  // -1  (evicted)\nconsole.log(lfu.get(4));  // 'd' freq[4]=2",
-      "explanation": "The Set in JavaScript maintains insertion order by specification, and Set.values().next().value retrieves the first-inserted (oldest) element in O(1). This gives each frequency bucket implicit LRU ordering for free. The minFreq variable is reset to 1 on every new-key insertion because new keys always start at frequency 1, which is always the global minimum at that moment."
+      "label": "LFU cache: key map + frequency groups + minFreq",
+      "code": "// ── LFU Cache: O(1) get and put ────────────────────────────────\nclass LFUCache {\n  #cap;\n  #minFreq;\n  #keyMap;   // key -> { value, freq }\n  #freqMap;  // freq -> Set<key>  (insertion-order = LRU within bucket)\n\n  constructor(capacity) {\n    this.#cap     = capacity;\n    this.#minFreq = 0;\n    this.#keyMap  = new Map();\n    this.#freqMap = new Map();\n  }\n\n  // Move key from its current freq bucket to freq+1 bucket — O(1)\n  #incrFreq(key) {\n    const entry = this.#keyMap.get(key);\n    const oldF  = entry.freq;\n\n    // Remove from old bucket\n    const oldBucket = this.#freqMap.get(oldF);\n    oldBucket.delete(key);\n    if (oldBucket.size === 0) {\n      this.#freqMap.delete(oldF);\n      // If we just emptied the min-freq bucket, min goes up by 1\n      // (Only valid here because the trigger was an access, not a new insert)\n      if (this.#minFreq === oldF) this.#minFreq++;\n    }\n\n    // Add to new bucket\n    entry.freq++;\n    const newF = entry.freq;\n    if (!this.#freqMap.has(newF)) this.#freqMap.set(newF, new Set());\n    this.#freqMap.get(newF).add(key);\n  }\n\n  // O(1): constant number of Map/Set operations (expected O(1) each)\n  get(key) {\n    if (!this.#keyMap.has(key)) return -1;\n    this.#incrFreq(key);\n    return this.#keyMap.get(key).value;\n  }\n\n  // O(1): constant number of Map/Set operations\n  put(key, value) {\n    if (this.#cap <= 0) return;\n\n    if (this.#keyMap.has(key)) {\n      // Update existing — increment frequency\n      this.#keyMap.get(key).value = value;\n      this.#incrFreq(key);\n      return;\n    }\n\n    // New key — may need to evict\n    if (this.#keyMap.size >= this.#cap) {\n      // Evict LRU key from the min-freq bucket\n      const minBucket = this.#freqMap.get(this.#minFreq);\n      // Set.values().next().value = oldest insertion (LRU) — O(1)\n      const evictKey  = minBucket.values().next().value;\n      minBucket.delete(evictKey);\n      if (minBucket.size === 0) this.#freqMap.delete(this.#minFreq);\n      this.#keyMap.delete(evictKey);\n    }\n\n    // Insert new key with frequency 1\n    this.#keyMap.set(key, { value, freq: 1 });\n    if (!this.#freqMap.has(1)) this.#freqMap.set(1, new Set());\n    this.#freqMap.get(1).add(key);\n    this.#minFreq = 1;  // new key always has the minimum frequency\n  }\n}\n\n// The same sequence as the LRU example, capacity 3\nconst lfu = new LFUCache(3);\nlfu.put(1, 'a');           // freq 1:1 2:- 3:-   minFreq 1\nlfu.put(2, 'b');           // freq 1:1 2:1       minFreq 1\nlfu.put(3, 'c');           // freq 1:1 2:1 3:1   minFreq 1  FULL\nconsole.log(lfu.get(1));   // 'a'  freq 1:2           minFreq 1\nconsole.log(lfu.get(1));   // 'a'  freq 1:3           minFreq 1\nconsole.log(lfu.get(2));   // 'b'  freq 2:2           minFreq 1 (key 3 still at 1)\nconsole.log(lfu.get(3));   // 'c'  freq 3:2           bucket 1 empty -> minFreq 2\nlfu.put(4, 'd');           // bucket 2 = {2, 3}: evict 2 (oldest there); 4 enters at freq 1\nconsole.log(lfu.get(1));   // 'a'  key 1 survived: it has the highest count\nconsole.log(lfu.get(2));   // -1   key 2 was evicted",
+      "explanation": "Same 9 requests (plus a check that key 2 is gone). Output:\n\n```text\na\na\nb\nc\na\n-1\n```\n\n`minBucket.values().next().value` returns the oldest key in the lowest group in O(1). `#incrFreq` raises minFreq only when the emptied group was the lowest; `put` of a new key resets it to 1."
     },
     {
       "type": "explanation",
-      "title": "Comparing LRU and LFU: When Each Policy Wins",
-      "content": "Understanding when to use each policy is as important as knowing how to implement them. The right choice depends entirely on the **access pattern** of your workload.\n\n**LRU wins for temporal locality workloads.** Web page caches, CPU instruction caches, OS page replacement, and database buffer pools all exhibit temporal locality: recently accessed data is statistically much more likely to be accessed again soon. LRU (or an approximation of it) is a strong, simple policy for these workloads, which is why it is the most common choice: Memcached uses a segmented LRU, and Redis offers approximated LRU (`allkeys-lru`) as its most commonly configured eviction policy — though Redis's *default* `maxmemory-policy` is `noeviction`.\n\n**LFU wins for stable hot-spot workloads.** Think of a streaming platform where a handful of popular songs are played thousands of times per day. LFU keeps them in cache indefinitely, regardless of momentary cold gaps. A hot song that was not played in the last 10 minutes would survive LFU but might be evicted by LRU.\n\n**Sequential scans hurt LRU, not LFU.** If a process scans a large table or file — touching each item exactly once — every scanned item becomes the *most recently used* entry under LRU and pushes genuinely hot items toward the tail until they are evicted. A scan larger than the cache can flush it completely. This is **cache pollution** (or *sequential flooding*). LFU resists it naturally: scanned items enter at frequency 1 and mostly evict *each other* from the minimum-frequency bucket, while hot items with high counts survive. Production LRU systems bolt on scan resistance instead — InnoDB's midpoint insertion, 2Q, ARC, and Linux's active/inactive lists (see below).\n\n**LFU has worse cold-start behaviour.** A new, popular key starts at frequency 1. In a cache full of keys with high frequencies, the new popular key will be evicted immediately even if it would become the hottest item in the dataset. LRU treats a new key as the most recently used, giving it time to prove its value.\n\n**LFU suffers from frequency staleness.** A key accessed heavily two hours ago but not since has a high frequency count. If the workload shifts and that key is no longer needed, LFU will keep it in cache far longer than LRU would. Variants that decay or periodically halve the counters (LFU with aging; Redis's LFU, which uses a logarithmic counter that decays over time; TinyLFU) address this.\n\n**Practical recommendation**: default to LRU (or your platform's LRU approximation) for most web and application caching. Reach for LFU-style or hybrid policies when you have evidence of a stable hot set, scan-heavy traffic, or one-hit-wonder keys polluting the cache — modern libraries such as Java's Caffeine (W-TinyLFU) do this for you."
+      "title": "LRU or LFU: which wins when",
+      "content": "The right choice depends on the **access pattern**:\n\n- **Recency-driven traffic** (web pages, sessions, most app data): **LRU**. It is simple and adapts at once, which is why it is the common default.\n- **A stable hot set** (a few songs played all day): **LFU**. A popular item survives a quiet minute, as key 1 did in our example.\n- **Large one-time scans** (reading a big table once): **LRU suffers**. Each scanned item becomes the MRU and pushes hot items out; a scan bigger than the cache flushes everything. This is **cache pollution**. Under LFU, scanned items sit at count 1 and mostly evict each other.\n- **Shifting popularity** (yesterday's hot keys go cold): **plain LFU suffers**. Old keys keep their high counts and occupy the cache, while new hot keys start at 1 and are evicted first. LRU adapts immediately.\n\nTwo more LFU weaknesses: **cold start** (a new key that will become popular starts at 1 and may be evicted before it can prove itself) and **stale counts** (fixed by *aging*: halving or decaying counts over time).\n\n**Rule of thumb:** default to LRU or your platform's LRU approximation. Reach for LFU or a hybrid when you see a stable hot set, heavy scans, or **one-hit wonders** (keys requested once and never again) filling the cache."
     },
     {
       "type": "diagram",
       "mermaid": "flowchart TD\n  WL[\"Workload Type\"]\n  WL --> TL[\"Temporal Locality\\nrecent = likely reused\"]\n  WL --> HS[\"Stable Hot Spots\\nsome keys always popular\"]\n  WL --> SS[\"Large Sequential Scans\\neach key accessed once\"]\n  WL --> SH[\"Shifting Popularity\\nyesterday's hot keys go cold\"]\n  TL --> LRU1[\"LRU wins\"]\n  HS --> LFU1[\"LFU wins\"]\n  SS --> SR[\"LRU gets flushed\\nLFU or scan-resistant LRU wins\"]\n  SH --> LRU2[\"LRU wins\\nplain LFU keeps stale counts\"]",
-      "caption": "Policy selection by workload type. LRU is the safe default for recency-driven traffic; LFU protects a stable hot set and resists scans, but plain LFU adapts slowly when popularity shifts. Hybrids (ARC, 2Q, W-TinyLFU) aim to get both."
+      "caption": "Choosing by workload. LRU is the safe default; LFU protects a stable hot set and resists scans, but plain LFU adapts slowly when popularity shifts. Hybrids (ARC, 2Q, W-TinyLFU) aim to get both."
     },
     {
       "type": "explanation",
-      "title": "Real-World Systems Using These Policies",
-      "content": "Cache eviction policies are not academic — they are configured choices in production systems you will encounter as an engineer.\n\n**Redis** picks its policy via `maxmemory-policy` — `noeviction` (the default: writes fail when memory is full), LRU or LFU over all keys or only keys with a TTL (`allkeys-lru`, `volatile-lfu`, …), random, or `volatile-ttl`; the full list and how to choose: [Caching (Redis) & Search Engines](/phase/phase7/caching-and-search-stores). Redis implements LRU and LFU approximately — sampling `maxmemory-samples` keys (default 5) and evicting the best candidate among them — because maintaining a true global ordering would cost memory and time on every access. Its LFU uses a tiny 8-bit logarithmic (Morris-style) counter that decays over time.\n\n**Hardware and the OS** approximate LRU too, because exact ordering on every access is too expensive: CPU caches use Pseudo-LRU (PLRU, a tree of bits per small set) and, in recent last-level caches, scan-resistant RRIP variants ([Memory Hierarchy](/phase/phase1/memory-hierarchy)); OS page replacement uses Clock (Second Chance) driven by \"accessed\" bits, and Linux keeps active/inactive lists (2Q-like) or, since 6.1, Multi-Gen LRU ([Virtual Memory & Paging](/phase/phase5/virtual-memory)).\n\n**Database buffer pools** need scan resistance most of all. MySQL InnoDB splits its LRU list into young and old sublists and inserts newly read pages at the midpoint (by default 3/8 from the tail — the head of the old sublist), promoting them only if they are accessed again, so a large sequential scan does not displace frequently accessed pages. PostgreSQL uses a **clock-sweep** algorithm with per-buffer usage counts, plus small \"ring buffers\" for big sequential scans and VACUUM so they cannot flush shared buffers.\n\n**Modern caching libraries** combine both signals. Java's Caffeine uses **W-TinyLFU**: a small LRU \"window\" admits new items, and a compact frequency sketch (count-min with periodic halving) decides whether a newcomer is popular enough to displace the main cache's victim. **ARC** (IBM, 2003) balances a recency list against a frequency list adaptively. CDN and proxy caches add admission policies for the same reason — to keep one-hit wonders from evicting popular objects."
-    },
-    {
-      "type": "explanation",
-      "title": "Edge Cases, Common Mistakes, and Interview Traps",
-      "content": "These cache implementations have several sharp edges that trip up candidates and engineers alike.\n\n**Capacity = 0**: The LFU `put` method must guard against `this.#cap <= 0`. Without this guard, size checks compare 0 >= 0 and attempt to evict from an empty cache — a null pointer crash. The LRU implementation needs the same guard — without it, a zero-capacity LRU would try to evict `tail.prev`, which is the head sentinel (some interviewers ask this explicitly).\n\n**Updating an existing key**: Both LRU and LFU have a `put` path for existing keys. For LRU, updating an existing key must also move the node to the MRU position — not just update the value. For LFU, updating must increment the frequency. Forgetting this makes the cache logically incorrect: the old metadata would suggest the item was not recently used/accessed. Test case (capacity 2): `put(1, 1), put(2, 2), put(1, 10), put(3, 3)` — the correct cache evicts key 2, because the update made key 1 most recently used; a buggy one evicts key 1.\n\n**minFreq and the increment-on-empty rule (LFU)**: The `minFreq++` in `#incrFreq` is only valid when an existing key's frequency is being incremented, not when a new key is being inserted. New insertions always reset `minFreq = 1`. If you increment `minFreq` unconditionally during new insertions, you break the eviction pointer.\n\n**Thread safety**: Neither implementation above is thread-safe. In production, caches must be protected by locks or built on concurrent designs — e.g. Caffeine buffers reads and applies LRU reordering in batches so readers do not all contend on one list. Redis sidesteps the problem by executing commands on a single main thread; Memcached is multi-threaded and uses fine-grained locks per LRU list.\n\n**The JavaScript Map shortcut**: JavaScript's `Map` maintains insertion order. You can implement a minimal LRU using only a `Map`: delete-and-re-insert on access to refresh order, evict via `map.keys().next().value` (oldest). This is acceptable in interviews but the doubly-linked-list solution demonstrates deeper systems understanding."
-    },
-    {
-      "type": "callout",
-      "variant": "info",
-      "content": "**Why recency works:** Peter Denning's **working set** model — programs touch a relatively small, slowly changing subset of pages at any time. Exact LRU is too expensive on every memory access, so real systems approximate it with hardware reference bits (the **Clock** algorithm). Hybrids such as LRU-K, 2Q, ARC and TinyLFU exist because recency alone is fooled by scans and one-time accesses."
+      "title": "Edge cases and interview traps",
+      "content": "- **Capacity 0.** Guard `put` with `if (cap <= 0) return`. Without it, LRU evicts `tail.prev`, which is the HEAD sentinel, and LFU tries to evict from an empty group.\n- **put on an existing key.** LRU must also move the node to the front; LFU must add 1 to its count. Test with capacity 2: `put(1,1), put(2,2), put(1,10), put(3,3)` must evict key **2**. A buggy cache evicts key 1.\n- **minFreq.** Raise it only when a hit empties the lowest group. Reset it to 1 on every new key. Mixing these up points eviction at the wrong group.\n- **Updating is not inserting.** An LFU update keeps and increases the key's count; treating it as new would throw its history away.\n- **Thread safety.** Neither implementation is safe when several threads use it at once. Real caches add locks or special concurrent designs (see \"Going further\")."
     },
     {
       "type": "callout",
       "variant": "tip",
-      "content": "**Interview and implementation insights to know cold:**\n- State the two-data-structure requirement immediately: 'LRU needs a HashMap for O(1) lookup and a doubly linked list for O(1) reordering — neither alone is sufficient.'\n- When asked 'which policy would you use?' always ask about the workload: temporal locality → LRU; stable hot spots → LFU; scan-heavy traffic → LFU or a scan-resistant LRU (midpoint insertion, 2Q, ARC); shifting popularity → LRU (plain LFU keeps stale counts).\n- Both get and put for LRU and LFU are O(1) per operation with no scans or amortised clean-up passes — strictly \"expected O(1)\", since the hash-map lookups are average-case O(1)."
+      "title": "What this means in interviews",
+      "content": "- Say the structure immediately: \"LRU needs a hash map for O(1) lookup **and** a doubly linked list for O(1) reordering; neither alone is enough.\"\n- Use sentinels and write the two helpers first: `remove(node)` and `insertFront(node)`. Everything else is a few lines on top.\n- When asked \"which policy?\", ask about the workload: recency → LRU; stable hot set → LFU; heavy scans → LFU or a scan-resistant LRU; shifting popularity → LRU.\n- Both caches are O(1) per operation with no scans or clean-up passes. Strictly, \"expected O(1)\", because hash-map lookups are O(1) on average."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: how real systems do it",
+      "content": "Real systems rarely keep an exact LRU order, because updating a global list on every access costs memory and time. They approximate.\n\n- **Redis** chooses a policy with `maxmemory-policy`. The default, `noeviction`, makes writes fail when memory is full. Others include `allkeys-lru`, `allkeys-lfu`, `volatile-lru` (only keys with a **TTL**, a time-to-live after which the key expires), random and `volatile-ttl`. Details: [Caching (Redis) & Search Engines](/phase/phase7/caching-and-search-stores). Redis samples a few keys (`maxmemory-samples`, default 5) and evicts the best candidate among them. Its LFU uses an 8-bit logarithmic counter that decays over time.\n- **Memcached** uses a segmented LRU (hot, warm and cold sub-lists) and is multi-threaded with locks per LRU list. Redis avoids most locking by running commands on one main thread.\n- **CPU caches** use **pseudo-LRU (PLRU)**: a few bits per small set that roughly track recency. Recent last-level caches use scan-resistant **RRIP** variants, which predict how soon a line will be reused ([Memory Hierarchy](/phase/phase1/memory-hierarchy)).\n- **Operating systems** use the **Clock** algorithm (second chance): pages sit in a circle, each with an \"accessed\" bit set by hardware; a hand sweeps around, clearing bits and evicting the first page whose bit is already clear. Linux keeps active/inactive lists and, since kernel 6.1, offers Multi-Gen LRU ([Virtual Memory & Paging](/phase/phase5/virtual-memory)).\n- **Database buffer pools** need scan resistance most. MySQL InnoDB inserts newly read pages at a midpoint, by default 3/8 from the tail, and promotes them only if they are read again. PostgreSQL uses **clock-sweep** with per-buffer usage counts, plus small ring buffers for big scans and VACUUM (its clean-up process).\n- **Caching libraries.** Java's Caffeine uses **W-TinyLFU**: a small LRU \"window\" takes new items, and a compact frequency estimate (a **count-min sketch**, a small table of counters that approximates how often each key was seen, halved periodically) decides whether a newcomer may replace the main cache's victim. Caffeine also batches LRU reordering so readers do not all fight over one list. **2Q** keeps new items in a probation queue until they are used twice. **ARC** (IBM, 2003) balances a recency list against a frequency list and adapts the split. CDNs and proxies add admission rules for the same reason: keep one-hit wonders out."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: why recency works",
+      "content": "Peter Denning's **working set** model: at any moment a program uses a fairly small set of pages, and that set changes slowly. Recency is a cheap signal for membership in it. Exact LRU is too expensive on every memory access, so hardware and kernels approximate it with reference bits (Clock). Hybrids such as LRU-K, 2Q, ARC and TinyLFU exist because recency alone is fooled by scans and one-time accesses."
     },
     {
       "type": "key_takeaways",
       "items": [
-        "**LRU** evicts the least recently accessed item; it works well for temporal-locality workloads and (in approximated form) underpins Memcached, Redis's `allkeys-lru`, OS page replacement, and CPU caches.",
-        "**O(1) LRU** requires combining a **HashMap** (O(1) key lookup) with a **doubly linked list** (O(1) move-to-front and tail removal) — a singly linked list cannot remove an arbitrary node in O(1) because it lacks back-pointers.",
-        "**Dummy sentinel head and tail nodes** eliminate null-pointer edge cases in the doubly linked list — every real node always has non-null prev and next, making all insert and remove operations uniform one-liners.",
-        "**O(1) LFU** requires three structures: a `key→{value,freq}` map, a `freq→insertion-ordered-Set(keys)` map for bucketing with LRU tiebreaking, and a `minFreq` variable tracking which bucket to evict from.",
-        "**minFreq must be reset to 1** on every new-key insertion in LFU, because new keys always start at frequency 1 — the unconditional reset is the most commonly missed correctness requirement.",
-        "**Sequential scans pollute LRU, not LFU**: each scanned item becomes MRU and pushes hot items out, while under LFU scanned items stay at frequency 1 and evict each other. Plain LFU's weakness is the opposite case — stale counts when popularity shifts.",
-        "**Production systems approximate** true LRU/LFU: Redis samples random keys and picks the best candidate; OS kernels use Clock/PLRU algorithms; database buffer pools use midpoint-insertion LRU (InnoDB) or clock-sweep (PostgreSQL) to resist scan pollution; Caffeine uses W-TinyLFU."
+        "A cache has a fixed **capacity**; the **eviction policy** chooses what to remove when it is full. **LRU** removes the item unused for the longest time; **LFU** removes the item used the fewest times (ties broken by LRU).",
+        "**O(1) LRU** = a **hash map** (key → node) + a **doubly linked list** in recency order. Doubly linked, because unlinking a node needs its predecessor.",
+        "**Dummy HEAD and TAIL sentinels** remove all null special cases. The LRU item is always **TAIL.prev**.",
+        "**O(1) LFU** = `key → {value, freq}` + `freq → insertion-ordered Set of keys` + **minFreq**. Raise minFreq only when a hit empties the lowest group; reset it to 1 on every new key.",
+        "On the example, LRU evicted the most-used key after a short quiet spell; LFU kept it. **LRU adapts fast but is flushed by scans; plain LFU resists scans but keeps stale counts** when popularity shifts.",
+        "Always handle **capacity 0** and **put on an existing key** (move to front / add 1 to the count).",
+        "Production systems **approximate**: Redis samples keys, CPUs use PLRU/RRIP, kernels use Clock, InnoDB uses midpoint insertion, PostgreSQL uses clock-sweep, Caffeine uses W-TinyLFU."
       ]
     }
   ],
@@ -221,10 +515,10 @@
       "question": "Which real-world system uses an approximate LRU policy by sampling random keys rather than maintaining a true global LRU order?",
       "type": "mcq",
       "options": [
-        "PostgreSQL's MVCC transaction log — uses FIFO ordering",
+        "A JavaScript Map — iterates keys in insertion order",
         "A Bloom filter — uses probabilistic membership, not eviction",
         "Redis with maxmemory-policy=allkeys-lru — samples a random subset and evicts the best LRU candidate among the sample",
-        "Linux ext4 filesystem journal — uses write-ahead log ordering"
+        "A Fenwick tree — answers prefix sums, does not evict"
       ],
       "correct": 2,
       "explanation": "Redis implements approximate LRU by sampling a configurable number of random keys (default 5) and evicting the one with the oldest access time among the sample. This avoids the overhead of maintaining a true global LRU list (which would require updating a pointer on every single read) while approximating LRU behaviour in practice."
