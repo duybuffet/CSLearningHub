@@ -5,73 +5,63 @@
   "week": 18,
   "icon": "memory",
   "tagline": "How every program believes it owns the whole machine",
-  "readTime": "~21 min",
+  "readTime": "~19 min",
   "sections": [
     {
       "type": "intro",
-      "content": "Open a terminal, type `top`, and count the processes: dozens, sometimes hundreds of programs are all running simultaneously on the same physical machine. Each of those programs contains code that accesses memory by referring to addresses — specific numbered locations in RAM. But here is the puzzle: two different programs might both try to use address `0x401000`, and yet they never collide. They see completely different data at the same address. How is that possible?\n\nThe answer is **virtual memory** — one of the most elegant abstractions in all of computer science. Every running process lives inside a private illusion: it believes it has exclusive access to a vast, contiguous block of memory that starts at address zero and extends for terabytes. This illusion is maintained jointly by the **operating system** and a hardware unit inside the CPU called the **Memory Management Unit (MMU)**. Every address a process names is a *virtual* address; the MMU silently translates it to a *physical* address in actual RAM before the memory access occurs — typically in nanoseconds, invisibly to the running program.\n\nVirtual memory solves four critical problems at once. **Isolation**: if process A writes to address `0x1000`, it cannot corrupt process B's data at the same virtual address, because both map to different physical locations. **Simplicity**: the linker and compiler can assume a clean, uniform address space for every program regardless of what else happens to be loaded in RAM. **Overcommit**: programs can reserve more virtual address space than physical RAM actually exists; physical pages are allocated lazily on first access. **Sharing**: multiple processes can map the same physical page read-only (e.g., the C standard library loaded once in RAM but visible in every process's address space)."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart LR\n  P1[\"Process 1\\naddr 0x1000\"] --> MMU[\"MMU\\n+ TLB\"]\n  P2[\"Process 2\\naddr 0x1000\"] --> MMU\n  MMU --> F1[\"Physical Frame\\n0x3A000 (RAM)\"]\n  MMU --> F2[\"Physical Frame\\n0x8C000 (RAM)\"]\n  MMU --> SW[\"Swap on Disk\"]",
-      "caption": "Two processes reference the same virtual address 0x1000, but the MMU translates each to a different physical frame — or fetches a page from disk on demand."
+      "content": "Open a terminal, type `top`, and count the processes: dozens or hundreds of programs run at once on one machine. Two of them may both read address `0x1A2C`, yet they see different data and never collide. How?\n\nThe answer is **virtual memory**. Every address a program uses is *virtual*. On every memory access, the CPU translates it to a *physical* address, a real place in RAM, using a map that belongs to that process. Each process gets its own map, so the same address leads to different RAM.\n\nThis chapter follows one small example: two processes, three pages, a handful of addresses translated by hand. Then it adds the parts real systems need: the TLB cache, page faults, multi-level tables, swap and copy-on-write. It builds on [Processes & Threads](/phase/phase5/processes-threads) (each process has a page table) and [Memory Hierarchy](/phase/phase1/memory-hierarchy) (caches and the TLB)."
     },
     {
       "type": "analogy",
-      "title": "The Hotel Front Desk",
-      "content": "Picture a hotel where every guest gets a key for 'Room 1' and genuinely believes it is their own private Room 1. The front desk keeps a secret ledger — Guest A's Room 1 is really room 201, Guest B's is room 547 — and consults it on every request, so guests never collide. That ledger is the **page table**.\n\nIf a room's contents are in offsite storage, the desk makes the guest wait while a porter fetches them: a **page fault**, the OS loading a page from disk. And the clerk keeps a pocket notebook of recent lookups so most requests skip the full ledger: the **TLB**, a tiny, fast hardware cache of recent virtual-to-physical translations."
+      "title": "The hotel front desk",
+      "content": "Picture a hotel where every guest gets a key for \"Room 1\" and believes it is their own private Room 1. The front desk keeps a secret ledger: Guest A's Room 1 is really room 201, Guest B's is room 547. It checks the ledger on every request, so guests never collide. That ledger is the **page table**.\n\nIf a room's contents are in offsite storage, the desk makes the guest wait while a porter fetches them: a **page fault**, where the OS loads a page from disk. And the clerk keeps a pocket notebook of recent lookups, so most requests skip the full ledger: the **TLB**."
     },
     {
       "type": "explanation",
-      "title": "Pages and Frames: The Unit of Memory Management",
-      "content": "Virtual memory does not manage individual bytes — that would require an impossibly large lookup table. Instead, both virtual and physical address spaces are divided into fixed-size chunks:\n\n- A **page** is a contiguous block of virtual address space, typically **4 KB** (4096 bytes) on x86 and most ARM Linux systems; Apple Silicon uses 16 KB. The OS can also use **huge pages** of 2 MB or 1 GB for workloads with large, contiguous allocations (databases, HPC).\n- A **frame** (or **page frame**) is the corresponding 4 KB block of physical RAM.\n\nPages and frames are always the same size — that is the key. It means you can slot any virtual page into any physical frame, regardless of where they sit numerically. The OS tracks which frames are free with a **frame allocator** (often a bitmap or free list).\n\nBecause the page size is a power of two, an address splits cleanly into two fields: the upper bits identify which page (or frame), and the lower bits are the **byte offset** within that page. For 4 KB pages the lower 12 bits are the offset (since 2¹² = 4096), and the upper bits are the page number.\n\nThe split is important in hardware: the page number must be translated by the MMU, but the offset passes through unchanged, because once you find the correct physical frame, the byte's position within it is the same as its position within the virtual page.\n\nThis design means the OS only needs to record one translation entry per page, not one per byte. For a 4 GB address space with 4 KB pages there are only about one million entries to manage — feasible. For a 64-bit address space the number of *possible* pages is astronomical, which is why multi-level page tables are necessary (covered below)."
+      "title": "First words: virtual address, page, frame, page table",
+      "content": "- **Virtual address**: an address as the program sees it, like `0x1A2C`. (`0x` means hexadecimal; each hex digit is 4 bits.)\n- **Physical address**: the real location in RAM.\n- **Page**: memory is handled in fixed-size chunks, not single bytes. A page is one chunk of *virtual* addresses, usually **4 KB** (4096 bytes; Apple Silicon uses 16 KB). A **frame** is a same-sized chunk of *physical* RAM. Any page can be placed in any frame; the OS tracks free frames in a list or bitmap.\n- **Offset**: the position of a byte inside its page, from 0 to 4095.\n- **Page table**: one per process. Entry number N says which frame holds page N, or that the page is not in RAM.\n- **MMU (Memory Management Unit)**: the part of the CPU that does the translation on every access, using the current process's page table.\n\nA handy fact: 4096 = 2¹², so with 4 KB pages the **last 12 bits** of an address are the offset. In hex, that is the **last 3 digits**. The digits in front are the page number. So `0x1A2C` is page `0x1`, offset `0xA2C`."
+    },
+    {
+      "type": "explanation",
+      "title": "Two processes, one address: a worked example",
+      "content": "Two processes, each with a tiny page table:\n\n| Page | Process A | Process B |\n|---|---|---|\n| 0 | frame 5 | frame 9 |\n| 1 | frame 2 | frame 3 |\n| 2 | on disk (not in RAM) | – |\n\nTo translate: split the address into page and offset, look up the page's frame, then put the frame number in front of the *same* offset.\n\n| Step | Who reads | Page, offset | Page table says | Physical address |\n|---|---|---|---|---|\n| 1 | A reads `0x1A2C` | 1, `0xA2C` | frame 2 | `0x2A2C` |\n| 2 | B reads `0x1A2C` | 1, `0xA2C` | frame 3 | `0x3A2C` |\n| 3 | A reads `0x2004` | 2, `0x004` | on disk: **page fault**. The OS loads the page into free frame 7 and updates the entry. | `0x7004` |\n| 4 | A reads `0x2008` | 2, `0x008` | frame 7 (now in RAM) | `0x7008` |\n| 5 | A reads `0x5000` | 5, `0x000` | no entry at all | crash: **segmentation fault** |\n\nThree things to take from this table:\n\n**1. Same virtual address, different RAM.** Steps 1 and 2 use the same address, but each process has its own page table. A cannot even name B's memory. That is **isolation**.\n\n**2. The offset never changes.** Only the page number is translated. `0xA2C` stays `0xA2C`.\n\n**3. A missing page is not always an error.** In step 3 the page exists but sits on disk, so the OS fetches it and the program never notices (except for the delay). In step 5 the page does not exist at all, so the OS stops the program.\n\nSo one mechanism solves four problems: **isolation** (point 1); **simplicity** (every program is built as if it owned the whole address space); **overcommit** (programs can reserve more than the RAM that exists, because frames are assigned only on use); and **sharing** (one copy of a shared library in RAM, mapped into every process that uses it)."
     },
     {
       "type": "diagram",
-      "mermaid": "flowchart LR\n  VA[\"Virtual Address\\n(48 bits)\"] --> PN[\"Page Number\\n(upper 36 bits)\"]\n  VA --> OFF[\"Byte Offset\\n(lower 12 bits)\"]\n  PN --> PT[\"Page Table\\nLookup\"]\n  PT --> FN[\"Frame Number\"]\n  FN --> PA[\"Physical Address\"]\n  OFF --> PA",
-      "caption": "A virtual address splits into page number (looked up in the page table) and byte offset (passed through unchanged). Combining the frame number with the offset gives the physical address."
-    },
-    {
-      "type": "explanation",
-      "title": "The Page Table: The OS Ledger",
-      "content": "Every process has its own **page table** — a data structure, usually stored in RAM, that records the virtual-page-to-physical-frame mapping for that process. Each row is a **page table entry (PTE)**, and it contains:\n\n- The **physical frame number** (where in RAM this page lives)\n- A **Present (P) bit**: 1 if the page is currently in RAM, 0 if swapped out or never allocated\n- A **Dirty (D) bit**: 1 if the page has been written since it was loaded (and must be written back to disk before eviction)\n- A **Accessed (A) bit**: 1 if the page was recently read or written (used by eviction algorithms)\n- **Permission bits**: read, write, execute (enforced by the MMU on every access)\n- A **User/Supervisor bit**: whether user-mode code can access this page\n\nThe OS switches the page table pointer (stored in a dedicated register — `CR3` on x86) every time it context-switches to a different process. From that moment, every virtual address the new process generates is translated using its own page table. Process isolation follows automatically.\n\nPage tables also enable **copy-on-write (COW)**: when a process calls `fork()`, the OS does not copy all of the parent's RAM. Instead, it marks all pages in both processes as read-only and shares the physical frames. The first time either process tries to write a shared page, the MMU raises a protection fault, the OS copies just that one page, marks it writable, and resumes. This makes `fork()` nearly instant even for large processes."
-    },
-    {
-      "type": "explanation",
-      "title": "The TLB: Hardware Cache for Translations",
-      "content": "If every memory access required a page-table lookup in RAM, performance would be disastrous — every load or store would first need a page-table walk — with x86-64's four-level tables, up to four extra memory accesses before the real one. On a CPU doing billions of memory operations per second, that would multiply memory latency several times over.\n\nThe solution is the **Translation Lookaside Buffer (TLB)** — a small, extremely fast associative cache built into the MMU. It stores a small number of recently used virtual-page-to-physical-frame mappings (a first-level data TLB has roughly 64–96 entries; a shared second-level TLB holds about 1,500–3,000). On every memory access, the hardware checks the TLB first:\n\n- **TLB hit**: the translation is found; the physical address is derived in 1–2 CPU cycles. The vast majority of real-world accesses are TLB hits because programs exhibit **spatial and temporal locality** — they tend to reuse the same pages repeatedly. The lookup also runs **in parallel with the L1 cache**: L1 is indexed by page-offset bits, which translation does not change, and only tagged by the physical address (*virtually indexed, physically tagged*, VIPT), so a hit adds essentially no latency.\n- **TLB miss**: the translation is not cached. The CPU (x86 uses hardware page-table walkers; MIPS and SPARC historically used software TLB handlers) walks the page table in RAM to find the PTE. This costs tens of cycles when the page-table entries are in cache, and hundreds when they must come from RAM. The result is loaded into the TLB.\n- **Page fault**: the PTE has its Present bit clear — the page is not in RAM. A hardware exception is raised, and the OS **page-fault handler** runs. It allocates a free frame, reads the page from disk (swap or a memory-mapped file), updates the PTE, and retries the instruction. When disk I/O is involved the cost is tens of microseconds on NVMe to milliseconds on a hard drive — hundreds of thousands to millions of cycles.\n\nWithout help, the TLB must be **flushed** (invalidated) on every process switch, because the next process's virtual addresses mean different things. Modern CPUs tag entries with an address-space ID — **ASID** on ARM, **PCID** on x86-64 — so entries from different processes coexist and most flushes are avoided.\n\n**TLB reach** = number of TLB entries × page size. A 512-entry TLB covering 4 KB pages covers only 2 MB of memory. If your working set exceeds TLB reach, TLB misses become frequent — the benefit of huge pages is that you use fewer TLB entries for the same footprint, dramatically reducing misses for large allocations."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart TD\n  MA[\"Memory Access\\n(virtual address)\"] --> TLB{\"TLB Lookup\"}\n  TLB -- \"Hit (1-2 cycles)\" --> PA[\"Physical Address\\n→ access RAM\"]\n  TLB -- \"Miss (tens to hundreds of cycles)\" --> PTW[\"Hardware Page\\nTable Walk\"]\n  PTW --> PTE{\"PTE Present?\"}\n  PTE -- \"Yes\" --> LOAD[\"Load into TLB\"]\n  LOAD --> PA\n  PTE -- \"No\" --> PF[\"Page Fault\\n→ OS handler\"]\n  PF --> DISK[\"Load page\\nfrom disk\"]\n  DISK --> LOAD",
-      "caption": "The three-tier address translation hierarchy: TLB hit is the fast path, a page-table walk handles TLB misses, and a page fault triggers the OS for pages not in RAM."
+      "mermaid": "flowchart LR\n  P1[\"Process A\\nreads 0x1A2C\"] --> MMU[\"MMU\\nuses the current\\nprocess's page table\"]\n  P2[\"Process B\\nreads 0x1A2C\"] --> MMU\n  MMU -->|\"A: page 1 is frame 2\"| F1[\"RAM 0x2A2C\"]\n  MMU -->|\"B: page 1 is frame 3\"| F2[\"RAM 0x3A2C\"]\n  MMU -->|\"page not in RAM\"| SW[\"Swap on disk\"]",
+      "caption": "Steps 1 and 2 of the example: both processes read 0x1A2C, but the MMU uses each process’s own page table, so they reach different frames. A page that is not in RAM is fetched from disk."
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Example",
-      "code": "// Demonstrating virtual memory's lazy allocation in Node.js\n// Physical pages are only mapped when first accessed (demand paging)\nconst PAGE_SIZE = 4096; // 4 KB — the standard OS page size\nconst SIZE = 256 * 1024 * 1024; // 256 MB virtual reservation\n\n// For a request this large, the allocator asks the kernel for a fresh\n// anonymous mapping (mmap). The kernel only records a new virtual memory\n// area — no physical frames are assigned and no PTEs are filled in yet.\nconst buf = Buffer.allocUnsafe(SIZE);\n\nconst before = process.memoryUsage();\nconsole.log('RSS before touch:', (before.rss / 1e6).toFixed(1), 'MB');\n// RSS (Resident Set Size) = physical pages currently mapped into this process\n\n// Now touch one byte per page — each first access triggers a minor page fault.\n// The OS allocates a physical frame and maps it into the page table.\n// You can observe RSS growing proportionally to the pages you touch.\nfor (let i = 0; i < SIZE; i += PAGE_SIZE) {\n  buf[i] = 0xff;\n}\n\nconst after = process.memoryUsage();\nconsole.log('RSS after touch:', (after.rss / 1e6).toFixed(1), 'MB');\n// RSS has grown by ~256 MB — every page is now physically mapped\n\n// Address translation formula (conceptual)\nfunction conceptualTranslate(virtualAddr, pageTable, pageSize) {\n  const pageNumber = Math.floor(virtualAddr / pageSize);  // upper bits\n  const offset     = virtualAddr % pageSize;              // lower bits\n  const frameNumber = pageTable[pageNumber];\n  if (frameNumber === undefined) throw new Error('Page fault!');\n  return frameNumber * pageSize + offset; // physical address\n}\n\n// Example: virtual address 0x5FFF with PAGE_SIZE=4096\n// page number = 0x5FFF >> 12 = 5\n// offset      = 0x5FFF & 0xFFF = 0xFFF = 4095\nconsole.log(conceptualTranslate(0x5FFF, { 5: 100 }, PAGE_SIZE));\n// → 100 * 4096 + 4095 = 413695 (physical byte 413695)",
-      "explanation": "This illustrates demand paging: `Buffer.allocUnsafe` sets up virtual address space instantly, but RSS (Resident Set Size — physical pages in RAM) only grows as each page is first written. The conceptual translate function shows the exact arithmetic: right-shift to get the page number, mask to get the offset, look up the frame, then combine."
-    },
-    {
-      "type": "explanation",
-      "title": "Multi-Level Page Tables: Taming 64-Bit Address Spaces",
-      "content": "A single-level (flat) page table for a 32-bit address space with 4 KB pages needs 2³² / 2¹² = 2²⁰ = **one million entries**. At 4 bytes per entry that is 4 MB per process — manageable, though it adds up when you have hundreds of processes.\n\nFor a 64-bit address space the problem explodes: 2⁶⁴ / 2¹² = 2⁵² entries. At 8 bytes each, that is 36 petabytes per process for the flat table. Completely impractical.\n\nThe solution is a **multi-level page table** — a tree of tables where each level covers a fraction of the address bits. x86-64 uses a **4-level** structure by default (Intel names the levels PML4, PDPT, PD and PT; Linux calls them PGD, PUD, PMD and PTE):\n\n1. **PGD** — Page Global Directory (bits 47–39): 512 entries pointing to PUDs\n2. **PUD** — Page Upper Directory (bits 38–30): 512 entries pointing to PMDs\n3. **PMD** — Page Middle Directory (bits 29–21): 512 entries pointing to PTs\n4. **PT** — Page Table (bits 20–12): 512 entries, each a PTE with the frame number\n5. **Offset** (bits 11–0): 4096 possible byte positions within the frame\n\n**5-level paging (LA57)**: Intel Ice Lake server CPUs and AMD Zen 4 and later can add a fifth level (Linux's P4D, between PGD and PUD). Virtual addresses grow from 48 to **57 bits** — from 256 TB to 128 PB of virtual space — and physical addresses to 52 bits. Linux enables it on capable hardware, but for compatibility it only hands out user addresses above the old 47-bit limit when a program explicitly asks for them in `mmap`. The price is one more memory access on every page walk.\n\nThe magic of multi-level tables: you only allocate intermediate-level nodes for regions of the address space that are actually in use. A typical 64-bit process uses only a tiny fraction of the 128 TB user-space address range. Code sits at low addresses; stack sits near the top; there is a vast unmapped gulf in between. The page table only needs entries for the occupied regions. A process with a 100 MB working set might need only a handful of PT-level pages instead of the astronomically large flat table.\n\nThe hardware page-table walker follows the chain on a TLB miss: load PGD from CR3, index into it to find the PUD address, load PUD, index into it to find PMD, and so on. Each level is another memory access — typically cached in L1/L2 since they are reused heavily."
+      "label": "Translating the example by hand",
+      "code": "// The worked example: two processes, tiny page tables, 4 KB pages.\nconst PAGE_SIZE = 4096; // 2^12 bytes, so the offset is the last 3 hex digits\n\n// One page table per process: page number -> frame number (or \"on disk\")\nconst pageTables = {\n  A: { 0: { frame: 5 }, 1: { frame: 2 }, 2: { onDisk: true } },\n  B: { 0: { frame: 9 }, 1: { frame: 3 } },\n};\nlet nextFreeFrame = 7;\nconst hex = (n) => '0x' + n.toString(16).toUpperCase();\n\nfunction translate(proc, va) {\n  const page = Math.floor(va / PAGE_SIZE); // upper bits: which page\n  const offset = va % PAGE_SIZE;           // lower 12 bits: where inside it\n  const entry = pageTables[proc][page];\n  if (!entry) return `${proc} ${hex(va)}: page ${page} not mapped -> segmentation fault`;\n  let note = '';\n  if (entry.onDisk) {\n    // Page fault: the OS loads the page into a free frame, fixes the entry, retries.\n    entry.frame = nextFreeFrame++;\n    delete entry.onDisk;\n    note = '  (page fault, loaded from disk)';\n  }\n  const pa = entry.frame * PAGE_SIZE + offset; // frame number + same offset\n  return `${proc} ${hex(va)}: page ${page}, offset ${hex(offset)} -> frame ${entry.frame} -> ${hex(pa)}${note}`;\n}\n\nconsole.log(translate('A', 0x1A2C));\nconsole.log(translate('B', 0x1A2C));\nconsole.log(translate('A', 0x2004));\nconsole.log(translate('A', 0x2008));\nconsole.log(translate('A', 0x5000));",
+      "explanation": "This code runs the five steps of the table. Real output:\n\n```text\nA 0x1A2C: page 1, offset 0xA2C -> frame 2 -> 0x2A2C\nB 0x1A2C: page 1, offset 0xA2C -> frame 3 -> 0x3A2C\nA 0x2004: page 2, offset 0x4 -> frame 7 -> 0x7004  (page fault, loaded from disk)\nA 0x2008: page 2, offset 0x8 -> frame 7 -> 0x7008\nA 0x5000: page 5 not mapped -> segmentation fault\n```\n\nThe real MMU does the same arithmetic in hardware, with bit operations instead of division: `page = address >> 12`, `offset = address & 0xFFF`."
     },
     {
       "type": "diagram",
-      "mermaid": "flowchart TD\n  CR3[\"CR3 Register\\n(PGD base addr)\"] --> PGD[\"PGD\\n(512 entries)\"]\n  PGD --> PUD[\"PUD\\n(512 entries)\"]\n  PUD --> PMD[\"PMD\\n(512 entries)\"]\n  PMD --> PT[\"Page Table\\n(512 PTEs)\"]\n  PT --> FRAME[\"Physical Frame\\n+ byte offset\"]\n  VA[\"Virtual Address\\n47..39 | 38..30 | 29..21 | 20..12 | 11..0\"] --> CR3",
-      "caption": "x86-64 four-level page table walk. Each level uses 9 bits of the virtual address to index into a 512-entry table. Only branches for mapped regions are allocated. 5-level paging adds one more 9-bit level on top."
+      "mermaid": "flowchart LR\n  VA[\"Virtual address\\n0x1A2C\"] --> PN[\"Page number\\nupper bits: 0x1\"]\n  VA --> OFF[\"Offset\\nlower 12 bits: 0xA2C\"]\n  PN --> PT[\"Page table\\nlookup\"]\n  PT --> FN[\"Frame number\\n2\"]\n  FN --> PA[\"Physical address\\n0x2A2C\"]\n  OFF --> PA",
+      "caption": "The address split from step 1: the page number goes through the page table, the offset passes through unchanged, and the two join into the physical address."
     },
     {
       "type": "explanation",
-      "title": "Page Faults: Minor, Major, and Invalid",
-      "content": "Not all page faults are equal. The OS page-fault handler distinguishes three cases:\n\n**Minor (soft) page fault**: no disk I/O is needed. Either the page is already in RAM but not mapped into this process (a page-cache page, or a shared-library page another process loaded), or the fault can be satisfied with a fresh zero-filled frame — the first touch of memory returned by `malloc` works this way. The handler only allocates/updates the PTE. Cost: well under a microsecond to a few microseconds.\n\n**Major (hard) page fault**: the page is genuinely not in RAM — it is in swap space or in a file on disk. The handler must:\n1. Find a free physical frame (or evict a cold page to make room)\n2. Schedule a disk read to load the page content\n3. Block the faulting process until the read completes\n4. Update the PTE and resume the process\nThis takes tens to hundreds of *microseconds* on an NVMe SSD and *milliseconds* on a spinning disk — orders of magnitude slower than a minor fault, and up to millions of times slower than a TLB hit.\n\n**Invalid (segmentation fault)**: the virtual address is not mapped at all and is not a valid region (not in any VMA — virtual memory area). The OS sends SIGSEGV to the process. This is the crash your program gets when it dereferences a null pointer or writes past the end of an array — the hardware raises a page fault, the OS checks the page tables, finds no valid mapping, and kills the process.\n\nUnderstanding the minor/major distinction is critical for performance analysis. Linux's `/proc/PID/status` shows `VmRSS` (physical resident pages), `VmSwap` (pages currently in swap), and `MinFlt`/`MajFlt` counters. A program accumulating major faults is hitting disk — a serious performance red flag."
+      "title": "What a page table entry holds",
+      "content": "Each row of a page table is a **page table entry (PTE)**. Besides the frame number it holds a few flag bits:\n\n- **Present (P)**: 1 if the page is in RAM now. In step 3 it was 0.\n- **Dirty (D)**: 1 if the page was written since it was loaded, so it must be saved to disk before its frame is reused.\n- **Accessed (A)**: 1 if the page was used recently; eviction uses it (later in this chapter).\n- **Permissions**: read, write, execute. The MMU checks them on every access.\n- **User/Supervisor**: whether normal programs may touch the page, or only the kernel.\n\nThe CPU keeps the address of the current page table in a special register (`CR3` on x86). On a context switch to another process, the kernel loads that process's page table into it. From then on, every address is translated with the new process's map. Isolation comes for free.\n\nWhy pages and not bytes? One entry per 4 KB page means a 4 GB address space needs about a million entries, not four billion."
+    },
+    {
+      "type": "explanation",
+      "title": "The TLB: a cache for translations",
+      "content": "The page table lives in RAM. If every load and store first had to read it, every memory access would cost several. The fix is the **TLB (Translation Lookaside Buffer)**: a small, very fast cache inside the MMU of recent page → frame translations. A first-level TLB holds roughly 64–96 entries; a second-level one about 1,500–3,000.\n\n- **TLB hit**: the translation is cached; it costs about 1–2 CPU cycles. Most accesses hit, because programs keep reusing the same pages (**locality**).\n- **TLB miss**: the CPU reads the page table (a **page-table walk**, below), then stores the result in the TLB. Tens of cycles if the table is in cache, hundreds if it comes from RAM.\n- **Page fault**: the walk finds the Present bit is 0. The CPU stops and runs the kernel's **page-fault handler**, which loads the page (like step 3) and lets the instruction run again.\n\nOn a process switch, the old TLB entries are wrong for the new process, so without help the TLB must be emptied (**flushed**). Modern CPUs tag entries with an address-space ID (**PCID** on x86-64, **ASID** on ARM), so entries of several processes coexist.\n\n**TLB reach** = number of entries × page size. 512 entries × 4 KB covers only 2 MB. A program whose working memory is bigger misses often. **Huge pages** (2 MB or 1 GB) cover far more per entry, which is why databases use them."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  MA[\"Memory Access\\n(virtual address)\"] --> TLB{\"TLB Lookup\"}\n  TLB -- \"Hit (1-2 cycles)\" --> PA[\"Physical Address\\n→ access RAM\"]\n  TLB -- \"Miss (tens to hundreds of cycles)\" --> PTW[\"Hardware Page\\nTable Walk\"]\n  PTW --> PTE{\"PTE Present?\"}\n  PTE -- \"Yes\" --> LOAD[\"Load into TLB\"]\n  LOAD --> PA\n  PTE -- \"No\" --> PF[\"Page Fault\\n→ OS handler\"]\n  PF --> DISK[\"Load page\\nfrom disk\"]\n  DISK --> LOAD",
+      "caption": "Three paths for one memory access: a TLB hit is the fast path, a page-table walk handles a TLB miss, and a page fault calls the OS for a page that is not in RAM."
     },
     {
       "type": "walkthrough",
       "title": "Address translation, step by step",
-      "caption": "Blue dots are a lookup or request, green dots are an answer coming back. Step through a TLB hit, a TLB miss, and a major page fault that has to go to disk.",
+      "caption": "Blue dots are a lookup or request, green dots are an answer coming back. Step through a TLB hit, a TLB miss, and a page fault that has to go to disk, as in step 3 of the example.",
       "nodes": [
         {
           "id": "cpu",
@@ -120,7 +110,7 @@
       "steps": [
         {
           "title": "TLB hit: the fast path",
-          "content": "Every load and store uses a virtual address. The MMU checks the **TLB** first. On a hit the physical frame is known in 1–2 cycles and the access goes straight to RAM. Thanks to locality, the vast majority of accesses take this path.",
+          "content": "Every load and store uses a virtual address. The MMU checks the **TLB** first. On a hit the frame is known in 1–2 cycles and the access goes straight to RAM. Thanks to locality, most accesses take this path.",
           "show": [
             "cpu",
             "tlb",
@@ -147,7 +137,7 @@
         },
         {
           "title": "TLB miss: walk the page table",
-          "content": "This translation is not cached. On x86-64 a hardware walker reads the four-level page table in memory: up to four extra memory accesses before the real one. That costs tens of cycles if the entries are in cache, hundreds if they come from RAM.",
+          "content": "This translation is not cached. On x86-64 the hardware reads the four-level page table in memory: up to four extra memory reads before the real one. That costs tens of cycles if the entries are in cache, hundreds if they come from RAM.",
           "show": [
             "cpu",
             "tlb",
@@ -178,7 +168,7 @@
         },
         {
           "title": "Present: fill the TLB",
-          "content": "The page table entry has its Present bit set and names the physical frame. The translation is loaded into the TLB and the access completes. The next access to this page is a TLB hit again.",
+          "content": "The page table entry has P=1 and names the frame. The translation is stored in the TLB and the access completes. The next access to this page is a TLB hit.",
           "show": [
             "cpu",
             "tlb",
@@ -211,7 +201,7 @@
         },
         {
           "title": "Present bit clear: page fault",
-          "content": "Another address, and this time the entry says P=0: the page is not in RAM. The hardware raises a **page fault** and the kernel's handler runs. If the address is not inside any valid region at all, it is an invalid fault and the process gets SIGSEGV.",
+          "content": "Now process A reads `0x2004`, and the entry for page 2 says P=0: the page is not in RAM. The hardware raises a **page fault** and the kernel's handler runs. Had the address been outside every valid region (like `0x5000`), the process would get a segmentation fault instead.",
           "show": [
             "cpu",
             "tlb",
@@ -248,7 +238,7 @@
         },
         {
           "title": "Major fault: read the page from disk",
-          "content": "The page lives in swap or in a file, so this is a **major** fault. The handler finds a free frame (evicting a cold page if needed, writing it out first if it is dirty) and starts a disk read. The process is blocked: tens of microseconds on NVMe, milliseconds on a hard drive. A minor fault, such as the first touch of `malloc` memory, skips this step.",
+          "content": "The page is in swap or in a file, so this is a **major** fault. The handler finds a free frame (evicting a cold page if needed, saving it first if it is dirty) and starts a disk read. The process waits: tens of microseconds on an SSD, milliseconds on a hard drive. A minor fault skips this step.",
           "show": [
             "cpu",
             "tlb",
@@ -283,7 +273,7 @@
         },
         {
           "title": "Update the entry and resume",
-          "content": "With the data in a frame, the handler writes the frame number into the page table entry and sets P=1. The process is unblocked, and the faulting instruction is executed again from the start, as if nothing had happened.",
+          "content": "With the data in frame 7, the handler writes the frame number into the entry and sets P=1. The process is unblocked, and the instruction that faulted runs again from the start, as if nothing had happened.",
           "show": [
             "cpu",
             "tlb",
@@ -312,7 +302,7 @@
         },
         {
           "title": "Retry: walk, fill, hit",
-          "content": "On the retry the walk finds a valid entry, the TLB is filled and the load completes. Later accesses to this page hit the TLB. That is the full range of costs: a TLB hit takes cycles, a major fault can be millions of times slower.",
+          "content": "On the retry the walk finds a valid entry, the TLB is filled and the load completes. Later accesses to this page hit the TLB. That is the full range: a TLB hit takes cycles, a major fault can be millions of times slower.",
           "show": [
             "cpu",
             "tlb",
@@ -352,62 +342,102 @@
     },
     {
       "type": "explanation",
-      "title": "Swap Space and Page Eviction",
-      "content": "When physical RAM fills up and a new page is needed, the OS must **evict** an existing page to make room. The eviction policy determines which page gets removed:\n\n**LRU (Least Recently Used)**: evict the page that has not been accessed for the longest time. Pure LRU is expensive to implement in hardware for millions of pages, so real OSes use approximations.\n\n**Clock algorithm (second chance)**: pages are arranged in a circular list. A clock hand sweeps around; if a page's Accessed bit is set, the bit is cleared and the hand moves on (giving it a 'second chance'). If the bit is already clear when the hand reaches the page, that page is evicted. This approximates LRU with O(1) amortised cost. Linux's classic reclaim used a related approximation: active and inactive LRU lists, with the Accessed bit deciding which pages are promoted or demoted.\n\n**Linux's multi-generational LRU (mglru)**: added in Linux 6.1, this groups pages into 'generations' based on recency. It tracks pages more accurately without the cost of pure LRU, significantly reducing thrashing on memory-pressured systems.\n\nEvicted pages that have been modified (Dirty bit set) must be written to **swap space** (or a file) before their frame can be reused. Read-only pages (e.g., shared library code) can simply be discarded — the original file on disk serves as the backing store and can be re-read if needed.\n\n**Thrashing** occurs when the system's **working set** — the set of pages actively needed by running processes — exceeds physical RAM. The OS evicts a page, another process immediately needs it back, so it evicts something else to bring it in, which displaces yet another needed page, and so on. CPU utilization collapses; the system spends nearly all its time on page I/O. Symptoms: `vmstat` shows consistently non-zero `si`/`so` (swap-in/swap-out) columns, high I/O wait, application latency spikes.\n\nThe **working set model** (introduced by Peter Denning in 1968) formalizes this: each process has a working set W(t, Δ) — the distinct pages it references in the time window Δ ending at t. If the sum of all processes' working sets exceeds RAM, thrashing is inevitable. The solution is to reduce the number of running processes until the total working set fits."
+      "title": "Page faults: minor, major and invalid",
+      "content": "\"Page fault\" sounds like an error, but most are normal. The kernel's handler sorts them into three kinds:\n\n| Kind | What happened | Cost | Example |\n|---|---|---|---|\n| **Minor** (soft) | page is in RAM, or can be a fresh zero-filled frame; only the entry needs setting | under 1 µs to a few µs | first touch of memory from `malloc`; a shared library page another process already loaded |\n| **Major** (hard) | page is on disk (swap or a file) and must be read | tens to hundreds of µs on SSD, ms on HDD | step 3 of the example |\n| **Invalid** | address is in no valid region | process killed | step 5; a null pointer; writing past an array |\n\nFor an invalid fault the kernel sends the signal **SIGSEGV** (\"segmentation fault\") and the process dies. A valid region is called a **VMA** (virtual memory area, see the layout section).\n\nOn Linux, `/proc/<pid>/status` shows `VmRSS` (resident pages), `VmSwap` and the counters `MinFlt`/`MajFlt`. A program piling up major faults is waiting on disk: a serious performance red flag."
+    },
+    {
+      "type": "explanation",
+      "title": "Demand paging: RAM is given on first touch",
+      "content": "When a program asks for memory, the OS only reserves virtual addresses. It assigns a frame the first time each page is touched, through a minor page fault. This is **demand paging**.\n\nTo see it, measure **RSS** (Resident Set Size): how much of the process's memory is in physical RAM right now. The code below allocates 256 MB, checks RSS, touches one byte in every page, and checks again."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Watching demand paging",
+      "code": "// Demand paging: memory is reserved at once, but RAM is used only when touched.\nconst PAGE_SIZE = 4096;               // 4 KB pages\nconst SIZE = 256 * 1024 * 1024;       // 256 MB\n\n// A request this large becomes a fresh mmap from the kernel: virtual\n// addresses are reserved, but no frames are assigned yet.\nconst buf = Buffer.allocUnsafe(SIZE);\nconst mb = (n) => (n / 1e6).toFixed(1) + ' MB';\nconsole.log('RSS after allocating 256 MB:', mb(process.memoryUsage().rss));\n\n// Touch one byte per page. Each first touch is a minor page fault:\n// the kernel finds a free frame and fills in the page table entry.\nfor (let i = 0; i < SIZE; i += PAGE_SIZE) buf[i] = 0xff;\n\nconsole.log('RSS after touching every page:', mb(process.memoryUsage().rss));",
+      "explanation": "Real output (Node.js on a Mac; Linux behaves the same):\n\n```text\nRSS after allocating 256 MB: 41.5 MB\nRSS after touching every page: 315.2 MB\n```\n\nThe allocation itself barely moved RSS (the 41 MB is Node's own memory). Touching every page added about 270 MB, that is 256 MiB (268 MB) plus a little. This is also why `malloc` of more memory than is free usually succeeds (see the overcommit callout)."
+    },
+    {
+      "type": "explanation",
+      "title": "Multi-level page tables",
+      "content": "The worked example had three entries. A real address space is far larger:\n\n- **32-bit**: 2³² / 2¹² = 2²⁰, about **one million** pages. At 4 bytes per entry, a flat table is 4 MB per process. Manageable.\n- **64-bit**: x86-64 CPUs today use only **48** of the 64 address bits; the top 16 bits must copy bit 47. That gives 2⁴⁸ = 256 TB of virtual space: the lower 128 TB for the program, the upper half for the kernel. 48 bits = **36 bits of page number + 12 bits of offset**, so a flat table would need 2³⁶ entries: 512 GB per process. Impossible. (A full 2⁶⁴ space would be far worse: 2⁵² entries, about 36 PB.)\n\nThe fix is a **multi-level page table**: a tree of small tables. x86-64 splits the 36 page-number bits into four 9-bit pieces. Each piece picks one of 512 entries in one level, and that entry points to the next level:\n\n1. **PGD** (bits 47–39) → 2. **PUD** (bits 38–30) → 3. **PMD** (bits 29–21) → 4. **PT** (bits 20–12), whose entry holds the frame number. The last 12 bits are the offset.\n\n(Intel calls the levels PML4, PDPT, PD and PT; the names above are Linux's.)\n\nThe win: a level is only created for parts of the address space that are in use. A process uses a tiny fraction of its 128 TB: code near the bottom, stack near the top, a huge empty gap between. A process with 100 MB in use needs only a handful of table pages.\n\nThe cost: on a TLB miss the hardware **walks** the tree: start at the address in `CR3`, read the PGD entry, then the PUD, PMD and PT. That is four memory reads, usually served from the L1/L2 caches because they are reused often."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  CR3[\"CR3 Register\\n(PGD base addr)\"] --> PGD[\"PGD\\n(512 entries)\"]\n  PGD --> PUD[\"PUD\\n(512 entries)\"]\n  PUD --> PMD[\"PMD\\n(512 entries)\"]\n  PMD --> PT[\"Page Table\\n(512 PTEs)\"]\n  PT --> FRAME[\"Physical Frame\\n+ byte offset\"]\n  VA[\"Virtual Address\\n47..39 | 38..30 | 29..21 | 20..12 | 11..0\"] --> CR3",
+      "caption": "The x86-64 four-level walk. Each level uses 9 bits of the address to pick one of 512 entries. Only branches for regions in use exist."
+    },
+    {
+      "type": "explanation",
+      "title": "Swap, eviction and thrashing",
+      "content": "When RAM is full and a page must be loaded, the OS must **evict** a page: take a frame away from some page. If that page is dirty, it is first written to **swap** (an area on disk that holds pages pushed out of RAM) or back to its file. A clean page, such as program code, is simply dropped; it can be re-read from its file.\n\nWhich page to evict?\n\n- **LRU** (Least Recently Used): evict the page unused for longest. Exact LRU is too costly for millions of pages, so real systems approximate it.\n- **Clock** (second chance): pages sit in a circle and a \"hand\" sweeps around. If a page's Accessed bit is 1, the hand clears it and moves on; if it is already 0, that page is evicted. Linux's classic approach is related: active and inactive lists, with the Accessed bit deciding promotion.\n\n**Thrashing** happens when the **working set** (the pages running processes need right now) is bigger than RAM. The OS evicts a page, it is needed again at once, so another page is evicted to load it, and so on. The machine spends nearly all its time on disk I/O. Symptoms: `vmstat` shows non-zero `si`/`so` (swap in/out) all the time, high I/O wait, latency spikes. The cure is a smaller total working set: fewer processes at once, or more RAM. (Peter Denning's **working set model**, 1968, defined the working set as the pages used in a recent time window.)"
     },
     {
       "type": "diagram",
       "mermaid": "flowchart TD\n  RAM[\"Physical RAM\\n(all frames full)\"] --> EVICT[\"Choose victim page\\n(LRU / Clock)\"]\n  EVICT --> DIRTY{\"Page dirty?\"}\n  DIRTY -- \"Yes\" --> SWAP[\"Write to swap\\nor file on disk\"]\n  DIRTY -- \"No\" --> FREE[\"Frame is free\"]\n  SWAP --> FREE\n  FREE --> NEWPAGE[\"Load requested\\npage into frame\"]\n  NEWPAGE --> PTE[\"Update PTE\\n(Present=1)\"]",
-      "caption": "Page eviction: when RAM is full, the OS picks a victim, writes it to disk if dirty, frees the frame, loads the requested page, and updates the page table."
+      "caption": "Eviction: when RAM is full, the OS picks a victim page, writes it to disk if dirty, frees the frame, loads the requested page and updates the page table."
     },
     {
       "type": "explanation",
-      "title": "The Virtual Address Space Layout",
-      "content": "On a 64-bit Linux system, each process's virtual address space is divided into regions called **VMAs (Virtual Memory Areas)**. The kernel indexes each process's VMAs in a search tree (a red-black tree for many years, a *maple tree* since Linux 6.1). You can inspect them via `/proc/PID/maps`. The canonical layout from low to high addresses:\n\n- **`0x0` (null page)**: unmapped deliberately, so null-pointer dereferences fault cleanly\n- **Text segment** (`0x400000` for classic non-PIE binaries; position-independent executables — the default on modern distros — load near `0x55…` at a randomised base): read-only, executable — compiled machine code of the program\n- **Data segment**: initialized global variables (readable, writable, non-executable)\n- **BSS segment**: uninitialized globals — the kernel zero-fills these pages on demand\n- **Heap** (`brk`/`mmap`): grows upward; `malloc` expands it via the `sbrk` or `mmap` syscall\n- **Memory-mapped region**: shared libraries, file-backed mappings, anonymous `mmap` allocations — placed by the kernel in the middle of the address space\n- **Stack**: grows downward from near the top of user space; each thread gets its own stack; limited by `ulimit -s` (default 8 MB on Linux)\n- **Kernel space** (`0xFFFF800000000000` and up on x86-64): mapped in every process's page table but marked Supervisor-only — user code cannot access it, but the kernel can access user memory without switching page tables\n\n**ASLR (Address Space Layout Randomisation)** randomises the base of the executable, heap, `mmap` region and stack on every run, so an attacker cannot hard-code the address of code or data. That is why the addresses in `/proc/self/maps` change from run to run (and why debuggers often disable ASLR for reproducible sessions).\n\nThe separation of kernel space into every process's page table (marked inaccessible to user mode) is what makes system calls fast: the CPU can switch from user mode to kernel mode without changing `CR3` — no TLB flush needed. (The Meltdown vulnerability in 2017 broke this assumption and forced **KPTI** — Kernel Page Table Isolation — which gives user mode a separate, minimal page table, so every kernel entry and exit switches `CR3`. PCID keeps that from flushing the whole TLB, but syscall-heavy workloads still lost a few percent. CPUs designed after Meltdown are not vulnerable and run without KPTI.)"
-    },
-    {
-      "type": "code_concept",
-      "language": "javascript",
-      "label": "Concept",
-      "code": "// Virtual address space layout (conceptual — Linux x86-64)\n// Regions from low to high addresses:\n\nconst virtualAddressSpace = {\n  nullPage:      { range: '0x0000000000000000',          note: 'unmapped — null ptr dereference faults here' },\n  text:          { range: '0x0000000000400000',          note: 'code (.text, .rodata) — non-PIE base; PIE + ASLR loads near 0x55..., randomised' },\n  data:          { range: '0x0000000000600000',          note: 'initialized globals (.data)' },\n  bss:           { range: '0x0000000000601000',          note: 'zero-filled uninitialized globals (.bss)' },\n  heap:          { range: '0x0000000000602000  ↑ grows up',  note: 'malloc / new — expands via brk/mmap' },\n  mmapRegion:    { range: '0x00007f0000000000 ↕',        note: 'shared libs, file mmap, anonymous mmap' },\n  stack:         { range: '0x00007fffffffffff ↓ grows down', note: 'thread stack — default 8 MB limit' },\n  kernelSpace:   { range: '0xffff800000000000 and up',   note: 'kernel — supervisor only, never user-accessible' },\n};\n\n// Address split for 4-level paging (48-bit virtual address)\n// Bits: [63..48]=sign extend  [47..39]=PGD  [38..30]=PUD  [29..21]=PMD  [20..12]=PT  [11..0]=offset\nfunction splitVirtualAddress(va) {\n  return {\n    pgdIndex: (va >> 39n) & 0x1FFn,   // bits 47-39 (9 bits)\n    pudIndex: (va >> 30n) & 0x1FFn,   // bits 38-30 (9 bits)\n    pmdIndex: (va >> 21n) & 0x1FFn,   // bits 29-21 (9 bits)\n    ptIndex:  (va >> 12n) & 0x1FFn,   // bits 20-12 (9 bits)\n    offset:   va & 0xFFFn,            // bits 11-0  (12 bits)\n  };\n}\n\n// Example: dissect virtual address 0x00007fff5fbf1234n\nconst result = splitVirtualAddress(0x00007fff5fbf1234n);\nconsole.log(result);\n// { pgdIndex: 255n, pudIndex: 509n, pmdIndex: 253n, ptIndex: 497n, offset: 564n }\n// offset 564 = 0x234 bytes into the 4 KB page",
-      "explanation": "The BigInt literals (suffix `n`) let JavaScript handle 64-bit address arithmetic without loss of precision. The four 9-bit indices each select one of 512 entries in their respective page-table level; the 12-bit offset is the byte position within the 4 KB page. Nine bits × 4 levels + 12 offset bits = 48 virtual address bits with 4-level paging (a fifth level makes it 57)."
-    },
-    {
-      "type": "explanation",
-      "title": "Memory-Mapped Files and Shared Memory",
-      "content": "Virtual memory is not only for RAM — it is also the foundation of **memory-mapped I/O**. The `mmap` system call maps a file (or a device) directly into a process's virtual address space. Reading from that address range reads from the file; writing to it (with appropriate flags) writes back to the file via the OS page cache. The kernel manages the transfer of file blocks to and from physical RAM just like it manages swap pages.\n\nThis has several practical benefits:\n\n- **Zero-copy I/O**: a process can read a large file at memory speed without explicit `read()` syscalls copying data through a kernel buffer. The OS loads file blocks on demand as pages.\n- **Sharing between processes**: if two processes both `mmap` the same file, they share the same physical frames for its content. A write by one (with MAP_SHARED) is immediately visible to the other — the basis for inter-process shared memory without explicit IPC.\n- **Executable loading**: the ELF loader (Linux) and Mach-O loader (macOS) do not copy the program binary into RAM at startup. They `mmap` the binary's segments. Code pages are loaded on demand as the program first executes them. Startup time is dramatically reduced for large programs.\n- **The page cache**: Linux maintains a global **page cache** of file blocks in memory. When a process reads a file, the kernel places a copy in the page cache. Subsequent reads — by the same or a different process — are served from RAM. Memory-mapped files participate in the page cache directly.\n\nThe `MAP_ANONYMOUS` flag creates a memory-mapped region with no file backing — this is how `malloc` obtains large blocks from the kernel. It is also the mechanism behind shared anonymous mappings used for inter-process memory in `fork()`-based parallel programs."
-    },
-    {
-      "type": "explanation",
-      "title": "Copy-on-Write, fork, and Performance Implications",
-      "content": "**Copy-on-write (COW)** is one of the most impactful applications of virtual memory. When a process calls `fork()`, the naive implementation would duplicate every byte of the parent's memory — gigabytes for a large server process. This would make `fork()` an expensive operation that degrades with process size.\n\nWith COW, the kernel instead:\n1. Creates a new page table for the child process.\n2. Copies the parent's page table entries into the child's, pointing both to the same physical frames.\n3. Marks all shared pages **read-only** in both parent and child page tables.\n\nThe `fork()` returns almost instantly regardless of the process's working set. Physical memory is not copied at all yet. Now, when either process tries to write to a shared page, the MMU raises a protection fault (the page is read-only). The OS handler:\n1. Allocates a new frame.\n2. Copies the content of the original frame to the new one.\n3. Updates the writing process's PTE to point to the new frame, with write permission.\n4. Resumes execution.\n\nOnly the pages that are actually written are ever duplicated. If the child immediately calls `exec()` (as in a shell spawning a command), it replaces its address space entirely — no COW pages are ever copied. This is why the `fork()`+`exec()` idiom is efficient in Unix.\n\nCOW matters for application developers too. Redis uses `fork()` to create point-in-time snapshots (RDB persistence) without blocking writes: the child process iterates memory and writes to disk while the parent continues serving requests. Pages modified by the parent after the fork are COW-copied; pages not modified are shared. The extra memory used is proportional to the number of pages the parent modifies during the snapshot window — which is why Redis recommends disabling Transparent Huge Pages: with 2 MB pages, a one-byte write copies 2 MB instead of 4 KB.\n\nA common gotcha: if you pre-allocate a large data structure, then `fork()`, and the parent immediately begins modifying it, the COW copies can push memory usage significantly — sometimes causing OOM (Out of Memory) kills. Tools like `smem` report **PSS** (Proportional Set Size), which divides shared pages proportionally among sharing processes, giving a more accurate picture than RSS."
+      "title": "Copy-on-write and fork",
+      "content": "[Processes & Threads](/phase/phase5/processes-threads) showed that `fork()` makes a child process with a copy of the parent's memory. Copying gigabytes would be slow, so the kernel uses **copy-on-write (COW)** with page tables:\n\n1. Create a page table for the child, with the same entries as the parent's: both point to the same frames.\n2. Mark every shared page **read-only** in both tables.\n\n`fork()` now returns almost at once. When either process writes to a shared page, the MMU sees a write to a read-only page and raises a fault. The handler gives the writer its own copy of just that page (new frame, copy the 4 KB, make the entry writable) and resumes. Pages nobody writes are never copied. If the child calls `exec()` right away, as a shell does, almost nothing is copied.\n\nReal-world effects:\n\n- **Redis** snapshots with `fork()`: the child writes memory to disk while the parent keeps serving. Extra memory grows with the pages the parent changes during the snapshot. Redis recommends turning off Transparent Huge Pages, because with 2 MB pages a one-byte write copies 2 MB, not 4 KB.\n- A process that forks and then rewrites most of its memory can double its memory use and get killed for running out of memory. RSS counts shared pages in full for every process; **PSS** (Proportional Set Size, shown by `smem`) splits them fairly."
     },
     {
       "type": "diagram",
       "mermaid": "sequenceDiagram\n  participant Parent\n  participant OS\n  participant Child\n  Parent->>OS: fork()\n  OS->>OS: Copy page tables, mark all pages read-only\n  OS->>Child: return 0 (child)\n  OS->>Parent: return child_pid (parent)\n  Parent->>OS: Write to page 0x1000 (COW fault)\n  OS->>OS: Allocate new frame, copy page content\n  OS->>Parent: Resume with private writable copy\n  Child->>OS: Read page 0x1000\n  OS->>Child: Serve from original shared frame",
-      "caption": "Copy-on-Write during fork: pages are shared read-only until a write triggers a fault, at which point only the written page is physically duplicated."
+      "caption": "Copy-on-write during fork: pages are shared read-only until a write causes a fault, and only the written page is copied."
+    },
+    {
+      "type": "explanation",
+      "title": "Memory-mapped files and the page cache",
+      "content": "The same machinery works for files. The `mmap` system call maps a file into a process's address space: reading those addresses reads the file, and (with the right flags) writing them writes the file. The kernel loads the file's blocks into frames on demand, exactly like pages from swap.\n\n- **Fewer copies**: a program reads a big file through memory, without `read()` calls copying data through a kernel buffer.\n- **Sharing**: two processes that map the same file share the same frames. With `MAP_SHARED`, one's write is visible to the other.\n- **Starting programs**: Linux (ELF) and macOS (Mach-O) do not copy a program into RAM at startup; they map it, and code pages load on first use.\n- **Page cache**: the kernel keeps recently used file blocks in RAM, shared by all processes. A second read of a file is served from RAM. Mapped files use the page cache directly.\n\n`MAP_ANONYMOUS` creates a mapping with no file behind it: this is how `malloc` gets large blocks from the kernel (the 256 MB buffer above)."
+    },
+    {
+      "type": "explanation",
+      "title": "A process's address space, from bottom to top",
+      "content": "Each process's virtual space is split into regions called **VMAs** (Virtual Memory Areas). `/proc/<pid>/maps` lists them. On 64-bit Linux, from low to high addresses:\n\n- **Null page** at `0x0`: deliberately unmapped, so a null-pointer access faults.\n- **Text**: the program's machine code, read-only and executable. Classic binaries load at `0x400000`; modern ones (position-independent executables, the default) load near `0x55…` at a random base.\n- **Data**: initialised global variables. **BSS**: uninitialised globals, zero-filled on demand.\n- **Heap**: grows upward; `malloc` extends it with the `brk` or `mmap` system calls.\n- **Mapped region**: shared libraries, mapped files, anonymous `mmap` blocks.\n- **Stack**: grows downward from near the top of user space; one per thread; limited by `ulimit -s` (8 MB by default on Linux).\n- **Kernel space** (`0xFFFF800000000000` and up on x86-64): present in every process's page table but marked Supervisor-only, so user code cannot touch it.\n\n**ASLR** (Address Space Layout Randomisation) shifts the base of the code, heap, mapped region and stack on every run, so an attacker cannot hard-code addresses. That is why `/proc/self/maps` changes between runs.\n\nWhy map the kernel into every process? A **system call** (a program asking the kernel to do something, covered in [System Calls, Interrupts & I/O](/phase/phase5/system-calls-and-interrupts)) switches the CPU from user mode to kernel mode. Because the kernel is already in the current page table, the switch does not change `CR3`, so the TLB is not flushed."
     },
     {
       "type": "callout",
       "variant": "tip",
-      "content": "**Common mistakes and interview insights:**\n- **Confusing virtual size and RSS**: `top` shows both VIRT and RES. VIRT can be enormous (hundreds of GB for JVM processes) because it includes reserved-but-not-touched regions. RSS is the physically resident subset — the number that actually matters for memory pressure.\n- **Null is address zero**: most languages trap null-pointer dereferences because the OS deliberately leaves the first page (often the first 64 KB) unmapped. Accessing address 0 raises a page fault with no valid mapping → SIGSEGV.\n- **Stack overflow is literally that**: when a thread's stack grows downward past its allocated VMA, the next page has no mapping → page fault → SIGSEGV. Guard pages (unmapped pages just below the stack VMA) catch this reliably."
+      "title": "What this means for your code and interviews",
+      "content": "- **Virtual size is not memory use.** `top` shows VIRT and RES. VIRT can be huge (hundreds of GB for a JVM) because it counts reserved but untouched space. RES (RSS) is what is really in RAM.\n- **Null is address zero.** Languages catch null-pointer access because the OS leaves the first page (often the first 64 KB) unmapped: an invalid page fault, then SIGSEGV.\n- **A stack overflow is literal.** When a thread's stack grows past its region, the next page has no mapping, so the access faults. Unmapped **guard pages** just below the stack make this reliable.\n- **Memory locality is speed.** Code that walks memory in order keeps hitting the TLB and caches; code that jumps around a huge data set misses both."
     },
     {
       "type": "callout",
       "variant": "warning",
-      "content": "**Overcommit and the OOM killer:** Linux overcommits memory by default (`vm.overcommit_memory=0`, a heuristic): a `malloc` larger than free RAM usually succeeds, because nothing is allocated until pages are touched. If processes later touch more memory than RAM plus swap can back, the kernel's **OOM killer** picks a victim (by `oom_score`, roughly \"largest memory user\") and sends it `SIGKILL`. In containers the cgroup memory limit triggers the same killer — the familiar exit code **137** (128 + 9) and `OOMKilled` status in Kubernetes. Size container limits against RSS/working set, not virtual size, and use `vm.overcommit_memory=2` where strict accounting matters."
+      "title": "Overcommit and the OOM killer",
+      "content": "Linux **overcommits** memory by default (`vm.overcommit_memory=0`, a heuristic): a `malloc` larger than free RAM usually succeeds, because nothing is assigned until pages are touched. If processes later touch more than RAM plus swap can hold, the kernel's **OOM killer** (out-of-memory killer) picks a victim by `oom_score` (roughly \"biggest memory user\") and sends it `SIGKILL`. In containers, the memory limit set by the cgroup triggers the same killer: exit code **137** (128 + 9) and status `OOMKilled` in Kubernetes. Size container limits by RSS or working set, not virtual size; use `vm.overcommit_memory=2` where strict accounting matters."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: page-walk details and newer Linux internals",
+      "content": "- **5-level paging (LA57)**: Intel Ice Lake server CPUs and AMD Zen 4 and later can add a fifth level (Linux's P4D, between PGD and PUD). Virtual addresses grow from 48 to **57 bits** (256 TB to 128 PB) and physical addresses to 52 bits. Linux enables it on capable hardware, but only hands out user addresses above the old 47-bit limit when a program asks for them in `mmap`. Each walk costs one more memory read.\n- **TLB and L1 in parallel**: the L1 cache is indexed by offset bits, which translation does not change, and tagged by the physical address (*virtually indexed, physically tagged*, VIPT). So a TLB hit adds essentially no delay.\n- **Who walks the table**: x86 and ARM walk page tables in hardware; MIPS and SPARC historically used software handlers.\n- **Multi-generational LRU (MGLRU)**: added in Linux 6.1, it groups pages into generations by recency, tracking them more accurately than the active/inactive lists and reducing thrashing under memory pressure.\n- **Maple tree**: the kernel indexes each process's VMAs in a search tree, a red-black tree for many years and a *maple tree* since Linux 6.1.\n\nThe code below splits a real 48-bit address into its four 9-bit table indices and the 12-bit offset."
+    },
+    {
+      "type": "code_concept",
+      "language": "javascript",
+      "label": "Four-level index split (x86-64)",
+      "code": "// Virtual address space layout (conceptual — Linux x86-64)\n// Regions from low to high addresses:\n\nconst virtualAddressSpace = {\n  nullPage:      { range: '0x0000000000000000',          note: 'unmapped — null ptr dereference faults here' },\n  text:          { range: '0x0000000000400000',          note: 'code (.text, .rodata) — non-PIE base; PIE + ASLR loads near 0x55..., randomised' },\n  data:          { range: '0x0000000000600000',          note: 'initialized globals (.data)' },\n  bss:           { range: '0x0000000000601000',          note: 'zero-filled uninitialized globals (.bss)' },\n  heap:          { range: '0x0000000000602000  ↑ grows up',  note: 'malloc / new — expands via brk/mmap' },\n  mmapRegion:    { range: '0x00007f0000000000 ↕',        note: 'shared libs, file mmap, anonymous mmap' },\n  stack:         { range: '0x00007fffffffffff ↓ grows down', note: 'thread stack — default 8 MB limit' },\n  kernelSpace:   { range: '0xffff800000000000 and up',   note: 'kernel — supervisor only, never user-accessible' },\n};\n\n// Address split for 4-level paging (48-bit virtual address)\n// Bits: [63..48]=sign extend  [47..39]=PGD  [38..30]=PUD  [29..21]=PMD  [20..12]=PT  [11..0]=offset\nfunction splitVirtualAddress(va) {\n  return {\n    pgdIndex: (va >> 39n) & 0x1FFn,   // bits 47-39 (9 bits)\n    pudIndex: (va >> 30n) & 0x1FFn,   // bits 38-30 (9 bits)\n    pmdIndex: (va >> 21n) & 0x1FFn,   // bits 29-21 (9 bits)\n    ptIndex:  (va >> 12n) & 0x1FFn,   // bits 20-12 (9 bits)\n    offset:   va & 0xFFFn,            // bits 11-0  (12 bits)\n  };\n}\n\n// Example: dissect virtual address 0x00007fff5fbf1234n\nconst result = splitVirtualAddress(0x00007fff5fbf1234n);\nconsole.log(result);\n// { pgdIndex: 255n, pudIndex: 509n, pmdIndex: 253n, ptIndex: 497n, offset: 564n }\n// offset 564 = 0x234 bytes into the 4 KB page",
+      "explanation": "BigInt literals (suffix `n`) let JavaScript do 64-bit arithmetic without losing precision. Each 9-bit index picks one of 512 entries in its level; the 12-bit offset is the byte inside the 4 KB page. 4 × 9 + 12 = 48 bits (a fifth level makes it 57). Real output: `{ pgdIndex: 255n, pudIndex: 509n, pmdIndex: 253n, ptIndex: 497n, offset: 564n }`."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: Meltdown and KPTI",
+      "content": "Mapping the kernel into every process (the layout section) relied on one promise: user code can never read Supervisor-only pages. In 2017 the **Meltdown** vulnerability broke it on many Intel CPUs, by leaking kernel data through speculative execution (the CPU running instructions ahead before checking permissions).\n\nThe fix was **KPTI** (Kernel Page Table Isolation): user mode gets a separate, minimal page table without the kernel, so every kernel entry and exit switches `CR3`. PCID avoids flushing the whole TLB on each switch, but system-call-heavy workloads still lost a few percent of speed. CPUs designed after Meltdown are not vulnerable and run without KPTI."
     },
     {
       "type": "key_takeaways",
       "items": [
-        "**Virtual memory** gives every process a private, isolated address space. The OS+MMU silently translate every virtual address to a physical RAM address, preventing processes from accessing each other's memory.",
-        "Memory is divided into fixed-size **pages** (typically 4 KB). A virtual address splits into a page number (translated by the page table) and a byte offset (passed through unchanged). Page tables store one entry per virtual page, not per byte.",
-        "The **TLB** is a hardware cache of recent translations. A TLB hit costs ~1–2 cycles; a TLB miss triggers a page-table walk (tens to hundreds of cycles); a major **page fault** costs disk I/O (tens of µs on NVMe, ms on HDD). ASID/PCID tags let TLB entries survive context switches. Locality is critical to TLB efficiency.",
-        "**Multi-level page tables** (4-level on x86-64, 5-level with 57-bit addresses on the newest servers) avoid allocating storage for the astronomically large flat tables a 64-bit space would require, by only creating intermediate nodes for address ranges actually in use.",
-        "**Demand paging** allocates physical frames lazily — `malloc` reserves virtual space instantly; physical RAM is only consumed when a page is first accessed (triggering a minor page fault). RSS tracks actual physical usage.",
-        "**Copy-on-write** makes `fork()` nearly instant: parent and child share physical frames read-only until a write triggers a per-page copy. Redis uses this for snapshot persistence; shells use it for command execution.",
-        "**Thrashing** occurs when the total working set of running processes exceeds physical RAM. The OS spends more time evicting and reloading pages than executing code. The cure is shrinking the working set, running fewer processes at once, or adding RAM — huge pages reduce TLB misses, not thrashing.",
-        "Linux **overcommits** by default; when touched memory exceeds RAM + swap (or a container's cgroup limit), the **OOM killer** SIGKILLs a victim — exit code 137 / `OOMKilled`."
+        "**Virtual memory** gives each process a private address space. The MMU translates every virtual address to a physical one using that process's **page table**, so processes cannot touch each other's memory.",
+        "Memory is split into **pages** (usually 4 KB) and **frames**. An address = page number + offset; only the page number is translated. With 4 KB pages the offset is the last 12 bits (last 3 hex digits).",
+        "A **page table entry** holds the frame number plus Present, Dirty, Accessed, permission and User/Supervisor bits. The CPU finds the current table through a register (`CR3` on x86), which the kernel changes on a process switch.",
+        "The **TLB** caches recent translations: a hit costs about 1–2 cycles, a miss costs a page-table walk (tens to hundreds of cycles), a major **page fault** costs disk I/O (tens of µs on SSD, ms on HDD). TLB reach = entries × page size; huge pages raise it.",
+        "Page faults are **minor** (no disk), **major** (read from disk) or **invalid** (SIGSEGV). **Demand paging** assigns frames on first touch, so RSS grows only as pages are used.",
+        "**Multi-level page tables** (4 levels for 48-bit addresses on x86-64, 5 levels for 57-bit) only create tables for regions in use; a flat table for a 64-bit space would be enormous.",
+        "When RAM is full the OS **evicts** pages (LRU approximations such as Clock), writing dirty ones to swap. **Thrashing** = working set bigger than RAM; fix it by shrinking the working set or adding RAM.",
+        "**Copy-on-write** makes `fork()` fast: pages are shared read-only and copied one at a time on write. Redis snapshots rely on it.",
+        "Linux **overcommits** memory; when touched memory exceeds RAM + swap (or a container limit), the **OOM killer** sends SIGKILL: exit code 137 / `OOMKilled`."
       ]
     }
   ],
@@ -427,7 +457,7 @@
         "To manage the disk read/write queue"
       ],
       "correct": 1,
-      "explanation": "The MMU is a hardware unit inside the CPU that intercepts every memory access and translates the virtual address the process uses into the physical address where the data actually lives in RAM, using the TLB and page tables."
+      "explanation": "The MMU is the part of the CPU that takes every virtual address a process uses and translates it to the physical address in RAM, using the TLB and the current process’s page table."
     },
     {
       "id": "q2",
@@ -440,7 +470,7 @@
         "Frame number and TLB index"
       ],
       "correct": 2,
-      "explanation": "For 4 KB (2^12) pages, the lower 12 bits are the byte offset within the page and pass through the MMU unchanged. The upper bits are the virtual page number, which is looked up in the page table to find the physical frame number."
+      "explanation": "With 4 KB (2¹²) pages, the lower 12 bits are the offset inside the page and pass through unchanged. The upper bits are the page number, looked up in the page table to find the frame. Example: 0x1A2C is page 0x1, offset 0xA2C."
     },
     {
       "id": "q3",
@@ -463,10 +493,10 @@
         "Multi-level tables enable faster TLB lookups",
         "Hardware MMUs only support walking four levels, not one",
         "Single-level tables cannot store permission bits",
-        "A flat table for 2^64 addresses would require petabytes of memory per process"
+        "A flat table for a 64-bit address space would need hundreds of gigabytes or more per process"
       ],
       "correct": 3,
-      "explanation": "A flat page table for a 64-bit address space (2^52 possible 4 KB pages) would need approximately 36 petabytes per process. Multi-level tables only allocate intermediate nodes for address regions that are actually in use, making the table proportional to the working set, not the total address space."
+      "explanation": "x86-64 uses 48-bit virtual addresses: 36 bits of page number, so a flat table would need 2³⁶ entries (512 GB per process); a full 2⁶⁴ space would need about 36 PB. Multi-level tables only create the small tables for regions actually in use."
     },
     {
       "id": "q5",
@@ -479,7 +509,7 @@
         "It copies only the stack pages; heap pages are always shared"
       ],
       "correct": 1,
-      "explanation": "COW marks all pages shared read-only in both parent and child page tables. Only when a process actually writes to a page does the MMU raise a protection fault, at which point the OS copies just that one page to a new frame. This makes fork() nearly instant regardless of process size."
+      "explanation": "COW marks all shared pages read-only in both page tables. Only when a process writes to a page does the MMU raise a fault; the OS then copies just that page into a new frame for the writer. So fork() is nearly instant regardless of process size."
     },
     {
       "id": "q6",
@@ -492,7 +522,7 @@
         "TLB invalidation storms caused by too many concurrent processes"
       ],
       "correct": 0,
-      "explanation": "Thrashing occurs when the combined working set of running processes exceeds physical RAM. The OS constantly evicts pages that are immediately needed again, resulting in near-continuous disk I/O and collapsing CPU utilization. Adding RAM or reducing the number of concurrent processes resolves it."
+      "explanation": "Thrashing happens when the combined working set of running processes is bigger than RAM. The OS keeps evicting pages that are needed again at once, so the disk is busy all the time and useful CPU work collapses. Running fewer processes at once or adding RAM fixes it."
     },
     {
       "id": "q7",
@@ -505,20 +535,20 @@
         "The OS begins evicting other processes to free 1 GB of RAM synchronously"
       ],
       "correct": 2,
-      "explanation": "Modern OSes use optimistic (lazy) allocation. malloc() reserves virtual address space and returns a pointer immediately. Physical frames are only committed when the process first touches each page (a minor page fault). This is why a process's virtual size can far exceed its RSS."
+      "explanation": "Linux allocates lazily (demand paging) and overcommits by default. malloc() reserves virtual addresses and returns at once; a frame is assigned only when each page is first touched (a minor page fault). That is why virtual size can far exceed RSS."
     },
     {
       "id": "q8",
       "question": "What does the TLB's 'reach' represent, and why does it matter for performance?",
       "type": "mcq",
       "options": [
-        "The maximum number of processes whose page tables can be cached simultaneously",
-        "The number of CPU cycles saved per TLB hit compared to a full page-table walk",
-        "The total physical memory addressable without a TLB miss, equal to TLB entries times page size",
+        "The maximum number of processes whose page tables can be cached at once",
+        "The number of CPU cycles saved per TLB hit compared to a page-table walk",
+        "The total memory covered without a TLB miss, equal to TLB entries times page size",
         "The distance in bytes between two consecutive TLB entries"
       ],
       "correct": 2,
-      "explanation": "TLB reach = number of TLB entries × page size. A 512-entry TLB with 4 KB pages covers only 2 MB. If a process's working set exceeds TLB reach, misses become frequent and expensive. Huge pages (2 MB) dramatically increase reach, reducing TLB miss rates for large workloads like databases."
+      "explanation": "TLB reach = number of TLB entries × page size. 512 entries with 4 KB pages cover only 2 MB. If a program’s working set is bigger, TLB misses become frequent. Huge pages (2 MB) raise the reach a lot, which helps databases and other large workloads."
     },
     {
       "id": "q9",
@@ -531,20 +561,20 @@
         "To indicate that a page has been written since it was loaded, meaning it must be saved to disk before eviction"
       ],
       "correct": 3,
-      "explanation": "The Dirty bit is set by the MMU when a process writes to a page. During eviction, only dirty pages need to be written to swap or a backing file — clean pages (like read-only code) can simply be discarded and re-read from their original source if needed later."
+      "explanation": "The MMU sets the Dirty bit when a process writes to a page. On eviction, only dirty pages must be written to swap or their file; clean pages (like program code) are simply dropped and re-read from their source if needed."
     },
     {
       "id": "q10",
       "question": "Why does the Linux kernel map its own address space into every process's page table, marked as Supervisor-only?",
       "type": "mcq",
       "options": [
-        "So the kernel can execute system calls without switching to a separate kernel process",
+        "So a system call can switch to kernel mode without changing the page table (CR3) and flushing the TLB",
         "To allow user processes to read kernel data structures directly for performance",
         "Because the kernel occupies the lower half of the 64-bit address space",
-        "To enable the kernel to evict process pages without changing CR3"
+        "So user processes can call kernel functions directly, without a system call instruction"
       ],
       "correct": 0,
-      "explanation": "Mapping kernel space into every process's page table (but marking it Supervisor-only) means a system call can transition from user mode to kernel mode without changing CR3 — avoiding a TLB flush. Only the CPU privilege level changes. The Meltdown vulnerability broke this by leaking kernel data via speculative execution, prompting KPTI, which uses separate user and kernel page tables and switches CR3 on every kernel entry and exit (PCID avoids most of the resulting TLB flushes)."
+      "explanation": "Because the kernel is already in every process’s page table (marked Supervisor-only, so user code cannot touch it), a system call only changes the CPU privilege level: CR3 stays the same and the TLB is not flushed. Meltdown broke the Supervisor-only protection on many CPUs, leading to KPTI, which uses separate user and kernel page tables and switches CR3 on every kernel entry and exit."
     }
   ]
 }

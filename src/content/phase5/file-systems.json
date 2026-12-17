@@ -4,22 +4,318 @@
   "phase": 5,
   "week": 19,
   "icon": "database",
-  "tagline": "How a block device becomes named files: inodes, links, extents, the page cache, fsync, journaling vs copy-on-write, and SSD realities",
-  "readTime": "~27 min",
+  "tagline": "How a disk of numbered blocks becomes named files: one open() and read() traced end to end, then inodes, links, file descriptors, extents, the page cache, fsync, journaling and copy-on-write.",
+  "readTime": "~32 min",
   "sections": [
     {
       "type": "intro",
-      "content": "A disk, whether a spinning platter or an NVMe SSD, is a huge numbered array of fixed-size blocks. It knows nothing about names, folders, owners, or where one file ends and the next begins. The **file system** turns that array into the abstraction every program relies on: named files holding byte streams, directories in a tree, permissions, timestamps, and a promise that what you wrote will still be there after a reboot (with some important fine print).\n\nThat fine print is where engineers get burned. `write()` returning success does **not** mean your data is on disk. It means it's in RAM, in the **page cache**, and the kernel will write it out \"soon.\" Renaming a file over another is atomic; writing a file in place is not. Deleting a file that a process still has open doesn't free any space. A hard link and a symlink look identical in a file manager and behave completely differently. And on an SSD, the drive itself runs a hidden log-structured file system underneath yours.\n\nWhether you're debugging \"disk full but `du` says otherwise,\" writing a config file that must never be half-written, or picking a file system for a database server, these are the mechanics underneath."
+      "content": "You run `echo hello > notes.txt`, then `cat notes.txt`, and `hello` comes back. In between, the text went onto a device that knows nothing about names or folders: a disk, spinning platter or NVMe SSD, is a huge numbered array of fixed-size blocks. The **file system** turns that array into what every program relies on: named files holding bytes, directories in a tree, permissions, timestamps, and a promise that your data survives a reboot (with important fine print).\n\nThe fine print is where engineers get burned. `write()` returning success does **not** mean your data is on disk: it is in RAM, in the **page cache** (the kernel's in-memory copy of file data), and reaches the disk \"soon\". Renaming a file over another is atomic; writing a file in place is not. Deleting a file that a process still has open frees no space. A hard link and a symlink look the same in a file manager and behave completely differently.\n\nThis chapter first follows one `open()` and `read()` of a 6-byte file, `/home/ana/notes.txt`, through every kernel structure it touches. Then it names those structures, and moves on to durability: `fsync`, journaling, copy-on-write. It builds on [System Calls, Interrupts & I/O](/phase/phase5/system-calls-and-interrupts) (system calls, file descriptors, DMA) and [Virtual Memory](/phase/phase5/virtual-memory) (pages)."
     },
     {
       "type": "analogy",
-      "title": "The Library Catalogue",
+      "title": "The library catalogue",
       "content": "Think of a big library. The **shelves** are the disk's **blocks**. Each book has an **accession record** in the back office — the **inode** — listing owner, size, timestamps and exactly which shelf slots hold its pages, but **no title**. The **card catalogue** drawers are **directories**: each card (a **directory entry**) just says \"*The Hobbit* → record #4711.\"\n\nTwo cards pointing at the same record are a **hard link**: same book, two names, pulped only when the last card is gone and nobody is still reading it. A **symbolic link** is a card saying \"see the card *Fantasy/The Hobbit*\"; remove that card and yours leads nowhere. Returned pages waiting on a cart before re-shelving are the **page cache**: a flood (power failure) loses them unless you insisted they be shelved now (`fsync`)."
     },
     {
       "type": "explanation",
-      "title": "Files, Directories, Inodes, and Directory Entries",
-      "content": "To a program, a **file** is a named, growable **sequence of bytes** with metadata. Unix deliberately imposes no record structure. A **directory** is a special file whose contents are a list of **(name → inode number)** entries.\n\nThe **inode** (index node) is the file's real identity. On ext4 it is 256 bytes by default and holds:\n- **type and permission bits** (regular file, directory, symlink, device, socket, FIFO; `rwx` for user/group/other; setuid/setgid/sticky)\n- **owner** UID and GID\n- **size** in bytes and the number of blocks actually allocated (these differ for sparse files)\n- **timestamps**: `atime` (last access), `mtime` (content modified), `ctime` (inode changed, *not* \"created\"), and on ext4/Btrfs/XFS/APFS a birth time\n- **link count**: how many directory entries point at this inode\n- **where the data lives**: block pointers or, on ext4, the root of an extent tree\n\nWhat the inode does **not** contain is the file's **name**. Names live only in directory entries. An ext4 entry stores an inode number, a file type hint, the name length, and the name itself (up to 255 bytes). Large directories are indexed with a hashed B-tree (*htree*), so lookups stay fast with millions of entries.\n\n**Path resolution**: to open `/home/ana/notes.txt`, the kernel starts at the root directory's inode (inode 2 on ext4), looks up `home` in its entries to get an inode number, loads that inode, checks you have search (`x`) permission, looks up `ana`, and so on, one component at a time. It follows symlinks (Linux gives up after 40 with `ELOOP`) and crosses mount points along the way. A **dentry cache** keeps recently resolved path components in RAM, so the second `open()` of the same path rarely touches the disk.\n\nSome consequences:\n- **Renaming a file within a file system is cheap and atomic**: it rewrites directory entries, not data.\n- **Inodes can run out before space does.** ext4 fixes the inode count at `mkfs` time. Millions of tiny files (mail spools, `node_modules`, cache directories) can exhaust inodes with gigabytes still free. `df -i` shows it. XFS and Btrfs allocate inodes dynamically.\n- **`ctime` isn't creation time**, and `chmod` updates it. Use the birth time (`stat -c %w`) where it is supported."
+      "title": "Five terms before the example",
+      "content": "- **Block**: the unit a disk is read and written in, a fixed-size chunk (usually 4 KiB). To the hardware, a disk is just a numbered array of blocks.\n- **File system**: an on-disk format plus the kernel code that turns those blocks into named files and folders (ext4 and XFS on Linux, APFS on macOS, NTFS on Windows).\n- **Inode** (index node): a small record describing one file: type, size, owner, permissions, timestamps, and which blocks hold its data. It has a number, but **no name**.\n- **Directory**: a special file whose content is a list of **directory entries**, each one a pair *name → inode number*.\n- **File descriptor (fd)**: the small integer `open()` returns, from [System Calls, Interrupts & I/O](/phase/phase5/system-calls-and-interrupts); 0, 1 and 2 are stdin, stdout and stderr. This chapter shows what stands behind the number.\n\nThe **page cache** from the intro also appears. It holds file data in RAM in 4 KiB memory **pages**, the same unit as in [Virtual Memory](/phase/phase5/virtual-memory); with 4 KiB blocks, one page holds one block. (\"Page\" and \"block\" mean other things inside an SSD; the SSD section warns when that switch happens.)"
+    },
+    {
+      "type": "walkthrough",
+      "title": "Opening and reading one file, step by step",
+      "caption": "One open() and two read() calls on /home/ana/notes.txt, a 6-byte file holding \"hello\" and a newline. The top row is per-open state in the kernel; the bottom row is where names and data live. Dots show what moves on each step.",
+      "nodes": [
+        {
+          "id": "proc",
+          "label": "Process",
+          "sub": "fd table",
+          "x": 60,
+          "y": 50
+        },
+        {
+          "id": "ofd",
+          "label": "Open file",
+          "sub": "offset",
+          "x": 200,
+          "y": 50
+        },
+        {
+          "id": "inode",
+          "label": "Inode",
+          "sub": "#1311102",
+          "x": 340,
+          "y": 50
+        },
+        {
+          "id": "dir",
+          "label": "Directories",
+          "sub": "name → inode",
+          "kind": "db",
+          "x": 60,
+          "y": 190
+        },
+        {
+          "id": "cache",
+          "label": "Page cache",
+          "sub": "in RAM",
+          "kind": "db",
+          "x": 200,
+          "y": 190
+        },
+        {
+          "id": "disk",
+          "label": "Disk",
+          "sub": "data blocks",
+          "kind": "db",
+          "x": 340,
+          "y": 190
+        }
+      ],
+      "steps": [
+        {
+          "title": "open() starts at the root",
+          "content": "Your program calls `open(\"/home/ana/notes.txt\", O_RDONLY)`. The kernel starts at the root directory (inode 2 on ext4) and looks up the name `home` among its directory entries: inode 1310721.",
+          "show": [
+            "proc",
+            "ofd",
+            "inode",
+            "dir",
+            "cache",
+            "disk"
+          ],
+          "edges": [
+            {
+              "from": "proc",
+              "to": "dir",
+              "flow": "forward",
+              "label": "open()"
+            }
+          ],
+          "state": {
+            "ofd": "dim",
+            "inode": "dim",
+            "cache": "dim",
+            "disk": "dim",
+            "dir": "hot"
+          },
+          "tags": {
+            "dir": "home → 1310721"
+          }
+        },
+        {
+          "title": "One directory per path component",
+          "content": "It loads directory 1310721 and looks up `ana` (→ 1311045), then loads that one and looks up `notes.txt` (→ 1311102). At each directory it checks that you have `x` (search) permission. This walk is called **path resolution**.",
+          "show": [
+            "proc",
+            "ofd",
+            "inode",
+            "dir",
+            "cache",
+            "disk"
+          ],
+          "edges": [
+            {
+              "from": "dir",
+              "to": "inode",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "proc": "dim",
+            "ofd": "dim",
+            "cache": "dim",
+            "disk": "dim",
+            "dir": "hot"
+          },
+          "tags": {
+            "dir": "notes.txt→1311102"
+          }
+        },
+        {
+          "title": "The inode: everything but the name",
+          "content": "Inode 1311102 holds the file type and permissions, the owner, the size (6 bytes), timestamps, the link count (1: one name points at it) and where the data lives: an **extent** saying \"one block, at block number such-and-such on disk\".",
+          "show": [
+            "proc",
+            "ofd",
+            "inode",
+            "dir",
+            "cache",
+            "disk"
+          ],
+          "edges": [
+            {
+              "from": "inode",
+              "to": "disk",
+              "flow": "forward",
+              "label": "extent"
+            }
+          ],
+          "state": {
+            "proc": "dim",
+            "ofd": "dim",
+            "dir": "dim",
+            "cache": "dim",
+            "inode": "hot"
+          },
+          "tags": {
+            "inode": "6 bytes, 1 link"
+          }
+        },
+        {
+          "title": "A new open file description",
+          "content": "The kernel creates an **open file description**: a small kernel record holding the current **offset** (0, the start of the file), the access mode (read-only) and a pointer to the inode.",
+          "show": [
+            "proc",
+            "ofd",
+            "inode",
+            "dir",
+            "cache",
+            "disk"
+          ],
+          "edges": [
+            {
+              "from": "ofd",
+              "to": "inode",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "proc": "dim",
+            "dir": "dim",
+            "cache": "dim",
+            "disk": "dim",
+            "ofd": "hot"
+          },
+          "tags": {
+            "ofd": "offset 0, read"
+          }
+        },
+        {
+          "title": "fd 3 goes back to the program",
+          "content": "It stores a pointer to that description in the process’s **file descriptor table**, in the lowest free slot. Slots 0, 1 and 2 are taken by stdin, stdout and stderr, so the slot is 3, and `open()` returns 3.",
+          "show": [
+            "proc",
+            "ofd",
+            "inode",
+            "dir",
+            "cache",
+            "disk"
+          ],
+          "edges": [
+            {
+              "from": "proc",
+              "to": "ofd",
+              "flow": "forward",
+              "label": "fd 3"
+            }
+          ],
+          "state": {
+            "inode": "dim",
+            "dir": "dim",
+            "cache": "dim",
+            "disk": "dim",
+            "proc": "hot"
+          },
+          "tags": {
+            "proc": "fd 3"
+          }
+        },
+        {
+          "title": "read(): a page-cache miss",
+          "content": "The program calls `read(3, buf, 100)`. fd 3 → description (offset 0) → inode → data block. The block is not in the **page cache**, so the kernel reads it from disk into the cache (the DMA path from the previous chapter) while the thread sleeps.",
+          "show": [
+            "proc",
+            "ofd",
+            "inode",
+            "dir",
+            "cache",
+            "disk"
+          ],
+          "edges": [
+            {
+              "from": "disk",
+              "to": "cache",
+              "flow": "forward",
+              "label": "read block"
+            }
+          ],
+          "state": {
+            "proc": "dim",
+            "ofd": "dim",
+            "inode": "dim",
+            "dir": "dim",
+            "cache": "hot"
+          },
+          "tags": {
+            "cache": "miss"
+          }
+        },
+        {
+          "title": "Copy out, move the offset",
+          "content": "The 6 bytes `hello` + newline are copied into `buf`, `read()` returns 6, and the description’s offset moves to 6. The next `read(3, …)` starts at byte 6, finds the end of the file and returns 0: that is how a program sees end-of-file.",
+          "show": [
+            "proc",
+            "ofd",
+            "inode",
+            "dir",
+            "cache",
+            "disk"
+          ],
+          "edges": [
+            {
+              "from": "cache",
+              "to": "proc",
+              "flow": "forward",
+              "label": "6 bytes"
+            }
+          ],
+          "state": {
+            "inode": "dim",
+            "dir": "dim",
+            "disk": "dim",
+            "proc": "hot"
+          },
+          "tags": {
+            "proc": "read → 6",
+            "ofd": "offset 6"
+          }
+        },
+        {
+          "title": "Run it again: all hits",
+          "content": "Run the program again a moment later. The name lookups come from the **dentry cache** (recently resolved names kept in RAM) and the data from the page cache, so the disk is not touched at all. That is why the second run of almost anything is faster.",
+          "show": [
+            "proc",
+            "ofd",
+            "inode",
+            "dir",
+            "cache",
+            "disk"
+          ],
+          "edges": [
+            {
+              "from": "cache",
+              "to": "proc",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "ofd": "dim",
+            "inode": "dim",
+            "disk": "dim",
+            "cache": "hot"
+          },
+          "tags": {
+            "cache": "hit",
+            "dir": "dentry cache"
+          }
+        }
+      ]
+    },
+    {
+      "type": "explanation",
+      "title": "Name and generalise: inodes and directory entries",
+      "content": "To a program, a **file** is a named, growable **sequence of bytes** with metadata. Unix deliberately imposes no record structure. A **directory** is a special file whose contents are a list of **(name → inode number)** entries.\n\nThe **inode** (index node) is the file's real identity. On ext4 it is 256 bytes by default and holds:\n- **type and permission bits** (regular file, directory, symlink, device, socket, FIFO; `rwx` for user/group/other; setuid/setgid/sticky)\n- **owner** UID and GID\n- **size** in bytes and the number of blocks actually allocated (these differ for sparse files)\n- **timestamps**: `atime` (last access), `mtime` (content modified), `ctime` (inode changed, *not* \"created\"), and on ext4/Btrfs/XFS/APFS a birth time\n- **link count**: how many directory entries point at this inode\n- **where the data lives**: block pointers or, on ext4, the root of an extent tree\n\nWhat the inode does **not** contain is the file's **name**. Names live only in directory entries. An ext4 entry stores an inode number, a file type hint, the name length, and the name itself (up to 255 bytes). Large directories are indexed with a hashed B-tree (*htree*), so lookups stay fast with millions of entries.\n\n**Path resolution**, in general: as in the walkthrough, to open `/home/ana/notes.txt` the kernel starts at the root directory's inode (inode 2 on ext4), looks up `home` in its entries to get an inode number, loads that inode, checks you have search (`x`) permission, looks up `ana`, and so on, one component at a time. It follows symlinks (Linux gives up after 40 with `ELOOP`) and crosses mount points along the way. A **dentry cache** keeps recently resolved path components in RAM, so the second `open()` of the same path rarely touches the disk.\n\nSome consequences:\n- **Renaming a file within a file system is cheap and atomic**: it rewrites directory entries, not data.\n- **Inodes can run out before space does.** ext4 fixes the inode count at `mkfs` time. Millions of tiny files (mail spools, `node_modules`, cache directories) can exhaust inodes with gigabytes still free. `df -i` shows it. XFS and Btrfs allocate inodes dynamically.\n- **`ctime` isn't creation time**, and `chmod` updates it. Use the birth time (`stat -c %w`) where it is supported."
     },
     {
       "type": "diagram",
@@ -28,20 +324,8 @@
     },
     {
       "type": "explanation",
-      "title": "Hard Links vs Symbolic Links",
-      "content": "**A hard link is just another directory entry pointing at the same inode.** `ln original.txt hard.txt` adds a name and increments the inode's link count. Neither name is the \"real\" one: they are perfectly equal. Editing through either name changes the same data. Deleting one name (`rm` calls `unlink()`) removes that entry and decrements the count. **The data is freed only when the link count reaches 0 *and* no process has the file open.**\n\nHard-link rules:\n- **Same file system only.** Inode numbers are only meaningful within one file system.\n- **No hard links to directories** (except the automatic `.` and `..`), since they could create cycles that break tree traversal and `fsck`. That's why a directory's link count is 2 + its number of subdirectories: its own name, its `.`, and each child's `..`.\n- Typical uses: backup tools like `rsync --link-dest` and Time Machine-style snapshots, which share unchanged files between snapshots; package stores like pnpm, which hard-link packages from a global store into each project's `node_modules`.\n\n**A symbolic (soft) link is a separate small file whose content is a path.** `ln -s original.txt soft.txt` creates a new inode of type symlink containing the text `original.txt`. On ext4, targets shorter than 60 bytes are stored inside the inode itself (a \"fast symlink\", which uses 0 data blocks). The kernel substitutes the path during resolution.\n\nSymlink properties:\n- **Can cross file systems** and **can point to directories**.\n- **Can dangle**: delete or rename the target and the symlink points at nothing (`ENOENT` when followed).\n- **Relative targets resolve relative to the symlink's own directory**, not your current directory. This is a classic deployment bug when a symlink is moved.\n- Permissions on the symlink itself are ignored; the target's permissions apply.\n- Used for `current -> releases/2026-10-26` deploy switches (swap atomically with `ln -sfn` to a temp name plus `rename`), `/usr/bin/python3 -> python3.13`, and `node_modules/.bin` entries.\n\n**Deleted but still open**: because space is freed only when the last open fd closes, a process holding a deleted 50 GB log file keeps that space allocated. `df` says the disk is full while `du` can't find the files. Find them with `lsof +L1` (open files with link count < 1), and free the space by restarting or signalling the process, or by truncating through `/proc/<pid>/fd/N`."
-    },
-    {
-      "type": "code_example",
-      "language": "bash",
-      "label": "Example",
-      "code": "$ echo \"hello\" > original.txt\n$ ln original.txt hard.txt          # hard link: new name, same inode\n$ ln -s original.txt soft.txt       # symlink: new inode containing a path\n\n$ ls -li original.txt hard.txt soft.txt\n2913582 -rw-r--r--  2 root root  6 Oct 26 03:48 hard.txt\n2913582 -rw-r--r--  2 root root  6 Oct 26 03:48 original.txt\n2913585 lrwxrwxrwx  1 root root 12 Oct 26 03:48 soft.txt -> original.txt\n#  ^ inode number      ^ link count = 2 for the shared inode\n\n$ stat -c \"%n inode=%i links=%h size=%s blocks=%b\" original.txt soft.txt\noriginal.txt inode=2913582 links=2 size=6 blocks=8\nsoft.txt inode=2913585 links=1 size=12 blocks=0     # 12 = strlen(\"original.txt\"); fast symlink, 0 blocks\n\n$ rm original.txt                   # removes ONE name; the inode survives\n$ cat hard.txt\nhello\n$ cat soft.txt\ncat: can't open 'soft.txt': No such file or directory     # dangling symlink\n$ stat -c \"%n links=%h\" hard.txt\nhard.txt links=1\n\n$ mkdir d d/sub1 d/sub2; stat -c \"%n links=%h\" d\nd links=4                           # \"d\" in parent + \"d/.\" + \"sub1/..\" + \"sub2/..\"\n\n$ df -i /                           # inode usage can hit 100% before space does\nFilesystem      Inodes   IUsed    IFree IUse% Mounted on\noverlay        3907584 1159825  2747759   30% /",
-      "explanation": "Captured on Linux (busybox `ls`, abridged). The hard link shares inode `2913582`, so the link count is 2, and removing `original.txt` only removes one name, so `hard.txt` still reads \"hello\". The symlink has its own inode, its size is the length of the path it stores, and it dangles once the target name is gone. A directory's link count is 2 + its number of subdirectories. On macOS, use `stat -f \"%N inode=%i links=%l\"` instead of `stat -c`."
-    },
-    {
-      "type": "explanation",
-      "title": "File Descriptors and the Open File Table",
-      "content": "`open()` returns a small integer, a **file descriptor** (fd). Behind that integer are **three levels of kernel tables**, and knowing which level holds what explains many surprising behaviours:\n\n1. **Per-process file descriptor table**: fd number → pointer to an open file description, plus the per-fd `FD_CLOEXEC` flag. fds 0, 1, and 2 are stdin, stdout, and stderr. `open()` always returns the **lowest free number**, which is how shells implement `2>&1` and redirection (close, then dup into a specific slot).\n2. **System-wide open file table** (Linux `struct file`, called an *open file description* by POSIX): the **current offset**, the access mode (read/write), status flags (`O_APPEND`, `O_NONBLOCK`), and a reference count. Each `open()` call creates a new one.\n3. **The inode (in-memory vnode)**: the file itself, with its size, permissions, data location, and lock state. It is shared by everyone with the file open.\n\nWho shares what:\n- **Two separate `open()` calls** on the same file give two descriptions, so each has an **independent offset**.\n- **`dup()`/`dup2()`** create a new fd pointing at the **same description**, so they share an offset. Reading through one advances the other.\n- **`fork()`** copies the fd table, so parent and child **share descriptions and offsets**. That's why parent and child writing to the same inherited stdout don't overwrite each other: they advance a shared offset.\n- **`O_APPEND`**: each `write()` atomically moves to the current end of file first, which is why multiple processes can append to one log file safely (each `write()` call lands intact for typical small writes to local file systems).\n\nEverything goes through fds: regular files, directories, pipes, sockets, `epoll` instances, `eventfd`, timers, even process handles (`pidfd`). Each process has a limit (`ulimit -n`, often a soft limit of 1024 by default), and hitting it gives **`EMFILE: too many open files`**, a classic production incident for servers that leak sockets or open a file per request without closing it. Inspect with `ls -l /proc/<pid>/fd` or `lsof -p <pid>`. Use `O_CLOEXEC` (the default in Node.js, Python 3.4+, and Go) so fds don't leak into child processes started with `exec`."
+      "title": "Three tables behind every file descriptor",
+      "content": "`open()` returns a **file descriptor** (fd), the small integer from [System Calls, Interrupts & I/O](/phase/phase5/system-calls-and-interrupts). The walkthrough followed one fd to the data; here is the general picture. Behind the integer are **three levels of kernel tables**, and knowing which level holds what explains many surprising behaviours:\n\n1. **Per-process file descriptor table**: fd number → pointer to an open file description, plus the per-fd `FD_CLOEXEC` flag. fds 0, 1, and 2 are stdin, stdout, and stderr. `open()` always returns the **lowest free number**, which is how shells implement `2>&1` and redirection (close, then dup into a specific slot).\n2. **System-wide open file table** (Linux `struct file`, called an *open file description* by POSIX): the **current offset**, the access mode (read/write), status flags (`O_APPEND`, `O_NONBLOCK`), and a reference count. Each `open()` call creates a new one.\n3. **The inode (in-memory vnode)**: the file itself, with its size, permissions, data location, and lock state. It is shared by everyone with the file open.\n\nWho shares what:\n- **Two separate `open()` calls** on the same file give two descriptions, so each has an **independent offset**.\n- **`dup()`/`dup2()`** create a new fd pointing at the **same description**, so they share an offset. Reading through one advances the other.\n- **`fork()`** copies the fd table, so parent and child **share descriptions and offsets**. That's why parent and child writing to the same inherited stdout don't overwrite each other: they advance a shared offset.\n- **`O_APPEND`**: each `write()` atomically moves to the current end of file first, which is why multiple processes can append to one log file safely (each `write()` call lands intact for typical small writes to local file systems).\n\nEverything goes through fds: regular files, directories, pipes, sockets, `epoll` instances, `eventfd`, timers, even process handles (`pidfd`). Each process has a limit (`ulimit -n`, often a soft limit of 1024 by default), and hitting it gives **`EMFILE: too many open files`**, a classic production incident for servers that leak sockets or open a file per request without closing it. Inspect with `ls -l /proc/<pid>/fd` or `lsof -p <pid>`. Use `O_CLOEXEC` (the default in Node.js, Python 3.4+, and Go) so fds don't leak into child processes started with `exec`."
     },
     {
       "type": "diagram",
@@ -51,43 +335,55 @@
     {
       "type": "code_example",
       "language": "python",
-      "label": "Example",
+      "label": "Who shares an offset?",
       "code": "# fd -> open file description (holds the offset) -> inode.  Who shares what?\nimport os, tempfile\n\npath = os.path.join(tempfile.mkdtemp(), \"demo.txt\")\nwith open(path, \"w\") as f:\n    f.write(\"ABCDEFGHIJ\")\n\na = os.open(path, os.O_RDONLY)\nb = os.open(path, os.O_RDONLY)      # second open(): NEW open file description\nc = os.dup(a)                       # dup(): new fd, SAME open file description as a\nprint(\"fds:\", a, b, c)\n\nprint(\"read a :\", os.read(a, 3))    # b'ABC'  -> offset of a's description is now 3\nprint(\"read b :\", os.read(b, 3))    # b'ABC'  -> b has its own offset\nprint(\"read c :\", os.read(c, 3))    # b'DEF'  -> c shares a's offset!\n\npid = os.fork()                     # child inherits copies of the fd table entries,\nif pid == 0:                        # pointing at the SAME open file descriptions\n    os.read(a, 2)                   # child consumes \"GH\" through the shared description\n    os._exit(0)\nos.waitpid(pid, 0)\nprint(\"parent a after child read:\", os.read(a, 2))   # b'IJ'\n\nprint(\"same inode?\", os.fstat(a).st_ino == os.fstat(b).st_ino)  # True\nfor fd in (a, b, c):\n    os.close(fd)",
-      "explanation": "Run on both macOS and Linux with identical output: `fds: 3 4 5`, then `read a : b'ABC'`, `read b : b'ABC'`, `read c : b'DEF'`, `parent a after child read: b'IJ'`, and `same inode? True`. `b` came from a second `open()`, so it has its own offset and reads `ABC` again. `c` is a `dup()` of `a`, so they share one description and `c` continues at `DEF`. After `fork()`, the child's read of `GH` through its copy of fd `a` moved the **parent's** offset too, because both fd tables point at the same open file description. This is exactly why a forked worker that `lseek`s a shared fd can confuse its parent, and why you usually open files *after* forking."
+      "explanation": "A new example file, `demo.txt` with the 10 bytes `ABCDEFGHIJ`, so that each read of 2 or 3 bytes shows exactly where every offset is. Output, identical on macOS and Linux:\n\n```text\nfds: 3 4 5\nread a : b'ABC'\nread b : b'ABC'\nread c : b'DEF'\nparent a after child read: b'IJ'\nsame inode? True\n```\n\n`b` came from a second `open()`, so it has its own offset and reads `ABC` again. `c` is a `dup()` of `a`, so they share one description and `c` continues at `DEF`. After `fork()`, the child's read of `GH` through its copy of fd `a` moved the **parent's** offset too, because both fd tables point at the same open file description. This is exactly why a forked worker that `lseek`s a shared fd can confuse its parent, and why you usually open files *after* forking."
     },
     {
       "type": "explanation",
-      "title": "Allocating Blocks: Contiguous, Linked, Indexed, Extents",
-      "content": "How does a file system record which blocks belong to a file? Four classic designs:\n\n| Method | How it works | Pros | Cons | Used by |\n|---|---|---|---|---|\n| **Contiguous** | (start, length) per file | Fastest sequential and random reads; tiny metadata | External fragmentation; files can't grow easily | ISO 9660 (CD-ROMs), some real-time systems |\n| **Linked** | Each block (or a table entry) points to the next | No external fragmentation; easy growth | Random access is O(n); one bad pointer loses the rest of the chain | **FAT**: the chain lives in the File Allocation Table |\n| **Indexed** | Inode holds block pointers, with indirect blocks for large files | Fast random access | Metadata grows with file size; one pointer per block | ext2/ext3, classic Unix |\n| **Extents** | List of (logical start, physical start, length) runs | Compact for large contiguous files; fast | Fragmented files need many extents (stored in a tree) | **ext4, XFS, Btrfs, NTFS, APFS** |\n\n**Indexed allocation in numbers.** ext2/ext3 inodes have 12 direct pointers, 1 single-indirect, 1 double-indirect, and 1 triple-indirect. With 4 KiB blocks and 4-byte pointers, an indirect block holds 1024 pointers, so a file can address (12 + 1024 + 1024² + 1024³) × 4 KiB ≈ **4 TiB**. Small files need no indirect blocks at all, which is fast for the common case, but a 1 GiB file needs 262,144 individual pointers.\n\n**Extents fix that.** An ext4 extent describes up to 32,768 contiguous blocks (**128 MiB** with 4 KiB blocks), so a contiguous 1 GiB file needs just **8 extents**. Four fit directly in the inode; beyond that, ext4 builds a small **extent tree**. XFS extents can be much longer.\n\n**FAT** deserves a note because it's still everywhere (USB sticks, SD cards, EFI system partitions): the table is an array with one entry per cluster, each holding the next cluster number (or end-of-chain). FAT32 limits files to **4 GiB**, which is why cameras and large USB drives use **exFAT**.\n\n**Delayed allocation** (ext4, XFS, Btrfs) waits to choose physical blocks until data is written back from the page cache, when the final size is better known. That produces larger, more contiguous extents. (It also made the \"zero-length file after crash\" problem worse, as you'll see in the durability section.)\n\n**Free-space management** is the mirror problem: finding free blocks quickly.\n- **Bitmaps**: 1 bit per block. One 4 KiB bitmap block covers 32,768 blocks (128 MiB). ext4 divides the disk into **block groups**, each with its own block bitmap, inode bitmap, and inode table, to keep a file's inode near its data.\n- **Free lists**: a linked list of free blocks (early Unix). Simple, but scattered.\n- **B-trees of free extents**: XFS keeps two B+ trees per allocation group, one indexed by start block and one by length, so \"find a free run of 500 blocks near X\" is fast.\n- **Space maps**: ZFS records allocations and frees as an append-only log per region and condenses it periodically.\n\nFile systems slow down and fragment as they fill. Keep general-purpose volumes below about 80–90% full. ext4 reserves 5% for root by default so the system can still log and recover when users fill the disk."
-    },
-    {
-      "type": "explanation",
-      "title": "The Page Cache and Write-Back",
-      "content": "Linux (like every modern OS) keeps file data in RAM in the **page cache**, a unified cache shared by `read()`/`write()`, `mmap`, and executables. \"Free\" memory that `free -h` reports under `buff/cache` is mostly page cache, and it's reclaimed instantly when programs need memory.\n\n**Reads**: if the pages are cached (a **hit**), `read()` is a memory copy. That costs microseconds instead of the ~10–100 µs of an NVMe read or ~5–10 ms of a disk seek. On a **miss**, the kernel issues I/O and the thread sleeps. **Readahead** detects sequential access and fetches the following blocks before they're asked for.\n\n**Writes**: `write()` copies your bytes into the page cache, marks those pages **dirty**, and **returns immediately**. The data is *not* on disk yet. Kernel flusher threads write dirty pages back later, triggered by these Linux defaults:\n\n| Sysctl | Default | Meaning |\n|---|---|---|\n| `vm.dirty_expire_centisecs` | 3000 (30 s) | Dirty data older than this gets written back |\n| `vm.dirty_writeback_centisecs` | 500 (5 s) | How often flusher threads wake up |\n| `vm.dirty_background_ratio` | 10% | Start background write-back above this much dirty memory |\n| `vm.dirty_ratio` | 20% | Writers are throttled (blocked inside `write()`) above this |\n\nOn ext4 the journal also commits metadata every 5 seconds (`commit=5`). So after a power cut, **up to ~30 seconds of \"successful\" writes can simply be gone** unless the application asked for durability.\n\nWrite-back is why `cp` of a large file \"finishes\" instantly and then `umount` or ejecting a USB stick takes a minute. It's also why a burst of writes can suddenly stall a process: it hit `dirty_ratio` and is now paying for everyone's write-back. Databases often bypass the cache with **`O_DIRECT`** (DMA straight between their own buffers and the device) because they manage their own buffer pools and want predictable I/O."
+      "title": "Hard links vs symbolic links",
+      "content": "**A hard link is just another directory entry pointing at the same inode.** `ln original.txt hard.txt` adds a name and increments the inode's link count. Neither name is the \"real\" one: they are perfectly equal. Editing through either name changes the same data. Deleting one name (`rm` calls `unlink()`) removes that entry and decrements the count. **The data is freed only when the link count reaches 0 *and* no process has the file open.**\n\nHard-link rules:\n- **Same file system only.** Inode numbers are only meaningful within one file system.\n- **No hard links to directories** (except the automatic `.` and `..`), since they could create cycles that break tree traversal and `fsck`. That's why a directory's link count is 2 + its number of subdirectories: its own name, its `.`, and each child's `..`.\n- Typical uses: backup tools like `rsync --link-dest` and Time Machine-style snapshots, which share unchanged files between snapshots; package stores like pnpm, which hard-link packages from a global store into each project's `node_modules`.\n\n**A symbolic (soft) link is a separate small file whose content is a path.** `ln -s original.txt soft.txt` creates a new inode of type symlink containing the text `original.txt`. On ext4, targets shorter than 60 bytes are stored inside the inode itself (a \"fast symlink\", which uses 0 data blocks). The kernel substitutes the path during resolution.\n\nSymlink properties:\n- **Can cross file systems** and **can point to directories**.\n- **Can dangle**: delete or rename the target and the symlink points at nothing (`ENOENT` when followed).\n- **Relative targets resolve relative to the symlink's own directory**, not your current directory. This is a classic deployment bug when a symlink is moved.\n- Permissions on the symlink itself are ignored; the target's permissions apply.\n- Used for `current -> releases/2026-10-26` deploy switches (swap atomically with `ln -sfn` to a temp name plus `rename`), `/usr/bin/python3 -> python3.13`, and `node_modules/.bin` entries.\n\n**Deleted but still open**: because space is freed only when the last open fd closes, a process holding a deleted 50 GB log file keeps that space allocated. `df` says the disk is full while `du` can't find the files. Find them with `lsof +L1` (open files with link count < 1), and free the space by restarting or signalling the process, or by truncating through `/proc/<pid>/fd/N`."
     },
     {
       "type": "code_example",
       "language": "bash",
-      "label": "Example",
-      "code": "# Watch write-back happen (Linux)\n$ grep -E '^(Dirty|Writeback):' /proc/meminfo\nDirty:               144 kB\nWriteback:             0 kB\n\n$ dd if=/dev/zero of=big.bin bs=1M count=200      # \"fast\": only copies into the page cache\n209715200 bytes (200.0MB) copied, 1.008670 seconds, 198.3MB/s\n$ grep -E '^Dirty:' /proc/meminfo\nDirty:            205092 kB                       # ~200 MB of dirty pages waiting in RAM\n\n$ sync                                            # force write-back of everything\n$ grep -E '^Dirty:' /proc/meminfo\nDirty:                 0 kB\n\n$ dd if=/dev/zero of=big2.bin bs=1M count=200 conv=fsync   # wait for the disk before exiting\n209715200 bytes (200.0MB) copied, 2.474985 seconds, 80.8MB/s   # the real device speed\n\n$ sysctl vm.dirty_background_ratio vm.dirty_ratio vm.dirty_expire_centisecs\nvm.dirty_background_ratio = 10\nvm.dirty_ratio = 20\nvm.dirty_expire_centisecs = 3000\n\n$ free -h                                         # buff/cache = mostly page cache, reclaimable\n$ echo 3 | sudo tee /proc/sys/vm/drop_caches      # benchmark cold reads (never in production)",
-      "explanation": "Measured in a Linux VM. The first `dd` reported ~198 MB/s, but that's RAM speed: afterwards about 200 MB sat in `Dirty` pages that hadn't reached the disk. `conv=fsync` makes `dd` call `fsync()` before exiting, and the \"same\" write takes 2.5× longer, because now the number reflects the device. Any benchmark that doesn't `fsync` (or use `O_DIRECT`) measures your page cache, not your storage."
+      "label": "Links, inodes and link counts",
+      "code": "$ echo \"hello\" > original.txt\n$ ln original.txt hard.txt          # hard link: new name, same inode\n$ ln -s original.txt soft.txt       # symlink: new inode containing a path\n\n$ ls -li original.txt hard.txt soft.txt\n2913582 -rw-r--r--  2 root root  6 Oct 26 03:48 hard.txt\n2913582 -rw-r--r--  2 root root  6 Oct 26 03:48 original.txt\n2913585 lrwxrwxrwx  1 root root 12 Oct 26 03:48 soft.txt -> original.txt\n#  ^ inode number      ^ link count = 2 for the shared inode\n\n$ stat -c \"%n inode=%i links=%h size=%s blocks=%b\" original.txt soft.txt\noriginal.txt inode=2913582 links=2 size=6 blocks=8\nsoft.txt inode=2913585 links=1 size=12 blocks=0     # 12 = strlen(\"original.txt\"); fast symlink, 0 blocks\n\n$ rm original.txt                   # removes ONE name; the inode survives\n$ cat hard.txt\nhello\n$ cat soft.txt\ncat: can't open 'soft.txt': No such file or directory     # dangling symlink\n$ stat -c \"%n links=%h\" hard.txt\nhard.txt links=1\n\n$ mkdir d d/sub1 d/sub2; stat -c \"%n links=%h\" d\nd links=4                           # \"d\" in parent + \"d/.\" + \"sub1/..\" + \"sub2/..\"\n\n$ df -i /                           # inode usage can hit 100% before space does\nFilesystem      Inodes   IUsed    IFree IUse% Mounted on\noverlay        3907584 1159825  2747759   30% /",
+      "explanation": "Captured on Linux (busybox `ls`, abridged). The hard link shares inode `2913582`, so the link count is 2, and removing `original.txt` only removes one name, so `hard.txt` still reads \"hello\". The symlink has its own inode, its size is the length of the path it stores, and it dangles once the target name is gone. A directory's link count is 2 + its number of subdirectories. On macOS, use `stat -f \"%N inode=%i links=%l\"` instead of `stat -c`. The same commands on macOS (APFS) show the same pattern: link count 2 for the shared inode, a 12-byte symlink using 0 blocks."
     },
     {
       "type": "explanation",
-      "title": "fsync, fdatasync, and the Atomic-Replace Pattern",
-      "content": "When an application needs data to survive a crash or power loss, it must ask explicitly:\n\n- **`fsync(fd)`**: write the file's dirty data *and* metadata (size, block map, timestamps) to stable storage, and tell the device to flush its volatile write cache. It returns only when that's done, which takes milliseconds on consumer SSDs and much less on drives with power-loss protection.\n- **`fdatasync(fd)`**: like `fsync` but skips metadata that isn't needed to read the data back, such as `mtime`. It still writes a size change. It's cheaper for append-heavy logs and is what many databases use for their write-ahead log.\n- **`O_SYNC` / `O_DSYNC`** open flags: every `write()` behaves as if followed by `fsync` / `fdatasync`.\n- **`sync()` / `syncfs()`**: flush everything (or one file system). Heavy-handed.\n\n**The directory is a file too.** Creating or renaming a file changes a *directory*. `fsync` on the file makes its contents durable, but the new name is only durable after you **`fsync` the parent directory** (open it read-only and `fsync` that fd).\n\n**Updating a file safely: write to a temp file, `fsync`, `rename`, `fsync` the directory.** Overwriting a file in place (`open(O_TRUNC)` then `write`) leaves a window where a crash yields an empty or half-written file. Instead:\n1. Write the new content to a temporary file **in the same directory** (`rename` only works atomically within one file system).\n2. `fsync` the temp file, so the data is durable *before* it becomes visible.\n3. `rename(tmp, target)`. POSIX guarantees that this **atomically replaces** the target: every reader sees either the old file or the new one, never a mixture.\n4. `fsync` the directory to persist the rename.\n\nThis pattern is how editors save files, how package managers and `git` update refs, and what libraries like `write-file-atomic` (npm) implement.\n\n**Lessons from history:**\n- **ext4, 2009**: with delayed allocation, applications that did write-temp-then-rename *without* `fsync` lost data. After a crash the rename was durable but the data wasn't yet allocated, leaving zero-length files (KDE config files were the famous casualty). ext4 added the `auto_da_alloc` heuristic to flush data on rename-over-existing, but the lesson stands: **`fsync` before `rename`**.\n- **\"fsyncgate\", 2018**: PostgreSQL discovered that on Linux, if write-back fails with an I/O error, the error is reported to one `fsync` call and the dirty pages may then be marked clean, so **retrying `fsync` can \"succeed\" while data is lost**. PostgreSQL now treats an `fsync` failure as fatal and recovers from its WAL. Never ignore or retry a failed `fsync`.\n- **macOS**: `fsync()` pushes data to the drive but doesn't force the drive to empty its own cache. For real durability, use `fcntl(fd, F_FULLFSYNC)`, which SQLite and PostgreSQL (`wal_sync_method = fsync_writethrough`) use on macOS."
+      "title": "Allocating blocks: contiguous, linked, indexed, extents",
+      "content": "How does a file system record which blocks belong to a file? Four classic designs:\n\n| Method | How it works | Pros | Cons | Used by |\n|---|---|---|---|---|\n| **Contiguous** | (start, length) per file | Fastest sequential and random reads; tiny metadata | External fragmentation; files can't grow easily | ISO 9660 (CD-ROMs), some real-time systems |\n| **Linked** | Each block (or a table entry) points to the next | No external fragmentation; easy growth | Random access is O(n); one bad pointer loses the rest of the chain | **FAT**: the chain lives in the File Allocation Table |\n| **Indexed** | Inode holds block pointers, with indirect blocks for large files | Fast random access | Metadata grows with file size; one pointer per block | ext2/ext3, classic Unix |\n| **Extents** | List of (logical start, physical start, length) runs | Compact for large contiguous files; fast | Fragmented files need many extents (stored in a tree) | **ext4, XFS, Btrfs, NTFS, APFS** |\n\n**Indexed allocation in numbers.** ext2/ext3 inodes have 12 direct pointers, 1 single-indirect, 1 double-indirect, and 1 triple-indirect. With 4 KiB blocks and 4-byte pointers, an indirect block holds 1024 pointers, so a file can address (12 + 1024 + 1024² + 1024³) × 4 KiB ≈ **4 TiB**. Small files need no indirect blocks at all, which is fast for the common case, but a 1 GiB file needs 262,144 individual pointers.\n\n**Extents fix that.** An ext4 extent describes up to 32,768 contiguous blocks (**128 MiB** with 4 KiB blocks), so a contiguous 1 GiB file needs just **8 extents**. Four fit directly in the inode; beyond that, ext4 builds a small **extent tree**. XFS extents can be much longer.\n\n**Delayed allocation** (ext4, XFS, Btrfs) waits to choose physical blocks until data is written back from the page cache, when the final size is better known. That produces larger, more contiguous extents. (It also made the \"zero-length file after crash\" problem worse, as you'll see in the durability section.)\n\nFile systems slow down and fragment as they fill. Keep general-purpose volumes below about 80–90% full. ext4 reserves 5% for root by default so the system can still log and recover when users fill the disk."
+    },
+    {
+      "type": "explanation",
+      "title": "The page cache and write-back",
+      "content": "Linux (like every modern OS) keeps file data in RAM in the **page cache**, a unified cache shared by `read()`/`write()`, `mmap`, and executables. It works in 4 KiB memory pages, so one cached page usually holds one 4 KiB file-system block. \"Free\" memory that `free -h` reports under `buff/cache` is mostly page cache, and it's reclaimed instantly when programs need memory.\n\n**Reads**: if the pages are cached (a **hit**), `read()` is a memory copy. That costs microseconds instead of the ~10–100 µs of an NVMe read or ~5–10 ms of a disk seek. On a **miss**, the kernel issues I/O and the thread sleeps. **Readahead** detects sequential access and fetches the following blocks before they're asked for.\n\n**Writes**: `write()` copies your bytes into the page cache, marks those pages **dirty**, and **returns immediately**. The data is *not* on disk yet. Kernel **flusher threads** (kernel threads whose job is writing dirty pages to disk) write them back later, triggered by these Linux defaults:\n\n| Sysctl | Default | Meaning |\n|---|---|---|\n| `vm.dirty_expire_centisecs` | 3000 (30 s) | Dirty data older than this gets written back |\n| `vm.dirty_writeback_centisecs` | 500 (5 s) | How often flusher threads wake up |\n| `vm.dirty_background_ratio` | 10% | Start background write-back above this much dirty memory |\n| `vm.dirty_ratio` | 20% | Writers are throttled (blocked inside `write()`) above this |\n\nOn ext4 the journal also commits metadata every 5 seconds (`commit=5`). So after a power cut, **up to ~30 seconds of \"successful\" writes can simply be gone** unless the application asked for durability.\n\nWrite-back is why `cp` of a large file \"finishes\" instantly and then `umount` or ejecting a USB stick takes a minute. It's also why a burst of writes can suddenly stall a process: it hit `dirty_ratio` and is now paying for everyone's write-back. Databases often bypass the cache with **`O_DIRECT`** (DMA, the device copying memory itself, straight between their own buffers and the device) because they manage their own buffer pools and want predictable I/O."
+    },
+    {
+      "type": "code_example",
+      "language": "bash",
+      "label": "Watch write-back happen (Linux)",
+      "code": "# Watch write-back happen (Linux)\n$ grep -E '^(Dirty|Writeback):' /proc/meminfo\nDirty:               144 kB\nWriteback:             0 kB\n\n$ dd if=/dev/zero of=big.bin bs=1M count=200      # \"fast\": only copies into the page cache\n209715200 bytes (200.0MB) copied, 1.008670 seconds, 198.3MB/s\n$ grep -E '^Dirty:' /proc/meminfo\nDirty:            205092 kB                       # ~200 MB of dirty pages waiting in RAM\n\n$ sync                                            # force write-back of everything\n$ grep -E '^Dirty:' /proc/meminfo\nDirty:                 0 kB\n\n$ dd if=/dev/zero of=big2.bin bs=1M count=200 conv=fsync   # wait for the disk before exiting\n209715200 bytes (200.0MB) copied, 2.474985 seconds, 80.8MB/s   # the real device speed\n\n$ sysctl vm.dirty_background_ratio vm.dirty_ratio vm.dirty_expire_centisecs\nvm.dirty_background_ratio = 10\nvm.dirty_ratio = 20\nvm.dirty_expire_centisecs = 3000\n\n$ free -h                                         # buff/cache = mostly page cache, reclaimable\n$ echo 3 | sudo tee /proc/sys/vm/drop_caches      # benchmark cold reads (never in production)",
+      "explanation": "Measured in a Linux VM. The first `dd` reported ~198 MB/s, but that is the speed of copying into the page cache (limited by the VM and by `dd` itself), not the disk’s speed: afterwards about 200 MB sat in `Dirty` pages that hadn't reached the disk. `conv=fsync` makes `dd` call `fsync()` before exiting, and the \"same\" write takes 2.5× longer, because now the number reflects the device. Any benchmark that doesn't `fsync` (or use `O_DIRECT`) measures your page cache, not your storage."
+    },
+    {
+      "type": "explanation",
+      "title": "fsync, fdatasync and the atomic-replace pattern",
+      "content": "When an application needs data to survive a crash or power loss, it must ask explicitly:\n\n- **`fsync(fd)`**: write the file's dirty data *and* metadata (size, block map, timestamps) to stable storage, and tell the device to flush its volatile write cache. It returns only when that's done, which takes milliseconds on consumer SSDs and much less on drives with power-loss protection.\n- **`fdatasync(fd)`**: like `fsync` but skips metadata that isn't needed to read the data back, such as `mtime`. It still writes a size change. It's cheaper for append-heavy logs and is what many databases use for their write-ahead log.\n- **`O_SYNC` / `O_DSYNC`** open flags: every `write()` behaves as if followed by `fsync` / `fdatasync`.\n- **`sync()` / `syncfs()`**: flush everything (or one file system). Heavy-handed.\n\n**The directory is a file too.** Creating or renaming a file changes a *directory*. `fsync` on the file makes its contents durable, but the new name is only durable after you **`fsync` the parent directory** (open it read-only and `fsync` that fd).\n\n**Updating a file safely: write to a temp file, `fsync`, `rename`, `fsync` the directory.** Overwriting a file in place (`open(O_TRUNC)` then `write`) leaves a window where a crash yields an empty or half-written file. Instead:\n1. Write the new content to a temporary file **in the same directory** (`rename` only works atomically within one file system).\n2. `fsync` the temp file, so the data is durable *before* it becomes visible.\n3. `rename(tmp, target)`. POSIX guarantees that this **atomically replaces** the target: every reader sees either the old file or the new one, never a mixture.\n4. `fsync` the directory to persist the rename.\n\nThis pattern is how editors save files, how package managers and `git` update refs, and what libraries like `write-file-atomic` (npm) implement."
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Example",
+      "label": "Crash-safe file replace in Node.js",
       "code": "// Crash-safe \"replace this file\" — readers see the old version or the new one, never half.\nconst fs = require('fs');\nconst path = require('path');\n\nfunction writeFileAtomic(target, data) {\n  const dir = path.dirname(target);\n  const tmp = path.join(dir, `.${path.basename(target)}.${process.pid}.tmp`);\n  const fd = fs.openSync(tmp, 'w', 0o644);  // same directory => same file system\n  try {\n    fs.writeFileSync(fd, data);\n    fs.fsyncSync(fd);                     // 1. new bytes are durable BEFORE they become visible\n  } finally {\n    fs.closeSync(fd);\n  }\n  try {\n    fs.renameSync(tmp, target);           // 2. atomic swap of the directory entry\n  } catch (err) {\n    fs.rmSync(tmp, { force: true });\n    throw err;\n  }\n  const dfd = fs.openSync(dir, 'r');      // 3. persist the rename itself (POSIX: fsync the dir)\n  try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }\n}\n\nconst file = path.join(require('os').tmpdir(), 'config.json');\nwriteFileAtomic(file, JSON.stringify({ version: 1 }));\nwriteFileAtomic(file, JSON.stringify({ version: 2 }));\nconsole.log(fs.readFileSync(file, 'utf8'));   // {\"version\":2}\nfs.unlinkSync(file);",
-      "explanation": "The crash-safe replace pattern in Node (Linux and macOS; Windows can't `fsync` a directory handle this way). Readers never see a half-written `config.json`: the old version stays visible until the atomic `renameSync`, and both the new data and the rename are `fsync`ed. Prints `{\"version\":2}`. Two details matter: the temp file lives in the **same directory** (cross-file-system renames fail with `EXDEV`), and the name includes the PID so concurrent writers don't trample each other's temp files. For real projects, `write-file-atomic` implements the same idea with retries and ownership handling. Remember the macOS caveat above: `fs.fsyncSync` is only as strong as the platform's `fsync`."
+      "explanation": "The crash-safe replace pattern in Node (Linux and macOS; Windows can't `fsync` a directory handle this way). Readers never see a half-written `config.json`: the old version stays visible until the atomic `renameSync`, and both the new data and the rename are `fsync`ed. Prints `{\"version\":2}`. Two details matter: the temp file lives in the **same directory** (cross-file-system renames fail with `EXDEV`), and the name includes the PID so concurrent writers don't trample each other's temp files. For real projects, `write-file-atomic` implements the same idea with retries and ownership handling. Remember the macOS caveat above: `fs.fsyncSync` is only as strong as the platform's `fsync`. (Re-run on macOS with Node.js 23: it printed `{\"version\":2}`.)"
     },
     {
       "type": "explanation",
-      "title": "Crash Consistency with Journaling",
-      "content": "A single logical operation, like appending a block to a file, touches several on-disk structures: the data block, the block bitmap, and the inode (size and extent). Disks write them one at a time, in an order the drive may change. A crash in between leaves the file system **inconsistent**: a block marked used that nothing points to (a leak), or an inode pointing to a block still marked free (soon to be handed to another file, which means corruption). Older file systems ran **`fsck`** after every unclean shutdown, scanning *all* metadata, which takes hours on multi-terabyte disks.\n\n**Journaling** (write-ahead logging, the same idea databases use) fixes this:\n1. **Journal write**: write the intended changes (new copies of the affected metadata blocks) to a reserved circular **journal** area.\n2. **Commit**: write a commit record (checksummed on ext4) once all journal blocks are on disk. *Now the transaction is durable.*\n3. **Checkpoint**: write the blocks to their real locations, whenever convenient.\n4. **Free**: mark that journal space reusable.\n\nAfter a crash, recovery **replays committed transactions** and **discards uncommitted ones**. That takes seconds, regardless of disk size.\n\n**ext4's three data modes** (mount option `data=`) choose what is journaled:\n- **`data=journal`**: data *and* metadata go through the journal. It is the strongest, but every data block is written **twice**, roughly halving write throughput.\n- **`data=ordered`** (**default**): only metadata is journaled, but ext4 forces a file's **data blocks to disk before committing the metadata** that points to them. After a crash you might lose recent writes, but files never contain stale garbage from other files.\n- **`data=writeback`**: metadata only, no ordering. It is fastest, but after a crash a file's metadata can point at blocks whose new data never arrived, exposing old contents.\n\nXFS (the default on RHEL), NTFS, and APFS's predecessor HFS+ journal metadata only. Note what journaling does **not** promise: that your last few seconds of writes survived. It promises the *file system structure* is consistent. Your *data's* durability is still up to `fsync`."
+      "title": "Crash consistency with journaling",
+      "content": "A single logical operation, like appending a block to a file, touches several on-disk structures: the data block, the block bitmap, and the inode (size and extent). Disks write them one at a time, in an order the drive may change. A crash in between leaves the file system **inconsistent**: a block marked used that nothing points to (a leak), or an inode pointing to a block still marked free (soon to be handed to another file, which means corruption). Older file systems ran **`fsck`** (file-system check) after every unclean shutdown, scanning *all* metadata, which takes hours on multi-terabyte disks.\n\n**Journaling** (write-ahead logging, the same idea databases use) fixes this:\n1. **Journal write**: write the intended changes (new copies of the affected metadata blocks) to a reserved circular **journal** area.\n2. **Commit**: write a commit record (checksummed on ext4) once all journal blocks are on disk. *Now the transaction is durable.*\n3. **Checkpoint**: write the blocks to their real locations, whenever convenient.\n4. **Free**: mark that journal space reusable.\n\nAfter a crash, recovery **replays committed transactions** and **discards uncommitted ones**. That takes seconds, regardless of disk size.\n\n**ext4's three data modes** (mount option `data=`) choose what is journaled:\n- **`data=journal`**: data *and* metadata go through the journal. It is the strongest, but every data block is written **twice**, roughly halving write throughput.\n- **`data=ordered`** (**default**): only metadata is journaled, but ext4 forces a file's **data blocks to disk before committing the metadata** that points to them. After a crash you might lose recent writes, but files never contain stale garbage from other files.\n- **`data=writeback`**: metadata only, no ordering. It is fastest, but after a crash a file's metadata can point at blocks whose new data never arrived, exposing old contents.\n\nXFS (the default on RHEL), NTFS, and APFS's predecessor HFS+ journal metadata only. Note what journaling does **not** promise: that your last few seconds of writes survived. It promises the *file system structure* is consistent. Your *data's* durability is still up to `fsync`."
     },
     {
       "type": "diagram",
@@ -96,8 +392,8 @@
     },
     {
       "type": "explanation",
-      "title": "Copy-on-Write and Log-Structured File Systems",
-      "content": "Journaling writes changes twice (journal, then home). **Copy-on-write (COW)** file systems avoid in-place updates entirely: **never overwrite live data**. To modify a block, write a *new* copy elsewhere. Then the parent block that points to it must change too, so write a new copy of the parent, and so on **up to the root** of the tree. Finally, **atomically switch the root pointer** (ZFS's *uberblock*, Btrfs's superblock). Until that single update, the old tree is fully intact. After it, the new tree is. There is no inconsistent intermediate state, so no `fsck` and no journal are needed for structural consistency.\n\nThat design gives you features almost for free:\n- **Snapshots**: keep the old root pointer. A snapshot costs nothing up front and grows only as data diverges. This is how Time Machine (APFS), `zfs snapshot`, Btrfs/snapper rollbacks, and many backup systems work.\n- **Clones and reflinks**: two files share blocks until one is modified. `cp --reflink` on Btrfs/XFS and `cp -c` on APFS copy a 10 GB file instantly.\n- **Checksums**: since every pointer is rewritten anyway, it can carry a checksum of the child. ZFS and Btrfs checksum **data and metadata**, detect silent corruption (\"bit rot\"), and with redundancy (mirrors, RAID-Z) **repair it automatically**. APFS checksums metadata only.\n- **Send/receive**: compute the differences between two snapshots and replicate them efficiently (`zfs send`, `btrfs send`).\n\nThe main implementations: **ZFS** (Sun, 2005; now OpenZFS on Linux and FreeBSD) with pooled storage, RAID-Z, the ARC cache, and an intent log (ZIL) for fast synchronous writes. **Btrfs** is the default on Fedora Workstation (since 33) and openSUSE (its RAID5/6 modes are still not recommended). **APFS** has been Apple's file system since 2017. Windows has **ReFS**.\n\nThe costs: random overwrites of large files (database tables, VM images) **fragment** badly, because every update moves the block. Small writes amplify into rewriting a path of metadata blocks, and the file system needs free space to make progress. Common practice is to disable COW for database and VM directories on Btrfs (`chattr +C`), or tune ZFS `recordsize` to match the database page size.\n\n**Log-structured file systems** take the idea to its extreme. The **Sprite LFS** (Rosenblum and Ousterhout, 1991) treats the *entire disk as an append-only log*: buffer all changes (data and inodes) in memory, write them out as large sequential **segments**, and track inode locations with an *inode map*. Writes become purely sequential, which is ideal for disks and flash. The price is a **cleaner** (garbage collector) that compacts partially dead segments. **F2FS** (Samsung, Linux 3.8, 2012) is a log-structured design for flash used on many Android phones. The same principle reappears in LSM-tree databases (RocksDB, Cassandra) and, as the next sections show, inside every SSD."
+      "title": "Copy-on-write file systems",
+      "content": "Journaling writes changes twice (journal, then home). **Copy-on-write (COW)** file systems avoid in-place updates entirely: **never overwrite live data**. To modify a block, write a *new* copy elsewhere. Then the parent block that points to it must change too, so write a new copy of the parent, and so on **up to the root** of the tree. Finally, **atomically switch the root pointer** (ZFS's *uberblock*, Btrfs's superblock). Until that single update, the old tree is fully intact. After it, the new tree is. There is no inconsistent intermediate state, so no `fsck` and no journal are needed for structural consistency.\n\nThat design gives you features almost for free:\n- **Snapshots**: keep the old root pointer. A snapshot costs nothing up front and grows only as data diverges. This is how Time Machine (APFS), `zfs snapshot`, Btrfs/snapper rollbacks, and many backup systems work.\n- **Clones and reflinks**: two files share blocks until one is modified. `cp --reflink` on Btrfs/XFS and `cp -c` on APFS copy a 10 GB file instantly.\n- **Checksums**: since every pointer is rewritten anyway, it can carry a checksum of the child. ZFS and Btrfs checksum **data and metadata**, detect silent corruption (\"bit rot\"), and with redundancy (mirrors, RAID-Z) **repair it automatically**. APFS checksums metadata only.\n- **Send/receive**: compute the differences between two snapshots and replicate them efficiently (`zfs send`, `btrfs send`).\n\nThe costs: random overwrites of large files (database tables, VM images) **fragment** badly, because every update moves the block. Small writes amplify into rewriting a path of metadata blocks, and the file system needs free space to make progress. Common practice is to disable COW for database and VM directories on Btrfs (`chattr +C`), or tune ZFS `recordsize` to match the database page size."
     },
     {
       "type": "diagram",
@@ -106,23 +402,44 @@
     },
     {
       "type": "explanation",
-      "title": "The VFS Layer, Mounting, and Permissions",
-      "content": "**The Virtual File System (VFS)** is the kernel layer that makes ext4, XFS, Btrfs, NFS, FUSE, tmpfs, procfs, and sysfs all respond to the same `open`/`read`/`write`/`stat` calls. It defines common objects: the **superblock** (a mounted file system), the **inode** (a file), the **dentry** (a cached path component), and the **file** (an open file description). Each file system supplies function tables (`file_operations`, `inode_operations`) that VFS calls into. This is what makes \"everything is a file\" real: `/proc/self/status` is generated by kernel code on each read, `/sys/class/net/eth0/mtu` is a kernel variable, and `/dev/nvme0n1` is a block device. They all use `read()`.\n\n**Mounting** attaches a file system's root directory onto a directory (the **mount point**) in the existing tree, hiding whatever was there. `mount /dev/nvme0n1p2 /data`, `/etc/fstab` or systemd mount units for boot-time mounts, and `findmnt` to see the tree. Useful options: `ro`, `noatime` (skip access-time updates; Linux defaults to `relatime`, which updates atime at most once a day or when it's older than mtime), `nosuid`, `nodev`, `noexec` (hardening for `/tmp` and removable media). Containers lean on three more mount features:\n- **Mount namespaces**: each container has its own mount table, so `/` means something different inside.\n- **Bind mounts**: make a directory appear at a second location (`docker run -v /host/dir:/app`).\n- **OverlayFS**: stack read-only image layers under a writable upper layer. A modified file is *copied up* first. Run `cat /proc/mounts` in a Docker container and the root is `overlay`.\n\n**Permissions.** Each inode has an owner, a group, and three `rwx` triplets for user, group, and other (e.g., `0644` = `rw-r--r--`). The kernel checks **only the first matching class**: if you're the owner, only the owner bits count, even if \"other\" is more permissive. **On directories the bits mean something different:**\n- `r` = list the names in it\n- `w` = create, delete, or rename entries in it. **Deleting a file needs write permission on the directory, not on the file.**\n- `x` = traverse it (look up names). Without `x` you can't reach anything inside, even with the full path.\n\nSpecial bits: **setuid** (4000) runs an executable as its owner (e.g., `passwd`), **setgid** (2000) on a directory makes new files inherit its group, and the **sticky bit** (1000) on a directory like `/tmp` (`1777`) means only a file's owner can delete it. **`umask`** (often `022`) removes bits from newly created files, so they default to `644` and directories to `755`. Root bypasses permission checks (via `CAP_DAC_OVERRIDE`) but not, for example, the immutable attribute (`chattr +i`).\n\nWhen owner/group/other isn't expressive enough, **POSIX ACLs** add per-user and per-group entries: `setfacl -m u:alice:rw report.csv`, view with `getfacl`. `ls -l` shows a `+` after the mode. NFSv4, Windows (NTFS), and macOS use richer ACLs with explicit allow and deny entries and inheritance. On top of all this, Linux security modules (SELinux, AppArmor) can deny access even when the mode bits allow it, which is a frequent \"permission denied but the permissions look fine\" mystery."
-    },
-    {
-      "type": "explanation",
-      "title": "SSDs: Flash Translation, TRIM, and Write Amplification",
-      "content": "Flash memory changes the rules that file systems were designed around:\n- NAND flash is written in **pages** (typically 4–16 KiB) but erased only in much larger **erase blocks** (often several MiB, hundreds of pages). **A page can't be overwritten in place.** It must be erased first, along with its whole block.\n- Each block survives a limited number of erase cycles (from thousands for TLC down to hundreds for QLC).\n\nSo every SSD contains a **Flash Translation Layer (FTL)**, effectively a log-structured file system in firmware. It maps logical block addresses (what the OS sees) to physical pages, **writes every update to a fresh page**, marks the old page stale, and runs **garbage collection** in the background: pick a block with many stale pages, copy its remaining valid pages elsewhere, erase it. It also spreads wear evenly across blocks (**wear leveling**).\n\n**Write amplification** = bytes written to NAND ÷ bytes the host wrote. Garbage collection that copies valid pages adds extra writes, so WA rises with **small random writes**, a **nearly full drive** (fewer free blocks, so more copying), and **no TRIM**. High WA means slower writes and faster wear. Drives are rated in **TBW** (terabytes written) or **DWPD** (drive writes per day).\n\n**TRIM** (ATA; *UNMAP* in SCSI, *Deallocate* in NVMe) is how the file system tells the drive \"these logical blocks are free now.\" Without it, the SSD can't tell a deleted file's blocks from live data and keeps copying them during GC. On Linux you can:\n- run **`fstrim`** periodically. Most distros enable a weekly `fstrim.timer`, and this is the usual recommendation.\n- mount with **`discard`** for continuous TRIM. That has historically hurt latency on some drives. Btrfs defaults to an asynchronous, batched `discard=async` on SSDs.\n\nOther practical consequences:\n- **Don't defragment SSDs.** Random reads are nearly as fast as sequential ones, and defragmentation only adds wear. The FTL's physical layout doesn't match logical addresses anyway.\n- **Align partitions** (to 1 MiB, which modern tools do by default) so file-system blocks don't straddle flash pages.\n- **Leave free space** (over-provisioning) for heavy write workloads, to keep GC efficient.\n- **Consumer SSDs have volatile write caches.** Without power-loss protection, data acknowledged by the drive but still in its DRAM cache can vanish on power loss. That's exactly why `fsync` issues a cache-flush command, and why enterprise drives with capacitors make `fsync` much faster.\n- Newer **zoned** devices (ZNS NVMe, host-managed SMR disks) expose the append-only nature directly and let a log-structured or zoned-aware file system (F2FS, Btrfs) do the work instead of the FTL."
-    },
-    {
-      "type": "explanation",
-      "title": "Common Mistakes",
-      "content": "- **Treating `write()` success as durability.** It means \"copied into the page cache.\" Call `fsync`/`fdatasync`, or open with `O_DSYNC`, for anything that must survive a crash.\n- **Overwriting important files in place.** Use write-temp, `fsync`, `rename`, `fsync` the directory. Don't skip the `fsync` before the `rename`.\n- **Creating the temp file in `/tmp`** and renaming it into `/data`. Different file systems give `EXDEV`, or the library silently falls back to a non-atomic copy.\n- **Retrying a failed `fsync`.** The error may have been consumed, and the second call can \"succeed\" with data lost. Treat it as fatal for that data.\n- **\"Disk full\" debugging with `du` alone.** Deleted-but-open files (`lsof +L1`), inode exhaustion (`df -i`), ext4's 5% root reservation, and snapshots holding old blocks (ZFS/Btrfs) all hide space from `du`.\n- **Leaking file descriptors** until `EMFILE`. Always close in `finally`, use `with` or `using`, and raise `ulimit -n` for servers deliberately.\n- **Assuming `chmod` on a file controls deletion.** Deletion is governed by write permission on the *directory* (and the sticky bit).\n- **Relative symlinks that break when moved**, and hard links that can't cross file systems or point at directories.\n- **Benchmarking storage without `fsync` or `O_DIRECT`**, which measures RAM. Also benchmarking a COW file system with a database workload without tuning (`recordsize`, `nodatacow`).\n- **Running a database on NFS or a network file system without checking its locking and fsync semantics.** Many don't give the guarantees databases assume."
+      "title": "The VFS layer and permissions",
+      "content": "**The Virtual File System (VFS)** is the kernel layer that makes ext4, XFS, Btrfs, NFS (network file system), FUSE (file systems in user space), tmpfs (RAM-only), procfs and sysfs (kernel information as files) all respond to the same `open`/`read`/`write`/`stat` calls. It defines common objects: the **superblock** (a mounted file system), the **inode** (a file), the **dentry** (a cached path component), and the **file** (an open file description). Each file system supplies function tables (`file_operations`, `inode_operations`) that VFS calls into. This is what makes \"everything is a file\" real: `/proc/self/status` is generated by kernel code on each read, `/sys/class/net/eth0/mtu` is a kernel variable, and `/dev/nvme0n1` is a block device. They all use `read()`.\n\n**Permissions.** Each inode has an owner, a group, and three `rwx` triplets for user, group, and other (e.g., `0644` = `rw-r--r--`). The kernel checks **only the first matching class**: if you're the owner, only the owner bits count, even if \"other\" is more permissive. **On directories the bits mean something different:**\n- `r` = list the names in it\n- `w` = create, delete, or rename entries in it. **Deleting a file needs write permission on the directory, not on the file.**\n- `x` = traverse it (look up names). Without `x` you can't reach anything inside, even with the full path.\n\nSpecial bits: **setuid** (4000) runs an executable as its owner (e.g., `passwd`), **setgid** (2000) on a directory makes new files inherit its group, and the **sticky bit** (1000) on a directory like `/tmp` (`1777`) means only a file's owner can delete it. **`umask`** (often `022`) removes bits from newly created files, so they default to `644` and directories to `755`. Root bypasses permission checks (via `CAP_DAC_OVERRIDE`) but not, for example, the immutable attribute (`chattr +i`)."
     },
     {
       "type": "callout",
       "variant": "tip",
-      "content": "**Field guide**: `stat file` (inode, links, times), `ls -li` (inode numbers), `df -h` and `df -i` (space and inodes), `du -sh * | sort -h` (what's big), `lsof +L1` (deleted-but-open), `ls -l /proc/<pid>/fd` (a process's fds), `findmnt` and `cat /proc/mounts` (what's mounted where, with which options), `getfacl` (ACLs), `sudo fstrim -av` (TRIM now), `iostat -x 1` (device utilisation and latency), `grep -E 'Dirty|Writeback' /proc/meminfo` (pending write-back), `filefrag -v file` (extents of a file on ext4/XFS), and `strace -e trace=%file,fsync,fdatasync,rename` (does your app really `fsync`?)."
+      "title": "What this means for your code: a field guide",
+      "content": "`stat file` (inode, links, times), `ls -li` (inode numbers), `df -h` and `df -i` (space and inodes), `du -sh * | sort -h` (what's big), `lsof +L1` (deleted-but-open), `ls -l /proc/<pid>/fd` (a process's fds), `findmnt` and `cat /proc/mounts` (what's mounted where, with which options), `getfacl` (ACLs), `sudo fstrim -av` (TRIM now), `iostat -x 1` (device utilisation and latency), `grep -E 'Dirty|Writeback' /proc/meminfo` (pending write-back), `filefrag -v file` (extents of a file on ext4/XFS), and `strace -e trace=%file,fsync,fdatasync,rename` (does your app really `fsync`?)."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: durability lessons from history",
+      "content": "**Lessons from history:**\n- **ext4, 2009**: with delayed allocation, applications that did write-temp-then-rename *without* `fsync` lost data. After a crash the rename was durable but the data wasn't yet allocated, leaving zero-length files (KDE config files were the famous casualty). ext4 added the `auto_da_alloc` heuristic to flush data on rename-over-existing, but the lesson stands: **`fsync` before `rename`**.\n- **\"fsyncgate\", 2018**: PostgreSQL discovered that on Linux, if write-back fails with an I/O error, the error is reported to one `fsync` call and the dirty pages may then be marked clean, so **retrying `fsync` can \"succeed\" while data is lost**. PostgreSQL now treats an `fsync` failure as fatal and recovers from its WAL. Never ignore or retry a failed `fsync`.\n- **macOS**: `fsync()` pushes data to the drive but doesn't force the drive to empty its own cache. For real durability, use `fcntl(fd, F_FULLFSYNC)`, which SQLite and PostgreSQL (`wal_sync_method = fsync_writethrough`) use on macOS."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: FAT and free-space management",
+      "content": "**FAT** deserves a note because it's still everywhere (USB sticks, SD cards, EFI system partitions): the table is an array with one entry per cluster, each holding the next cluster number (or end-of-chain). FAT32 limits files to **4 GiB**, which is why cameras and large USB drives use **exFAT**.\n\n**Free-space management** is the mirror problem: finding free blocks quickly.\n- **Bitmaps**: 1 bit per block. One 4 KiB bitmap block covers 32,768 blocks (128 MiB). ext4 divides the disk into **block groups**, each with its own block bitmap, inode bitmap, and inode table, to keep a file's inode near its data.\n- **Free lists**: a linked list of free blocks (early Unix). Simple, but scattered.\n- **B-trees of free extents**: XFS keeps two B+ trees per allocation group, one indexed by start block and one by length, so \"find a free run of 500 blocks near X\" is fast.\n- **Space maps**: ZFS records allocations and frees as an append-only log per region and condenses it periodically."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: ZFS, Btrfs, APFS and log-structured file systems",
+      "content": "The main implementations: **ZFS** (Sun, 2005; now OpenZFS on Linux and FreeBSD) with pooled storage, RAID-Z, the ARC cache, and an intent log (ZIL) for fast synchronous writes. **Btrfs** is the default on Fedora Workstation (since 33) and openSUSE (its RAID5/6 modes are still not recommended). **APFS** has been Apple's file system since 2017. Windows has **ReFS**.\n\n**Log-structured file systems** take the idea to its extreme. The **Sprite LFS** (Rosenblum and Ousterhout, 1991) treats the *entire disk as an append-only log*: buffer all changes (data and inodes) in memory, write them out as large sequential **segments**, and track inode locations with an *inode map*. Writes become purely sequential, which is ideal for disks and flash. The price is a **cleaner** (garbage collector) that compacts partially dead segments. **F2FS** (Samsung, Linux 3.8, 2012) is a log-structured design for flash used on many Android phones. The same principle reappears in LSM-tree databases (RocksDB, Cassandra) and, as the next sections show, inside every SSD."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: mounting, container file systems and ACLs",
+      "content": "**Mounting** attaches a file system's root directory onto a directory (the **mount point**) in the existing tree, hiding whatever was there. `mount /dev/nvme0n1p2 /data`, `/etc/fstab` or systemd mount units for boot-time mounts, and `findmnt` to see the tree. Useful options: `ro`, `noatime` (skip access-time updates; Linux defaults to `relatime`, which updates atime at most once a day or when it's older than mtime), `nosuid`, `nodev`, `noexec` (hardening for `/tmp` and removable media). Containers lean on three more mount features:\n- **Mount namespaces**: each container has its own mount table, so `/` means something different inside.\n- **Bind mounts**: make a directory appear at a second location (`docker run -v /host/dir:/app`).\n- **OverlayFS**: stack read-only image layers under a writable upper layer. A modified file is *copied up* first. Run `cat /proc/mounts` in a Docker container and the root is `overlay`.\n\nWhen owner/group/other isn't expressive enough, **POSIX ACLs** add per-user and per-group entries: `setfacl -m u:alice:rw report.csv`, view with `getfacl`. `ls -l` shows a `+` after the mode. NFSv4, Windows (NTFS), and macOS use richer ACLs with explicit allow and deny entries and inheritance. On top of all this, Linux security modules (SELinux, AppArmor) can deny access even when the mode bits allow it, which is a frequent \"permission denied but the permissions look fine\" mystery."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: SSDs, flash translation, TRIM and write amplification",
+      "content": "A warning about words first: in this section **page** and **block** mean units *inside the flash chip*, hidden behind the FTL described below. They are not the virtual-memory page of [Virtual Memory](/phase/phase5/virtual-memory), the page-cache page, or the 4 KiB file-system block from earlier in this chapter.\n\nFlash memory changes the rules that file systems were designed around:\n- NAND flash is written in **pages** (typically 4–16 KiB) but erased only in much larger **erase blocks** (often several MiB, hundreds of pages). **A page can't be overwritten in place.** It must be erased first, along with its whole block.\n- Each block survives a limited number of erase cycles (from thousands for TLC down to hundreds for QLC).\n\nSo every SSD contains a **Flash Translation Layer (FTL)**, effectively a log-structured file system in firmware. It maps logical block addresses (what the OS sees) to physical pages, **writes every update to a fresh page**, marks the old page stale, and runs **garbage collection** in the background: pick a block with many stale pages, copy its remaining valid pages elsewhere, erase it. It also spreads wear evenly across blocks (**wear leveling**).\n\n**Write amplification** = bytes written to NAND ÷ bytes the host wrote. Garbage collection that copies valid pages adds extra writes, so WA rises with **small random writes**, a **nearly full drive** (fewer free blocks, so more copying), and **no TRIM**. High WA means slower writes and faster wear. Drives are rated in **TBW** (terabytes written) or **DWPD** (drive writes per day).\n\n**TRIM** (ATA; *UNMAP* in SCSI, *Deallocate* in NVMe) is how the file system tells the drive \"these logical blocks are free now.\" Without it, the SSD can't tell a deleted file's blocks from live data and keeps copying them during GC. On Linux you can:\n- run **`fstrim`** periodically. Most distros enable a weekly `fstrim.timer`, and this is the usual recommendation.\n- mount with **`discard`** for continuous TRIM. That has historically hurt latency on some drives. Btrfs defaults to an asynchronous, batched `discard=async` on SSDs.\n\nOther practical consequences:\n- **Don't defragment SSDs.** Random reads are nearly as fast as sequential ones, and defragmentation only adds wear. The FTL's physical layout doesn't match logical addresses anyway.\n- **Align partitions** (to 1 MiB, which modern tools do by default) so file-system blocks don't straddle flash pages.\n- **Leave free space** (over-provisioning) for heavy write workloads, to keep GC efficient.\n- **Consumer SSDs have volatile write caches.** Without power-loss protection, data acknowledged by the drive but still in its DRAM cache can vanish on power loss. That's exactly why `fsync` issues a cache-flush command, and why enterprise drives with capacitors make `fsync` much faster.\n- Newer **zoned** devices (ZNS NVMe, host-managed SMR disks) expose the append-only nature directly and let a log-structured or zoned-aware file system (F2FS, Btrfs) do the work instead of the FTL."
+    },
+    {
+      "type": "explanation",
+      "title": "Common mistakes",
+      "content": "- **Treating `write()` success as durability.** It means \"copied into the page cache.\" Call `fsync`/`fdatasync`, or open with `O_DSYNC`, for anything that must survive a crash.\n- **Overwriting important files in place.** Use write-temp, `fsync`, `rename`, `fsync` the directory. Don't skip the `fsync` before the `rename`.\n- **Creating the temp file in `/tmp`** and renaming it into `/data`. Different file systems give `EXDEV`, or the library silently falls back to a non-atomic copy.\n- **Retrying a failed `fsync`.** The error may have been consumed, and the second call can \"succeed\" with data lost. Treat it as fatal for that data.\n- **\"Disk full\" debugging with `du` alone.** Deleted-but-open files (`lsof +L1`), inode exhaustion (`df -i`), ext4's 5% root reservation, and snapshots holding old blocks (ZFS/Btrfs) all hide space from `du`.\n- **Leaking file descriptors** until `EMFILE`. Always close in `finally`, use `with` or `using`, and raise `ulimit -n` for servers deliberately.\n- **Assuming `chmod` on a file controls deletion.** Deletion is governed by write permission on the *directory* (and the sticky bit).\n- **Relative symlinks that break when moved**, and hard links that can't cross file systems or point at directories.\n- **Benchmarking storage without `fsync` or `O_DIRECT`**, which measures RAM. Also benchmarking a COW file system with a database workload without tuning (`recordsize`, `nodatacow`).\n- **Running a database on NFS or a network file system without checking its locking and fsync semantics.** Many don't give the guarantees databases assume."
     },
     {
       "type": "key_takeaways",
