@@ -1,14 +1,14 @@
 import { useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { useProgressStore } from '@/store/progress-store-with-persist';
+import { useMobileDrawer } from '@/store/mobile-drawer-store';
 import { SidebarNavigationTree } from './sidebar-navigation-tree';
 import { useT } from '@/lib/ui-strings';
 import { X } from 'lucide-react';
 
 export function MobileNavigationDrawer() {
-  const sidebarOpen = useProgressStore((s) => s.sidebarOpen);
-  const toggleSidebar = useProgressStore((s) => s.toggleSidebar);
+  const sidebarOpen = useMobileDrawer((s) => s.sidebarOpen);
+  const toggleSidebar = useMobileDrawer((s) => s.toggleSidebar);
   const { t } = useT();
 
   // Close after navigating (a chapter was picked) — not on every tap inside,

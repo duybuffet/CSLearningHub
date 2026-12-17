@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { Link, Outlet, ScrollRestoration } from 'react-router-dom';
-import { useProgressStore } from '@/store/progress-store-with-persist';
+import { useMobileDrawer } from '@/store/mobile-drawer-store';
 import { useT } from '@/lib/ui-strings';
 import { LanguageSwitch } from '@/components/ui/language-switch';
 import { ThemeToggleButton } from '@/components/ui/theme-toggle-button';
@@ -8,10 +8,11 @@ import { SearchTriggerButton } from '@/components/search/search-trigger-button';
 import { SearchCommandPalette } from '@/components/search/search-command-palette';
 import { SidebarNavigationTree } from './sidebar-navigation-tree';
 import { MobileNavigationDrawer } from './mobile-navigation-drawer';
+import { LearnInterviewAreaSwitch } from './learn-interview-area-switch';
 import { Menu } from 'lucide-react';
 
 export function AppLayoutShell() {
-  const toggleSidebar = useProgressStore((s) => s.toggleSidebar);
+  const toggleSidebar = useMobileDrawer((s) => s.toggleSidebar);
   const { lang, t } = useT();
 
   // Keep <html lang> in sync for screen readers, hyphenation and fonts
@@ -34,7 +35,7 @@ export function AppLayoutShell() {
       {/* Main content area */}
       <div className="flex min-w-0 flex-1 flex-col md:pl-80">
         {/* Mobile top bar */}
-        <header className="sticky top-0 z-30 flex min-w-0 items-center gap-2 border-b border-border-subtle bg-bg-primary/90 px-3 py-2 backdrop-blur-md md:hidden">
+        <header className="sticky top-0 z-30 flex min-w-0 flex-wrap items-center gap-2 border-b border-border-subtle bg-bg-primary/90 px-3 py-2 backdrop-blur-md md:hidden">
           <button
             onClick={() => toggleSidebar()}
             className="btn p-2"
@@ -49,6 +50,10 @@ export function AppLayoutShell() {
             <SearchTriggerButton compact />
             <LanguageSwitch />
             <ThemeToggleButton />
+          </div>
+          {/* Own row: next to the title it pushes the header past a 375px viewport */}
+          <div className="order-last flex basis-full justify-center">
+            <LearnInterviewAreaSwitch compact />
           </div>
         </header>
 

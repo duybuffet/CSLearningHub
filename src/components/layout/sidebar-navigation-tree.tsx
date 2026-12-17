@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Link, NavLink, useParams } from 'react-router-dom';
+import { lazy, Suspense, useState } from 'react';
+import { Link, NavLink, useMatch, useParams } from 'react-router-dom';
 import { getCurriculum, topicIdFor, topicsInPhase } from '@/lib/content-loader';
 import { overallCompletion } from '@/lib/completion-progress-helpers';
 import { useProgressStore } from '@/store/progress-store-with-persist';
@@ -10,7 +10,11 @@ import { LanguageSwitch } from '@/components/ui/language-switch';
 import { ThemeToggleButton } from '@/components/ui/theme-toggle-button';
 import { SearchTriggerButton } from '@/components/search/search-trigger-button';
 import { partColor } from '@/lib/part-colors';
+import { LearnInterviewAreaSwitch } from './learn-interview-area-switch';
 import { ChevronRight, CircleCheck, FileText, Folder } from 'lucide-react';
+
+// Interview sidebar body is its own chunk so Learn readers never download it.
+const InterviewSidebarNavigation = lazy(() => import('@/components/interview/interview-sidebar-navigation'));
 
 function PartSection({ phase, partNumber, defaultOpen }: { phase: CurriculumPhase; partNumber: number; defaultOpen: boolean }) {
   const [open, setOpen] = useState(defaultOpen);
@@ -81,6 +85,7 @@ export function SidebarNavigationTree() {
   const { t } = useT();
   // Expand the part being read (fallback: first part on the home page)
   const { phaseId } = useParams<{ phaseId?: string }>();
+  const inInterview = useMatch('/interview/*') !== null;
 
   return (
     <nav className="flex h-full flex-col font-sans" aria-label={t('contents')}>
@@ -95,6 +100,16 @@ export function SidebarNavigationTree() {
         </div>
       </div>
 
+      <div className="px-4 pb-3">
+        <LearnInterviewAreaSwitch />
+      </div>
+
+      {inInterview ? (
+        <Suspense fallback={<div className="flex-1" />}>
+          <InterviewSidebarNavigation />
+        </Suspense>
+      ) : (
+        <>
       <div className="px-4 pb-3">
         <SearchTriggerButton />
       </div>
@@ -121,6 +136,8 @@ export function SidebarNavigationTree() {
           </div>
         </div>
       </div>
+        </>
+      )}
     </nav>
   );
 }

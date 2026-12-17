@@ -81,19 +81,22 @@ interface ProseMarkdownRendererProps {
   text: string;
   className?: string;
   inline?: boolean;
+  /** User-written text (notes): drop images so a pasted or imported note can't load remote URLs. */
+  untrusted?: boolean;
 }
 
-export function ProseMarkdownRenderer({ text, className = '', inline = false }: ProseMarkdownRendererProps) {
+export function ProseMarkdownRenderer({ text, className = '', inline = false, untrusted = false }: ProseMarkdownRendererProps) {
+  const disallowed = untrusted ? ['img'] : undefined;
   if (inline) {
     return (
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={INLINE_COMPONENTS}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={INLINE_COMPONENTS} disallowedElements={disallowed}>
         {text}
       </ReactMarkdown>
     );
   }
   return (
     <div className={`space-y-4 break-words ${className}`}>
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={BLOCK_COMPONENTS}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={BLOCK_COMPONENTS} disallowedElements={disallowed}>
         {text}
       </ReactMarkdown>
     </div>

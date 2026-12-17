@@ -70,6 +70,8 @@ const en = {
   searchHint: 'Chapter titles, section headings and key terms, in English or Vietnamese.',
   search: 'Search',
   lightMode: 'Light mode',
+  areaLearn: 'Learn',
+  areaInterview: 'Interview',
 };
 
 type Strings = typeof en;
@@ -142,15 +144,23 @@ const vi: Strings = {
   searchHint: 'Tìm theo tên chương, tiêu đề mục và thuật ngữ, tiếng Anh hoặc tiếng Việt.',
   search: 'Tìm kiếm',
   lightMode: 'Giao diện sáng',
+  areaLearn: 'Học',
+  areaInterview: 'Phỏng vấn',
 };
 
 const STRINGS: Record<Lang, Strings> = { en, vi };
 
 export type StringKey = keyof Strings;
 
-export function translate(lang: Lang, key: StringKey, vars: Record<string, string | number> = {}): string {
-  return STRINGS[lang][key].replace(/\{(\w+)\}/g, (_, k) => String(vars[k] ?? `{${k}}`));
+type Vars = Record<string, string | number>;
+
+/** Build a `translate(lang, key, vars)` over any {en, vi} dictionary ("{name}" placeholders). */
+export function makeTranslator<K extends string>(dict: Record<Lang, Record<K, string>>) {
+  return (lang: Lang, key: K, vars: Vars = {}): string =>
+    dict[lang][key].replace(/\{(\w+)\}/g, (_, k) => String(vars[k] ?? `{${k}}`));
 }
+
+export const translate = makeTranslator<StringKey>(STRINGS);
 
 /** Current language + a bound translate function for components. */
 export function useT() {
