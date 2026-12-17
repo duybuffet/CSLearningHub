@@ -4,129 +4,427 @@
   "phase": 8,
   "week": 29,
   "icon": "architecture",
-  "tagline": "From monolith to microservices — the structural patterns that shape how systems are built, deployed, and scaled.",
-  "readTime": "~17 min",
+  "tagline": "From one app to many services: the structural patterns that decide how a system is built, deployed and scaled.",
+  "readTime": "~15 min",
   "sections": [
     {
       "type": "intro",
-      "content": "Architecture is the set of decisions that are hardest to change later. Not which library to use or which database column to add — but whether the system is one deployable unit or dozens, whether services call each other directly or through a broker, whether work happens synchronously or via a queue. Getting these wrong at scale means rewrites measured in engineer-years.\n\nThe stakes are high because architectural decisions embed themselves into team structure, deployment pipelines, monitoring strategy, and SLA guarantees. They constrain every future decision made on top of them. Conway's Law — that software architecture tends to mirror the communication structure of the organization building it — is not just an observation but a warning: change the architecture without changing the team structure and it will drift back.\n\nThe good news is that a small vocabulary of **patterns** covers 90 % of real production systems. These patterns are not fashions — many are decades old and will be in use decades from now. Master the problem each pattern solves, understand its costs — and when **not** to use it — and you can evaluate any architecture diagram in minutes. Real systems combine them; the skill is choosing the right combination for the constraints at hand."
+      "content": "You have an Express app. One handler, `POST /orders`, checks the user, saves the order and sends a confirmation email. That is fine for one team and a few thousand users. As the app and the team grow, harder questions appear: should this stay one program or become many? Should the email be sent inside the request, or later? Who checks the login token?\n\nThose choices are the system's **architecture**: the decisions that are hardest to change later. This chapter follows **one order (order 99 from user 42)** through two designs, first one program, then several services, and names each pattern on the way. You need HTTP from [HTTP, HTTPS & DNS](/phase/phase6/http-dns) and database transactions from [ACID, Transaction & Index](/phase/phase7/acid-indexes)."
     },
     {
       "type": "diagram",
       "mermaid": "flowchart TD\n  Client[\"Client\\n(Browser / Mobile)\"] --> LB[\"Load Balancer\"]\n  LB --> GW[\"API Gateway\"]\n  GW --> SvcA[\"Auth Service\"]\n  GW --> SvcB[\"Order Service\"]\n  GW --> SvcC[\"Product Service\"]\n  SvcB --> MQ[\"Message Queue\"]\n  MQ --> SvcD[\"Notification Service\"]\n  SvcA --> DB1[\"Users DB\"]\n  SvcB --> DB2[\"Orders DB\"]\n  SvcC --> DB3[\"Products DB\"]",
-      "caption": "A typical microservices system: a load balancer distributes traffic to the API gateway (single entry point), which routes to domain services. Each service owns its database. The message queue decouples async downstream work."
+      "caption": "The map for this chapter. Every box is explained below, and the walkthrough follows order 99 through it. Each service owns its own database; the message queue carries work that can happen later."
     },
     {
       "type": "analogy",
-      "title": "Restaurant Kitchen Models",
-      "content": "A **monolith** is a single open kitchen where every chef shares the same tools, stove, and pantry. Coordination is easy — chefs hand dishes directly to each other — but one broken stove shuts the whole kitchen down, and you cannot scale the pasta station without scaling everything else.\n\n**Microservices** are separate food stations — sushi, grill, pastry — each with dedicated tools, storage, and staff. The head waiter (the **API gateway**) routes orders to the right station, and a ticket rail (the **message queue**) lets grill fire a dessert order to pastry without waiting. More moving parts, but a broken fryer only kills the fries; the sushi station keeps running."
+      "title": "Restaurant kitchen models",
+      "content": "A **monolith** is one open kitchen where every chef shares the same tools, stove and pantry. Coordination is easy (chefs hand dishes to each other), but one broken stove shuts the whole kitchen, and you cannot grow the pasta station without growing everything.\n\n**Microservices** are separate stations (sushi, grill, pastry), each with its own tools, storage and staff. The head waiter (the **API gateway**) takes every order at the door and sends it to the right station. A ticket rail (the **message queue**) lets the grill pass a dessert ticket to pastry without waiting for it. More moving parts, but a broken fryer only stops the fries."
     },
     {
       "type": "explanation",
-      "title": "Client-Server: The Foundational Split",
-      "content": "**Client-server** is the most fundamental architectural pattern. Clients initiate requests; servers fulfill them. The HTTP protocol formalized this split and it underlies every web application, mobile app, and API ever built.\n\nThe variant matters: a **thin client** puts all logic on the server and sends rendered HTML (traditional server-side rendering, PHP, Rails). A **thick client** (SPA + API) sends JSON and runs rendering logic in the browser. The choice changes where you deploy, where you cache, and where you scale.\n\nA critical implication: the client-server boundary is a **trust boundary**. The server must validate every input as if the client is adversarial — because in production, some clients will be. Never rely on client-side validation alone. This is not paranoia; it is the architectural consequence of running code on a machine you do not control.\n\nClient-server also implies **statelessness** in the purest REST model: each request carries all the context the server needs. Session state is stored server-side (in a database or Redis) or encoded in a signed token (JWT) sent with every request. Stateless servers are much easier to scale horizontally — add more instances, and any instance can handle any request."
+      "title": "Start here: client and server",
+      "content": "**Client-server** is the base pattern under everything else. A **client** (browser, phone app) starts a request; a **server** answers it. Two variants:\n\n| | Thin client | Thick client |\n|---|---|---|\n| Server sends | finished HTML | JSON data |\n| Logic runs | on the server (classic Rails, PHP) | mostly in the browser (a single-page app, SPA) |\n\nTwo consequences matter for every later design:\n\n- **Trust boundary.** The client runs on a machine you do not control. The server must validate every input, even if the browser already did.\n- **Stateless servers.** If each request carries everything the server needs, any server copy can answer it. Login state then lives in a shared store (database, Redis) or in a **signed token** such as a **JWT (JSON Web Token)**, which the server can check without a lookup (covered in [Authentication and Authorization](/phase/phase16/authentication-and-authorization)). Stateless servers are what make \"just add more servers\" possible."
     },
     {
       "type": "explanation",
-      "title": "Layered (N-Tier) Architecture: Separation of Concerns",
-      "content": "The **layered architecture** (also called N-tier) organises a codebase into horizontal layers where each layer only talks to the layer directly below it. The classic three layers are:\n\n1. **Presentation layer** — handles HTTP requests, validates input, serialises responses. In a NestJS or Express app this is your controllers and route handlers.\n2. **Business logic layer** — implements domain rules, orchestrates workflows, enforces invariants. This is your service classes. It has no knowledge of HTTP or the database driver.\n3. **Data access layer** — talks to the database, translates between domain objects and DB rows. This is your repositories, ORM models, or raw query functions.\n\nThe rule: **dependencies flow downward only**. The controller calls the service; the service calls the repository. The repository never calls the service; the service never builds an HTTP response. This discipline makes each layer independently testable — you can test the service by mocking the repository, without spinning up a database.\n\nLayered architecture is the default inside a monolith. Its failure mode is the **big ball of mud**: over time, developers take shortcuts, controllers call repositories directly, services build HTML, and layers blur. Enforce the boundaries through code review, linting rules (`no-restricted-imports`), or module boundaries.\n\nA common extension is the **hexagonal architecture** (ports and adapters): define interfaces (ports) that the domain core depends on, and swap concrete implementations (adapters) — a real Postgres adapter in production, an in-memory adapter in tests. This is especially powerful when you need to migrate databases or add a second transport (HTTP + gRPC + CLI) without touching domain logic."
+      "title": "Order 99 in one program: the layered monolith",
+      "content": "First design: one Express app. It is a **monolith**: a single program, deployed as one unit, with one database. Inside, the code is split into three **layers** (this is the **layered** or **N-tier** architecture):\n\n| Layer | Its job | In order 99 |\n|---|---|---|\n| Presentation (controller) | read HTTP, validate input, send the response | parse `POST /orders`, check the body |\n| Business logic (service) | domain rules | \"user 42 may order; stock is enough\" |\n| Data access (repository) | talk to the database | `INSERT` order 99 |\n\nThe request goes down the layers and the answer comes back up: controller → service → repository → database, then `201 Created`. Every hop is a normal function call inside one process: microseconds, and it cannot get lost on a network. The email is sent by the service before replying, so the user waits for the email provider too.\n\nThe rule: **dependencies point downward only.** The controller calls the service; the service calls the repository; never the reverse, and the service never builds an HTTP response. That is what lets you test the service with a fake repository and no database."
     },
     {
       "type": "diagram",
       "mermaid": "flowchart TD\n  A[\"HTTP Request\"] --> B[\"Controller Layer\\n(validation, routing)\"]\n  B --> C[\"Service Layer\\n(business logic)\"]\n  C --> D[\"Repository Layer\\n(data access)\"]\n  D --> E[\"Database\\n(Postgres / Redis)\"]\n  C --> F[\"External APIs\\n(payment, email)\"]\n  B --> G[\"HTTP Response\\n(serialised JSON)\"]",
-      "caption": "Layered architecture: dependencies flow downward. The service layer owns business logic and never imports HTTP primitives; the controller never queries the database directly."
+      "caption": "Layered architecture: dependencies point downward. The service layer holds the business rules and never touches HTTP; the controller never queries the database directly."
     },
     {
       "type": "explanation",
-      "title": "Monolith vs. Microservices: The Most Consequential Decision",
-      "content": "No architectural decision generates more debate or more conference talks. Let us be precise about what each means and what you actually trade.\n\n**A monolith** is a single deployable unit. All modules — auth, orders, products, notifications — are compiled and deployed together. They run in the same process, share the same memory heap, and typically share the same database. Function calls between modules are in-process and near-free. You deploy by shipping one artefact. You debug with one set of logs. You develop by running one server.\n\n**Microservices** decompose the system by **business domain**. Each service is an independently deployable process that owns its own data store and exposes an API. The order service has its own Postgres schema; the notification service has its own Redis; they communicate over the network via HTTP, gRPC, or message queues.\n\nThe **advantages of microservices** are real:\n- **Independent deployability**: the notification team deploys without touching the order team's codebase.\n- **Independent scalability**: scale the image-processing service to 50 instances without wasting resources on the auth service.\n- **Technology heterogeneity**: the recommendation engine can be Python + NumPy; the rest of the system can be Node.js.\n- **Fault isolation**: a memory leak in the notification service crashes that service, not the order service.\n- **Team autonomy**: one team owns a service end-to-end — code, deploys, data and its on-call.\n\nThe **costs are equally real**:\n- **Network latency and partial failure**: an in-process call takes microseconds; an HTTP call to another service takes milliseconds and can fail, time out, or return a 503.\n- **Distributed tracing**: a bug that spans three services requires correlating logs from three separate log streams with a shared trace ID.\n- **Eventual consistency**: the orders DB says an order exists; the notifications DB, replicated asynchronously, may not yet know. Your code must reason about this lag.\n- **No cross-service transactions or joins**: a business transaction spanning services needs a saga or two-phase commit, and joins are replaced by replicating or denormalising the data each service needs.\n- **Operational overhead**: each service needs its own CI/CD pipeline, health checks, Kubernetes deployment manifest, alerting rules, and on-call rotation.\n- **Testing complexity**: integration testing across services requires running multiple services simultaneously, so teams add **contract tests** (e.g. Pact) that check each consumer's expectations against the provider's API.\n\nThe industry consensus, backed by practitioners at Amazon, Netflix, and Shopify (all of whom started monolithic): **start monolith, extract microservices when the pain is real and measurable**.\n\nThe middle ground has a name: the **modular monolith** — one deployable, but split into modules with explicit public interfaces, private internals, and ideally separate schemas. Shopify runs one of the largest Rails codebases this way. It keeps in-process calls and single-database transactions while making a later extraction cheap. Its evil twin is the **distributed monolith**: services that are deployed separately but must be released together, share a database, or call each other synchronously in long chains — all the costs of microservices with none of the independence. Teams do move back, too: in 2023 Amazon Prime Video publicly described collapsing a distributed monitoring pipeline into a single service and cutting its infrastructure cost by about 90%. The seams where extraction makes sense reveal themselves when you have a module that is a deployment bottleneck, a scaling outlier, or a team coordination chokepoint. Extract then — not before."
+      "title": "When layers blur, and hexagonal architecture",
+      "content": "**How layers go wrong.** Under deadline pressure, a controller calls a repository directly, a service builds HTML, and the layers blur into a **big ball of mud**. Guard the boundaries with code review, a lint rule such as `no-restricted-imports`, or module boundaries.\n\n**Hexagonal architecture** (also called **ports and adapters**) pushes the idea further. The business core declares the interfaces it needs (**ports**, for example \"save an order\"). Concrete code plugs into them (**adapters**: a Postgres adapter in production, an in-memory one in tests). You can then swap the database or add a second entry point (HTTP, gRPC, a command-line tool) without touching business rules."
+    },
+    {
+      "type": "explanation",
+      "title": "Monolith vs. microservices",
+      "content": "The second design splits the same app by business area. **Microservices** are small programs, each deployed on its own, each owning its data. The order service has its own Postgres; the notification service has its own store. No service reads another service's tables; it asks through that service's API. This rule is called **database per service**. Services talk over the network: HTTP, **gRPC** (a fast binary request/response protocol from Google), or a message queue.\n\nWhat you gain:\n\n- **Independent deploys**: the notification team ships without touching order code.\n- **Independent scaling**: run 50 copies of image processing and 2 of auth.\n- **Different technology per service**: Python for recommendations, Node.js elsewhere.\n- **Fault isolation**: a memory leak crashes one service, not all of them.\n- **Team ownership**: one team owns a service end to end: code, deploys, data and its **on-call** (being paged when it breaks).\n\nWhat you pay:\n\n- **Network calls**: microseconds become milliseconds, and a call can fail or time out.\n- **Debugging across services**: one bug can span three log streams, joined by a shared **trace ID** (see [Observability Basics](/phase/phase8/observability-basics)).\n- **Eventual consistency**: copies of data in different services agree only after a delay (from [SQL vs NoSQL & CAP](/phase/phase7/sql-nosql-cap)).\n- **No transactions or joins across services**: one business action across services needs a **saga** (a chain of local transactions, each with an \"undo\" step if a later one fails; covered in [Microservice Patterns](/phase/phase8/microservice-patterns)).\n- **More operations**: each service needs its own build and deploy pipeline (**CI/CD**), health checks, alerts and on-call.\n- **Harder testing**: teams add **contract tests** (for example with Pact), which check that a provider's API still matches what each caller expects.\n\nThe usual advice, from companies that started monolithic (Amazon, Netflix, Shopify): **start with a monolith; extract a service when the pain is real and measurable.**"
     },
     {
       "type": "diagram",
       "mermaid": "flowchart LR\n  subgraph Monolith[\"Monolith (one process)\"]\n    A1[\"Auth Module\"] --> DB1[\"Shared DB\"]\n    B1[\"Orders Module\"] --> DB1\n    C1[\"Products Module\"] --> DB1\n  end\n  subgraph Microservices[\"Microservices (separate processes)\"]\n    A2[\"Auth Service\"] --> DB2[\"Users DB\"]\n    B2[\"Orders Service\"] --> DB3[\"Orders DB\"]\n    C2[\"Products Service\"] --> DB4[\"Products DB\"]\n    B2 -- \"HTTP / gRPC\" --> A2\n  end",
-      "caption": "Monolith: one process, shared database, in-process calls. Microservices: separate processes, separate databases, network calls — independent deployability at the cost of distributed systems complexity."
-    },
-    {
-      "type": "code_example",
-      "language": "javascript",
-      "label": "Example",
-      "code": "// ── API Gateway routing logic (Node.js 18+ / Express-style) ───\n// A gateway handles cross-cutting concerns ONCE so services don't each implement them\n\nconst routes = {\n  '/auth':     'http://auth-service:3001',\n  '/orders':   'http://order-service:3002',\n  '/products': 'http://product-service:3003',\n};\nconst PUBLIC_PATHS = ['/auth/login', '/auth/register']; // no token needed\n\n// Fixed-window rate limiter, in memory (production: Redis, shared by all gateway instances)\nconst WINDOW_MS = 60_000;\nconst LIMIT = 100;\nconst windows = new Map(); // ip -> { start, count }\nfunction isRateLimited(ip, now = Date.now()) {\n  const w = windows.get(ip);\n  if (!w || now - w.start >= WINDOW_MS) {\n    windows.set(ip, { start: now, count: 1 });\n    return false;\n  }\n  w.count++;\n  return w.count > LIMIT; // 100 requests per minute per IP\n}\n\nfunction findUpstream(path) {\n  // match whole segments: '/orders' and '/orders/7', but not '/ordersXYZ'\n  const hit = Object.entries(routes)\n    .find(([prefix]) => path === prefix || path.startsWith(prefix + '/'));\n  return hit?.[1];\n}\n\nasync function gatewayHandler(req, res) {\n  // 1. Rate limiting first — cheap, and protects the JWT check from floods\n  if (isRateLimited(req.ip)) {\n    return res.status(429).json({ error: 'Too Many Requests' });\n  }\n\n  // 2. Route lookup\n  const upstream = findUpstream(req.path);\n  if (!upstream) return res.status(404).json({ error: 'Not Found' });\n\n  // 3. Auth check — centralised; login/register stay public\n  let userId = null;\n  if (!PUBLIC_PATHS.includes(req.path)) {\n    const auth = req.headers['authorization'] ?? '';\n    if (!auth.startsWith('Bearer ')) return res.status(401).json({ error: 'Unauthorized' });\n    try {\n      userId = verifyJWT(auth.slice(7)); // throws if invalid or expired\n    } catch {\n      return res.status(401).json({ error: 'Invalid token' });\n    }\n  }\n\n  // 4. Forward; headers are rebuilt, so a client cannot smuggle its own x-user-id\n  const headers = {\n    'content-type': 'application/json',\n    'x-request-id': req.headers['x-request-id'] || crypto.randomUUID(),\n  };\n  if (userId) headers['x-user-id'] = String(userId);\n\n  try {\n    const response = await fetch(upstream + req.originalUrl, { // keeps ?query\n      method: req.method,\n      headers,\n      body: ['GET', 'HEAD'].includes(req.method) ? undefined : JSON.stringify(req.body),\n      signal: AbortSignal.timeout(5_000), // never wait forever on a service\n    });\n    const text = await response.text(); // may be empty (204) or non-JSON\n    res.status(response.status).type(response.headers.get('content-type') ?? 'application/json').send(text);\n  } catch {\n    res.status(502).json({ error: 'Upstream unavailable' });\n  }\n}",
-      "explanation": "The gateway rate-limits, routes, and verifies the JWT once, then proxies to the right microservice. Note the details that are easy to get wrong: public routes such as login must skip the token check; prefixes must match whole path segments; the query string must be forwarded (`originalUrl`); upstream calls need a timeout; and outgoing headers are rebuilt so a client cannot inject its own `x-user-id`. Downstream services trust `x-user-id` only because they are reachable solely from the gateway — enforce that with network policy or mTLS (in a zero-trust setup, services re-verify a signed token instead). The `x-request-id` header lets every service log the same ID, so you can reconstruct the full call chain."
+      "caption": "Same three business areas, two designs. Monolith: one process, one shared database, in-process calls. Microservices: separate processes and databases, network calls."
     },
     {
       "type": "explanation",
-      "title": "API Gateway: The System's Front Door",
-      "content": "An **API gateway** is the single entry point for all client traffic. Rather than exposing each microservice on a public port, all requests enter through the gateway, which handles **cross-cutting concerns** — responsibilities that every service would otherwise need to implement independently.\n\nTypical gateway responsibilities:\n- **Authentication and authorisation**: verify JWT or session token, inject user identity as a trusted internal header\n- **Rate limiting and throttling**: prevent abuse; enforce per-client and per-endpoint quotas\n- **SSL/TLS termination**: decrypt HTTPS at the gateway. Older designs then used plain HTTP inside the private network; zero-trust setups re-encrypt internal hops with mTLS (often via a service mesh)\n- **Request routing**: map URL paths, subdomains, headers or query parameters to backend services\n- **Request/response transformation**: rename headers, reshape JSON, translate REST to gRPC\n- **Observability**: emit a request log and trace span for every request before it reaches a service\n- **Resilience at the edge**: some gateways (Kong, Envoy) retry and circuit-break calls to backends\n- **Canary routing**: send 5 % of traffic to the new version of a service and watch its error rate before shifting the rest (the same mechanism can split traffic for A/B experiments)\n\nPopular production gateways: **Kong** (open source, built on Nginx/OpenResty), **AWS API Gateway** (managed, integrates with Lambda and ECS), **Nginx / Caddy** (reverse proxy with gateway features), **Traefik** (auto-discovers services in Docker/Kubernetes), **Envoy** (often used as the data plane in service meshes).\n\nA common mistake is putting **business logic** in the gateway. If the gateway starts knowing about orders, discounts, or customer tiers, it becomes a source of coupling and a deployment bottleneck. The gateway should be dumb infrastructure that knows about HTTP, not about your domain. When different clients need different shapes of data (a mobile app vs. a web dashboard), the usual answer is a **Backend for Frontend (BFF)** — a thin, client-specific service behind the gateway that aggregates calls for that one client — rather than domain logic in the gateway itself."
+      "title": "Between the two: modular and distributed monoliths",
+      "content": "**The middle ground: the modular monolith.** One deployable, but split into modules with explicit public interfaces, private internals and ideally separate schemas. Shopify runs one of the largest Rails codebases this way. You keep in-process calls and single-database transactions, and a later extraction stays cheap.\n\n**The trap: the distributed monolith.** Services that deploy separately but must be released together, share a database, or call each other in long synchronous chains. You pay every cost of microservices and get none of the independence.\n\n**When to extract.** Teams move both ways: in 2023 Amazon Prime Video described merging a distributed monitoring pipeline back into a single service and cutting its infrastructure cost by about 90%. Extract a module when it is a **deployment bottleneck** (it blocks everyone's releases), a **scaling outlier** (it needs far more machines than the rest) or a **team coordination chokepoint** (teams keep colliding in it). Not before."
+    },
+    {
+      "type": "walkthrough",
+      "title": "Order 99 across services, step by step",
+      "caption": "Blue dots show what moves on each step. Notice that the client gets its answer at step 4, before any email is sent.",
+      "nodes": [
+        {
+          "id": "client",
+          "label": "Client",
+          "sub": "user 42",
+          "x": 60,
+          "y": 40
+        },
+        {
+          "id": "gw",
+          "label": "API gateway",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "os",
+          "label": "Order svc",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "odb",
+          "label": "Orders DB",
+          "kind": "db",
+          "x": 340,
+          "y": 200
+        },
+        {
+          "id": "mq",
+          "label": "Queue",
+          "sub": "broker",
+          "x": 200,
+          "y": 200
+        },
+        {
+          "id": "ns",
+          "label": "Notify svc",
+          "sub": "emails",
+          "x": 60,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "The client sends the order",
+          "content": "User 42's browser sends `POST /orders` with its login token. It does not know which service handles orders: it only knows the **API gateway**, the single public entry point.",
+          "show": [
+            "client",
+            "gw",
+            "os",
+            "odb",
+            "mq",
+            "ns"
+          ],
+          "edges": [
+            {
+              "from": "client",
+              "to": "gw",
+              "flow": "forward",
+              "label": "POST /orders"
+            }
+          ],
+          "state": {
+            "os": "dim",
+            "odb": "dim",
+            "mq": "dim",
+            "ns": "dim",
+            "gw": "hot"
+          },
+          "tags": {
+            "client": "token for user 42"
+          }
+        },
+        {
+          "title": "The gateway checks, then forwards",
+          "content": "The gateway does the jobs every service would otherwise repeat. It counts this request against user 42's **rate limit** (1 of 100 allowed per minute). It verifies the token's **signature itself**, with no call to another service. Then it forwards the request to the order service with a trusted header, `x-user-id: 42`.",
+          "show": [
+            "client",
+            "gw",
+            "os",
+            "odb",
+            "mq",
+            "ns"
+          ],
+          "edges": [
+            {
+              "from": "gw",
+              "to": "os",
+              "flow": "forward",
+              "label": "x-user-id: 42"
+            }
+          ],
+          "state": {
+            "client": "dim",
+            "odb": "dim",
+            "mq": "dim",
+            "ns": "dim",
+            "os": "hot"
+          },
+          "tags": {
+            "gw": "token OK, 1/100"
+          }
+        },
+        {
+          "title": "One transaction, two rows",
+          "content": "The order service opens one database transaction. It inserts order 99 **and** an event row `evt-1` (\"order 99 created\") into an **outbox** table, then commits. Both rows are saved, or neither is.",
+          "show": [
+            "client",
+            "gw",
+            "os",
+            "odb",
+            "mq",
+            "ns"
+          ],
+          "edges": [
+            {
+              "from": "os",
+              "to": "odb",
+              "flow": "forward",
+              "label": "one transaction"
+            }
+          ],
+          "state": {
+            "client": "dim",
+            "gw": "dim",
+            "mq": "dim",
+            "ns": "dim",
+            "odb": "hot"
+          },
+          "tags": {
+            "odb": "order 99 + evt-1"
+          }
+        },
+        {
+          "title": "Reply right away",
+          "content": "The order service answers `201 Created`, and the gateway passes it back. The client is done. No email has been sent yet: that work was deferred instead of making the user wait.",
+          "show": [
+            "client",
+            "gw",
+            "os",
+            "odb",
+            "mq",
+            "ns"
+          ],
+          "edges": [
+            {
+              "from": "gw",
+              "to": "os",
+              "flow": "back",
+              "label": "201"
+            },
+            {
+              "from": "client",
+              "to": "gw",
+              "flow": "back",
+              "label": "201"
+            }
+          ],
+          "state": {
+            "odb": "dim",
+            "mq": "dim",
+            "ns": "dim",
+            "client": "hot"
+          },
+          "tags": {
+            "client": "done, no email yet"
+          }
+        },
+        {
+          "title": "A relay publishes the event",
+          "content": "A small background loop, the **outbox relay**, reads unpublished outbox rows and publishes `evt-1` to the **message queue** as an `order.created` message.",
+          "show": [
+            "client",
+            "gw",
+            "os",
+            "odb",
+            "mq",
+            "ns"
+          ],
+          "edges": [
+            {
+              "from": "odb",
+              "to": "mq",
+              "flow": "forward",
+              "label": "evt-1"
+            }
+          ],
+          "state": {
+            "client": "dim",
+            "gw": "dim",
+            "os": "dim",
+            "ns": "dim",
+            "mq": "hot"
+          },
+          "tags": {
+            "mq": "order.created"
+          }
+        },
+        {
+          "title": "The queue delivers, the consumer works",
+          "content": "The queue hands the message to the notification service (the **consumer**). It sends the confirmation email, records \"evt-1 done\", then **acks**: tells the queue the message can be deleted.",
+          "show": [
+            "client",
+            "gw",
+            "os",
+            "odb",
+            "mq",
+            "ns"
+          ],
+          "edges": [
+            {
+              "from": "mq",
+              "to": "ns",
+              "flow": "forward",
+              "label": "evt-1"
+            }
+          ],
+          "state": {
+            "client": "dim",
+            "gw": "dim",
+            "os": "dim",
+            "odb": "dim",
+            "ns": "hot"
+          },
+          "tags": {
+            "ns": "email sent, ack"
+          }
+        },
+        {
+          "title": "The same message arrives twice",
+          "content": "Suppose the relay crashed after publishing but before marking the row as published. On restart it publishes `evt-1` again. The consumer sees it already handled `evt-1`, skips it, and acks. No second email.",
+          "show": [
+            "client",
+            "gw",
+            "os",
+            "odb",
+            "mq",
+            "ns"
+          ],
+          "edges": [
+            {
+              "from": "odb",
+              "to": "mq",
+              "flow": "forward",
+              "label": "evt-1 again"
+            },
+            {
+              "from": "mq",
+              "to": "ns",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "client": "dim",
+            "gw": "dim",
+            "os": "dim",
+            "ns": "hot"
+          },
+          "tags": {
+            "ns": "seen evt-1: skip"
+          }
+        },
+        {
+          "title": "If the consumer is down",
+          "content": "Now suppose the notification service has crashed. The message simply waits in the queue until it comes back. The order service never noticed: placing orders kept working.",
+          "show": [
+            "client",
+            "gw",
+            "os",
+            "odb",
+            "mq",
+            "ns"
+          ],
+          "edges": [
+            {
+              "from": "mq",
+              "to": "ns",
+              "dashed": true
+            }
+          ],
+          "state": {
+            "client": "dim",
+            "gw": "dim",
+            "os": "dim",
+            "odb": "dim",
+            "ns": "down",
+            "mq": "hot"
+          },
+          "tags": {
+            "mq": "holds 1 message",
+            "ns": "crashed"
+          }
+        }
+      ]
     },
     {
       "type": "explanation",
-      "title": "Load Balancing: Horizontal Scalability and Failover",
-      "content": "A **load balancer** sits in front of identical instances of a service and spreads requests across them. It gives you **horizontal scaling** (add instances to handle more traffic) and **automatic failover**: health checks pull an unhealthy instance out of rotation, which is also what makes rolling deployments safe.\n\nThe architectural choice is mostly the layer. **Layer 4 (TCP)** routes on IP and port without reading HTTP, so latency is lowest (AWS NLB). **Layer 7 (HTTP)** reads URLs, headers and cookies (AWS ALB, Nginx, HAProxy). For most web services Layer 7 is the right choice — path-based routing (`/api/` → API cluster, `/static/` → S3) and header-based canary releases are worth the small latency overhead.\n\nFull treatment of the algorithms (round robin, least connections, weighted, hashing), health checks and draining: [Load Balancing](/phase/phase8/load-balancing)."
+      "title": "What each box did",
+      "content": "The walkthrough used four patterns. Here they are by name, with order 99 as the reference.\n\n**API gateway (steps 1–2).** The single entry point for all client traffic. It handles **cross-cutting concerns**: jobs every service would otherwise implement separately.\n\n- Checking login tokens, then passing the identity on as a trusted header.\n- Rate limiting: capping requests per client.\n- **TLS termination**: decrypting HTTPS at the edge (from [HTTP, HTTPS & DNS](/phase/phase6/http-dns)).\n- Routing: mapping paths such as `/orders` to the right service.\n- Reshaping requests and responses (rename headers, translate REST to gRPC).\n- Logging every request with one request ID.\n- **Canary routing**: sending, say, 5% of traffic to a new version and watching its errors before moving the rest.\n\nKeep **business logic out of the gateway**. If it starts knowing about discounts or customer tiers, every product change needs a gateway deploy. When a mobile app and a web dashboard need different data shapes, add a **Backend for Frontend (BFF)**: a thin service behind the gateway that combines calls for one kind of client.\n\n**Transactional outbox (step 3).** Saving the order and then publishing the event as two separate actions is a **dual write**: a crash between them loses the event, or publishes one for an order that was rolled back. Writing the event into an outbox table in the same transaction makes the two atomic; a relay publishes it later.\n\n**Message queue (steps 4–8).** A broker that stores messages between a **producer** (order service) and a consumer (notification service). The producer does not wait for the consumer: this is **temporal decoupling**. A **queue** gives each message to one consumer; a **topic** gives it to every subscriber (fan-out).\n\n**At-least-once delivery and idempotency (steps 6–7).** The broker deletes a message only after the ack. If something fails before the ack, the message is delivered again. So a message can arrive **more than once**, and every consumer must be **idempotent**: handling a message twice has the same effect as once. The usual way is to store processed event IDs and skip duplicates."
     },
     {
       "type": "diagram",
-      "mermaid": "sequenceDiagram\n  participant C as Client\n  participant GW as API Gateway\n  participant Auth as Auth Service\n  participant OS as Order Service\n  participant Q as Message Queue\n  participant NS as Notification Svc\n  C->>GW: POST /orders\n  GW->>Auth: Verify JWT\n  Auth-->>GW: 200 OK user_id=42\n  GW->>OS: POST /orders x-user-id=42\n  OS-->>GW: 201 order_id=99\n  GW-->>C: 201 Created\n  OS->>Q: publish order.created event\n  Q->>NS: deliver order.created\n  NS-->>Q: ack",
-      "caption": "Full request flow: the gateway validates auth before forwarding. The order service responds 201 immediately, then publishes an async event. The client gets a fast response; the notification service processes asynchronously without blocking the order creation path."
-    },
-    {
-      "type": "explanation",
-      "title": "Message Queues and Event-Driven Architecture",
-      "content": "A **message queue** (or message broker) decouples producers from consumers: the producer publishes a message and continues without waiting for the consumer. This is **temporal decoupling**. A **queue** typically hands each message to one consumer; a **topic** hands it to every subscriber (fan-out). The consumer **acks** after processing; if it crashes before the ack, the broker redelivers — **at-least-once delivery**.\n\nWhy this matters architecturally:\n1. **Resilience**: if the notification service is down, messages queue up and are delivered when it recovers. The order service never sees the failure.\n2. **Traffic buffering**: a spike of 10,000 orders becomes 10,000 queued events that the email service processes at its own pace — say, 500/second — instead of needing the same scaling capacity as the order service.\n3. **Fan-out**: a single `order.created` event is consumed independently by notifications, fulfillment, analytics and fraud detection, without the order service knowing these consumers exist.\n4. **Replay**: a retained log such as Kafka lets you replay historical events to rebuild a view or bootstrap a new service.\n\nTwo rules follow. Because delivery is at-least-once, every consumer must be **idempotent** — processing a message twice must give the same result as once, usually by storing the processed event ID and skipping duplicates. And saving the order then publishing the event is a **dual write**: a crash between the two loses the event, so write the event into an outbox table in the same transaction (the **transactional outbox**) and let a relay publish it.\n\nFull treatment of brokers (RabbitMQ, Kafka, SQS/SNS, Redis Streams), consumer groups, delivery guarantees and DLQs: [Message Queues & Streaming (Kafka)](/phase/phase8/message-queues-and-streaming). The outbox pattern: [Microservice Patterns (Saga, CQRS, Circuit Breaker)](/phase/phase8/microservice-patterns)."
+      "mermaid": "sequenceDiagram\n  participant C as Client\n  participant GW as API Gateway\n  participant OS as Order Service\n  participant DB as Orders DB\n  participant R as Outbox Relay\n  participant Q as Message Queue\n  participant NS as Notification Svc\n  C->>GW: POST /orders with token\n  Note over GW: rate limit, verify token signature locally\n  GW->>OS: POST /orders x-user-id=42\n  OS->>DB: BEGIN, insert order 99 + outbox row evt-1, COMMIT\n  OS-->>GW: 201 order_id=99\n  GW-->>C: 201 Created\n  R->>DB: read unpublished outbox rows\n  R->>Q: publish order.created evt-1\n  Q->>NS: deliver evt-1\n  NS-->>Q: ack",
+      "caption": "Order 99 as a sequence diagram. The gateway verifies the token itself; the order and its event are saved in one transaction; the event is published later by the relay, after the client already has its 201."
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Example",
-      "code": "// ── Transactional outbox + idempotent consumer ────────────────\n\n// PRODUCER: Order Service. The order row and the event row commit in ONE\n// transaction, so we can never save an order and \"forget\" the event.\nasync function createOrder(userId, items) {\n  return db.transaction(async (tx) => {\n    const order = await tx.orders.create({ userId, items, status: 'pending' });\n    await tx.outbox.create({\n      id: crypto.randomUUID(), // event ID: consumers dedupe on it\n      type: 'order.created',\n      payload: { orderId: order.id, userId, items },\n    });\n    return order; // return immediately; don't wait for downstream consumers\n  });\n}\n\n// RELAY: a background loop (or a CDC tool such as Debezium) publishes outbox\n// rows. A crash after publish but before markPublished re-publishes the\n// event — at-least-once — which is why consumers must dedupe.\nasync function relayOutbox() {\n  const rows = await db.outbox.findUnpublished({ limit: 100 });\n  for (const row of rows) {\n    await queue.publish(row.type, { eventId: row.id, ...row.payload });\n    await db.outbox.markPublished(row.id);\n  }\n}\n\n// CONSUMER: Notification Service — must be idempotent\nasync function handleOrderCreated(event) {\n  if (await db.processedEvents.exists(event.eventId)) {\n    return; // duplicate delivery: already handled, safe to ack\n  }\n\n  const user = await userService.getUser(event.userId);\n  // The email provider dedupes on the key, so a crash between this call and\n  // the insert below (or two consumers racing) cannot send two emails.\n  await emailService.sendOrderConfirmation(user.email, event.orderId, {\n    idempotencyKey: event.eventId,\n  });\n\n  // UNIQUE(event_id) + ON CONFLICT DO NOTHING: a racing duplicate is harmless\n  await db.processedEvents.insertIgnoreConflict({ eventId: event.eventId });\n}\n\n// CONSUMER REGISTRATION (RabbitMQ-style)\nqueue.subscribe('order.created', async (message) => {\n  try {\n    await handleOrderCreated(message.data);\n    message.ack(); // broker removes the message\n  } catch (err) {\n    console.error('Processing failed, will retry:', err);\n    // requeue:true would redeliver immediately (a hot loop). Rejecting to a\n    // dead-letter exchange with a TTL gives delayed retries and, after N\n    // attempts, a dead-letter queue for humans to inspect.\n    message.nack({ requeue: false });\n  }\n});",
-      "explanation": "The order and its event commit atomically through the outbox, so no event is lost and none is published for a rolled-back order; the relay gives at-least-once delivery. The consumer dedupes on a unique event ID (not the order ID — one order produces many events). For side effects in your own database, do the work and the `processed_events` insert in the same transaction; for external side effects such as email, pass an idempotency key the provider can dedupe on, because a crash can always happen between \"sent\" and \"recorded\". Failed messages are rejected to a dead-letter exchange for delayed retry instead of being requeued in a hot loop."
+      "label": "API gateway routing logic (Express-style sketch)",
+      "code": "// ── API Gateway routing logic (Node.js 18+ / Express-style) ───\n// A gateway handles cross-cutting concerns ONCE so services don't each implement them\n\nconst routes = {\n  '/auth':     'http://auth-service:3001',\n  '/orders':   'http://order-service:3002',\n  '/products': 'http://product-service:3003',\n};\nconst PUBLIC_PATHS = ['/auth/login', '/auth/register']; // no token needed\n\n// Fixed-window rate limiter, in memory (production: Redis, shared by all gateway instances)\nconst WINDOW_MS = 60_000;\nconst LIMIT = 100;\nconst windows = new Map(); // ip -> { start, count }\nfunction isRateLimited(ip, now = Date.now()) {\n  const w = windows.get(ip);\n  if (!w || now - w.start >= WINDOW_MS) {\n    windows.set(ip, { start: now, count: 1 });\n    return false;\n  }\n  w.count++;\n  return w.count > LIMIT; // 100 requests per minute per IP\n}\n\nfunction findUpstream(path) {\n  // match whole segments: '/orders' and '/orders/7', but not '/ordersXYZ'\n  const hit = Object.entries(routes)\n    .find(([prefix]) => path === prefix || path.startsWith(prefix + '/'));\n  return hit?.[1];\n}\n\nasync function gatewayHandler(req, res) {\n  // 1. Rate limiting first — cheap, and protects the JWT check from floods\n  if (isRateLimited(req.ip)) {\n    return res.status(429).json({ error: 'Too Many Requests' });\n  }\n\n  // 2. Route lookup\n  const upstream = findUpstream(req.path);\n  if (!upstream) return res.status(404).json({ error: 'Not Found' });\n\n  // 3. Auth check — centralised; login/register stay public\n  let userId = null;\n  if (!PUBLIC_PATHS.includes(req.path)) {\n    const auth = req.headers['authorization'] ?? '';\n    if (!auth.startsWith('Bearer ')) return res.status(401).json({ error: 'Unauthorized' });\n    try {\n      userId = verifyJWT(auth.slice(7)); // throws if invalid or expired\n    } catch {\n      return res.status(401).json({ error: 'Invalid token' });\n    }\n  }\n\n  // 4. Forward; headers are rebuilt, so a client cannot smuggle its own x-user-id\n  const headers = {\n    'content-type': 'application/json',\n    'x-request-id': req.headers['x-request-id'] || crypto.randomUUID(),\n  };\n  if (userId) headers['x-user-id'] = String(userId);\n\n  try {\n    const response = await fetch(upstream + req.originalUrl, { // keeps ?query\n      method: req.method,\n      headers,\n      body: ['GET', 'HEAD'].includes(req.method) ? undefined : JSON.stringify(req.body),\n      signal: AbortSignal.timeout(5_000), // never wait forever on a service\n    });\n    const text = await response.text(); // may be empty (204) or non-JSON\n    res.status(response.status).type(response.headers.get('content-type') ?? 'application/json').send(text);\n  } catch {\n    res.status(502).json({ error: 'Upstream unavailable' });\n  }\n}",
+      "explanation": "This is steps 1–2 of the walkthrough as code. It is a sketch: `verifyJWT` stands for your token library. The details that are easy to get wrong:\n\n- Public routes such as login must skip the token check.\n- A route prefix must match whole path segments (`/orders/7`, not `/ordersXYZ`).\n- Forward the query string too (`originalUrl`).\n- Give every upstream call a timeout, so a hung service cannot hold the gateway forever.\n- Rebuild the outgoing headers, so a client cannot send its own `x-user-id`.\n\nServices trust `x-user-id` only because nothing but the gateway can reach them. Enforce that with network rules, or with **mTLS (mutual TLS)**, where both sides of a connection prove their identity with certificates. In a **zero-trust** setup (no network is trusted by default), each service checks a signed token itself. The `x-request-id` header lets every service log the same ID, so you can rebuild the whole call chain."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Order 99: outbox, relay and idempotent consumer",
+      "code": "// Order 99 from this chapter: transactional outbox + at-least-once relay + idempotent consumer.\n// In-memory stand-ins for the database, the queue and the email provider, so it runs with plain `node`.\nconst db = { orders: [], outbox: [], processedEvents: new Set() };\nconst queue = [];\nconst emailsSent = [];\n\n// PRODUCER (Order Service): order row + event row in ONE transaction.\n// If either write fails, neither is kept, so there is never an order without its event.\nfunction createOrder(userId, items) {\n  const tx = { orders: [...db.orders], outbox: [...db.outbox] }; // work on a copy\n  const order = { id: 99, userId, items, status: 'pending' };\n  tx.orders.push(order);\n  tx.outbox.push({ id: 'evt-1', type: 'order.created', payload: { orderId: 99, userId }, published: false });\n  Object.assign(db, tx); // COMMIT: both rows become visible together\n  console.log(`order service: saved order ${order.id} + outbox row evt-1, replied 201`);\n  return order;\n}\n\n// RELAY: publishes unpublished outbox rows. Publish first, then mark as published.\n// A crash between the two means the next run publishes the same row again.\nfunction relayOutbox({ crashBeforeMark = false } = {}) {\n  for (const row of db.outbox.filter((r) => !r.published)) {\n    queue.push({ eventId: row.id, type: row.type, ...row.payload });\n    console.log(`relay: published ${row.id}`);\n    if (crashBeforeMark) { console.log('relay: crashed before marking evt-1 as published'); return; }\n    row.published = true;\n  }\n}\n\n// EMAIL PROVIDER: dedupes on the idempotency key we pass in.\nfunction sendEmail(to, text, idempotencyKey) {\n  if (emailsSent.some((e) => e.key === idempotencyKey)) return;\n  emailsSent.push({ to, text, key: idempotencyKey });\n}\n\n// CONSUMER (Notification Service): must be idempotent, because delivery is at-least-once.\nfunction handleOrderCreated(event) {\n  if (db.processedEvents.has(event.eventId)) {\n    console.log(`notification: ${event.eventId} already processed, skip and ack`);\n    return;\n  }\n  sendEmail('user42@example.com', `Order ${event.orderId} confirmed`, event.eventId);\n  db.processedEvents.add(event.eventId); // real DB: UNIQUE(event_id), ON CONFLICT DO NOTHING\n  console.log(`notification: emailed user ${event.userId} about order ${event.orderId}, ack`);\n}\n\ncreateOrder(42, ['book']);\nrelayOutbox({ crashBeforeMark: true }); // first run dies half-way\nrelayOutbox();                          // restarted relay publishes evt-1 again\nlet delivered = 0;\nwhile (queue.length) { handleOrderCreated(queue.shift()); delivered++; }\nconsole.log(`messages delivered: ${delivered}, emails sent: ${emailsSent.length}`);",
+      "explanation": "This runs the second half of the walkthrough with plain `node`, using in-memory stand-ins for the database, queue and email provider. The relay \"crashes\" once between publishing and marking, so `evt-1` is delivered twice. Real output:\n\n```text\norder service: saved order 99 + outbox row evt-1, replied 201\nrelay: published evt-1\nrelay: crashed before marking evt-1 as published\nrelay: published evt-1\nnotification: emailed user 42 about order 99, ack\nnotification: evt-1 already processed, skip and ack\nmessages delivered: 2, emails sent: 1\n```\n\nThree details carry over to real code:\n\n- Dedupe on the **event ID**, not the order ID: one order produces many events (created, paid, shipped).\n- For work in your own database, do the work and the \"processed\" insert in **one transaction**, with a unique index on the event ID.\n- For outside effects such as email, also pass the event ID as an **idempotency key** the provider dedupes on, because a crash can always fall between \"sent\" and \"recorded\". That is what `sendEmail(…, event.eventId)` imitates here.\n\nWhen processing fails, do not send the message straight back to the queue (it would fail again in a tight loop). Brokers can retry it after a delay and, after N attempts, move it to a **dead-letter queue (DLQ)** for a human to inspect. Full detail in [Message Queues & Streaming](/phase/phase8/message-queues-and-streaming)."
     },
     {
       "type": "explanation",
-      "title": "CQRS: Separating Reads from Writes",
-      "content": "**CQRS** (Command Query Responsibility Segregation) is the pattern of using **different models for writing data** (commands) **and reading data** (queries). The insight: write models need to enforce invariants and business rules (complex, transactional); read models need to return data in shapes optimised for UI display (simple, denormalised, fast).\n\nIn a naive system, the same Postgres table serves both. An order insert must lock rows and validate business rules; the order-list page wants a denormalised join of orders, customer names, and product titles — an expensive query run on every page load. CQRS separates these:\n\n- **Write side**: the `OrderService.createOrder()` command validates, saves normalised rows, and publishes an `order.created` event.\n- **Read side**: an event consumer listens to `order.created` and writes a pre-computed, denormalised record to a **read store** (could be the same Postgres DB in a separate table, or Elasticsearch, or Redis). The read store is shaped exactly for the UI's query.\n- **Query side**: the `OrderQueryService.listOrders()` reads from the read store — no joins, no heavy computation, just a simple index scan.\n\nThe cost: **eventual consistency**. There is a small lag between a write completing and the read store reflecting it. For many UIs this is acceptable (show a spinner, poll briefly). For banking or inventory, it may not be.\n\nCQRS is often combined with **Event Sourcing**: instead of storing the current state of an entity, store every event that led to that state (`order.created`, `order.item_added`, `order.shipped`). The current state is the fold of all events. This gives a perfect audit log and the ability to replay history to build new projections. The complexity cost is significant — use Event Sourcing only when audit trails or temporal queries are genuine requirements.\n\nReal frameworks using CQRS: **Axon Framework** (Java), **MediatR** (C#/.NET, a mediator library commonly used to implement it), **NestJS CQRS module**. Redux-style front-end state management loosely resembles it: dispatched actions (commands) update a store, and selectors (queries) derive read-optimised views from it."
+      "title": "Load balancers: many copies of one service",
+      "content": "A **load balancer** sits in front of identical copies (**instances**) of a service and spreads requests across them. It gives **horizontal scaling** (handle more traffic by adding instances) and **failover**: **health checks** remove a broken instance from rotation, which also makes it safe to replace instances one by one during a deploy.\n\nThe main design choice is which network layer it reads (layers from [OSI & TCP/IP](/phase/phase6/osi-tcp-ip)):\n\n- **Layer 4** sees only IP addresses and ports (TCP). Fastest, but cannot route by URL. Example: AWS NLB.\n- **Layer 7** reads HTTP: paths, headers, cookies. It can send `/api/` to one group of servers and `/static/` to another, or route a canary by header. Examples: AWS ALB, Nginx, HAProxy.\n\nFor most web services, Layer 7 is worth its small extra cost. Algorithms, health checks and draining: [Load Balancing](/phase/phase8/load-balancing)."
+    },
+    {
+      "type": "explanation",
+      "title": "CQRS: separate models for writing and reading",
+      "content": "Back to order 99. Saving it needs rules and locks: one normalised `orders` row, checked against stock. The \"My orders\" page wants something else: order, customer name and product titles together, which on the write tables means an expensive join on every page load.\n\n**CQRS (Command Query Responsibility Segregation)** uses two models:\n\n- **Write side (commands)**: `createOrder()` validates, saves normalised rows and emits `order.created`.\n- **Read side (queries)**: a consumer of `order.created` writes a ready-made row into a **read store** (another table, Elasticsearch, Redis) shaped exactly like the page. `listOrders()` reads only that: no joins.\n\nThe cost is **eventual consistency**: the read store lags the write side a little. A UI can show a spinner; banking or stock levels may not tolerate it.\n\n**Event sourcing** often comes with CQRS: instead of storing current state, store every event (`order.created`, `order.item_added`, `order.shipped`); current state is all events applied in order. You get a full audit log and can rebuild new views by replaying history, at a high complexity cost. Use it only when audit or \"state at time T\" queries are real needs. Both patterns are owned by [Microservice Patterns](/phase/phase8/microservice-patterns)."
     },
     {
       "type": "diagram",
       "mermaid": "flowchart LR\n  A[\"Client\"] --> B[\"Command Handler\\n(write model)\"]\n  B --> C[\"Write Store\\n(normalised DB)\"]\n  B --> D[\"Event Bus\"]\n  D --> E[\"Projection Handler\\n(read model builder)\"]\n  E --> F[\"Read Store\\n(denormalised / search)\"]\n  A --> G[\"Query Handler\\n(read model)\"]\n  G --> F",
-      "caption": "CQRS flow: commands write to the normalised store and emit events. A projection handler builds the read store from those events. Queries hit the read store only — no joins, no locks."
+      "caption": "CQRS: commands write the normalised store and emit events. A projection handler builds the read store from those events. Queries read only the read store."
     },
     {
       "type": "explanation",
-      "title": "Service Mesh: Infrastructure for Microservice Communication",
-      "content": "As microservices proliferate, a new class of problems emerges: every service-to-service call needs **mutual TLS** (mTLS) for encryption and authentication, **retry logic** with exponential backoff, **circuit breaking** to stop calling a failing service, **timeout enforcement**, and **distributed tracing** header propagation. If each service implements these in its application code, the implementations diverge, bugs accumulate, and every new service starts with a huge boilerplate burden.\n\nA **service mesh** externalises this into infrastructure by deploying a **sidecar proxy** alongside each service container — typically Envoy (Istio, Consul); Linkerd uses its own lightweight Rust proxy. All inter-service traffic flows through the sidecar, which handles mTLS, retries, circuit breaking, load balancing, and telemetry — transparently, without application code changes.\n\nKey components:\n- **Data plane**: the proxies that handle actual traffic, classically one sidecar per pod. Istio's **ambient mode** (generally available since late 2024) removes per-pod sidecars: a per-node proxy handles mTLS, and optional per-namespace \"waypoint\" proxies add L7 features — cutting memory overhead considerably.\n- **Control plane**: the central system (Istio's `istiod`, Linkerd's control plane) that pushes configuration to all proxies — 'apply these retry rules to calls from orders-service to payment-service'.\n- **Traffic policies**: define timeouts, retries, circuit breakers, traffic splits (canary), and rate limits declaratively in YAML, applied mesh-wide.\n\nThe **circuit breaker** a mesh enforces stops a naive retry loop from hammering a failing downstream service into a cascading failure: past a failure threshold the circuit opens and calls fail fast for a cooldown, then a half-open probe decides whether it closes again. Full treatment: [Microservice Patterns (Saga, CQRS, Circuit Breaker)](/phase/phase8/microservice-patterns).\n\nService meshes (Istio, Linkerd, Consul Connect) add significant operational complexity. They are worth the investment at 20+ microservices with sophisticated traffic management needs. For smaller deployments, implementing retries and circuit breaking in each service via a library (axios-retry, opossum, Resilience4j) is simpler and sufficient."
+      "title": "Service mesh and the circuit breaker (short version)",
+      "content": "With many services, every service-to-service call needs the same protections: encryption (mTLS), timeouts, retries, and a **circuit breaker**. A **service mesh** moves these out of your code. It runs a **sidecar proxy** next to each service (usually Envoy, used by Istio and Consul; Linkerd has its own proxy). All traffic between services goes through these proxies. The **data plane** is the proxies; the **control plane** (Istio's `istiod`) pushes rules to them, such as \"retry calls from orders to payments twice\".\n\n**Circuit breaker, in one paragraph.** When a downstream service fails, callers that keep calling it pile up waiting requests, and the failure spreads upward (a **cascading failure**). A breaker counts failures. Past a threshold it **opens**: calls fail immediately without touching the network. After a cooldown it goes **half-open** and lets a probe through; success closes it, failure opens it again. Two rules: give every call a **timeout** (a hung call must count as a failure), and remember `fetch` does not throw on HTTP 500, so treat 5xx as failures yourself. Pair breakers with **retries using exponential backoff** (wait 1 s, 2 s, 4 s…) **and jitter** (a random extra delay, so clients do not retry in sync). Full mechanism, code and walkthrough: [Microservice Patterns](/phase/phase8/microservice-patterns).\n\nA mesh is a lot to operate. It tends to pay off around 20+ services with complex traffic rules; below that, a library per service (axios-retry, opossum, Resilience4j) is enough."
     },
     {
       "type": "diagram",
       "mermaid": "stateDiagram-v2\n  [*] --> Closed\n  Closed --> Open: failures reach threshold\n  Open --> HalfOpen: cooldown expires\n  HalfOpen --> Closed: probe request succeeds\n  HalfOpen --> Open: probe request fails",
-      "caption": "Circuit breaker state machine: Closed (normal operation) → Open (fail fast on errors) → Half-Open (test probe) → back to Closed on success. This prevents cascading failures when a downstream service degrades."
-    },
-    {
-      "type": "code_example",
-      "language": "javascript",
-      "label": "Example",
-      "code": "// ── Circuit breaker implementation (simplified) ─────────────────\n\nclass CircuitBreaker {\n  constructor(fn, { failureThreshold = 5, cooldownMs = 10_000 } = {}) {\n    this.fn = fn;\n    this.failureThreshold = failureThreshold;\n    this.cooldownMs = cooldownMs;\n    this.state = 'CLOSED'; // CLOSED | OPEN | HALF_OPEN\n    this.failureCount = 0; // consecutive failures\n    this.openedAt = 0;\n  }\n\n  async call(...args) {\n    if (this.state === 'OPEN') {\n      if (Date.now() - this.openedAt < this.cooldownMs) {\n        throw new CircuitOpenError();\n      }\n      this.state = 'HALF_OPEN'; // cooldown over: let ONE probe through\n    } else if (this.state === 'HALF_OPEN') {\n      throw new CircuitOpenError(); // a probe is already in flight\n    }\n\n    try {\n      const result = await this.fn(...args);\n      this.failureCount = 0;\n      this.state = 'CLOSED'; // success (or successful probe) closes the circuit\n      return result;\n    } catch (err) {\n      this.failureCount++;\n      if (this.state === 'HALF_OPEN' || this.failureCount >= this.failureThreshold) {\n        this.state = 'OPEN'; // trip, or re-trip after a failed probe\n        this.openedAt = Date.now();\n      }\n      throw err;\n    }\n  }\n}\n\nclass CircuitOpenError extends Error {\n  constructor() { super('Circuit OPEN — fast failing to protect downstream'); }\n}\n\n// fetch() only rejects on network errors — treat 5xx as failures too\nasync function pay(orderId) {\n  const res = await fetch(`http://payment-service/pay/${orderId}`, {\n    method: 'POST',\n    signal: AbortSignal.timeout(2_000), // a hung call must count as a failure\n  });\n  if (res.status >= 500) throw new Error(`payment-service ${res.status}`);\n  return res.json();\n}\n\nconst breaker = new CircuitBreaker(pay, { failureThreshold: 3, cooldownMs: 5_000 });\n\nasync function processPayment(orderId) {\n  try {\n    return await breaker.call(orderId);\n  } catch (err) {\n    if (err instanceof CircuitOpenError) {\n      // Degraded response instead of a 500 (the order must really be queued!)\n      return { status: 'pending', message: 'Payment queued for retry' };\n    }\n    throw err;\n  }\n}",
-      "explanation": "After 3 consecutive failures the breaker opens and fast-fails for 5 seconds — no network calls are made during the cooldown. Then exactly one probe is allowed (HALF_OPEN); its success closes the circuit and its failure re-opens it. Two details make it work in practice: `fetch` resolves normally on HTTP 500, so 5xx responses must be turned into failures explicitly, and a timeout ensures a hung downstream counts as a failure instead of piling up requests. The caller degrades gracefully (queue the payment) rather than returning a 500 — but that \"queued\" promise must be backed by a real queue. Production breakers (opossum, Resilience4j) usually trip on a failure *rate* over a sliding window rather than a consecutive count."
-    },
-    {
-      "type": "callout",
-      "variant": "info",
-      "content": "**Real-world pattern combinations**: Netflix is the classic case study because it open-sourced its building blocks: **Zuul** (API gateway), **Eureka** (service discovery), **Ribbon** (client-side load balancing) and **Hystrix** (circuit breaking), with Kafka carrying events between services. Pre-computed read models — recommendations generated offline and served from caches — are CQRS in spirit. No single pattern is the whole answer; they compose, and the specific tools get replaced (Hystrix is now in maintenance mode) while the patterns stay."
+      "caption": "Circuit breaker states: Closed (normal) → Open (fail fast) → Half-Open (one probe) → Closed again on success, or back to Open on failure."
     },
     {
       "type": "callout",
       "variant": "tip",
-      "content": "**When NOT to use microservices**: if your team has fewer than 20 engineers, if you don't have a mature DevOps / platform team, if your product hasn't found product-market fit yet (the domain model will change dramatically), or if you can't afford the operational overhead of distributed tracing, multi-service deployments, and on-call rotations across services. Microservices are an organisational pattern as much as a technical one: they make sense when teams need to deploy independently and own their services end-to-end."
+      "title": "What this means for your code and interviews",
+      "content": "- Default to a **modular monolith**. Name the signals that justify extracting a service: deployment bottleneck, scaling outlier, team chokepoint.\n- **Skip microservices** if the team is small (fewer than ~20 engineers), there is no platform/DevOps team, the product is still finding its market (the domain model will change), or you cannot afford tracing and per-service on-call. Microservices solve an organisation problem as much as a technical one.\n- Never \"save, then publish\" in two steps: use an **outbox**. Make every consumer **idempotent**.\n- Give every network call a **timeout**. Retry with backoff and jitter, behind a circuit breaker.\n- Keep the gateway free of business rules."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: tools and real systems",
+      "content": "**Gateway products.** Kong (open source, built on Nginx/OpenResty), AWS API Gateway (managed), Nginx or Caddy (reverse proxies with gateway features), Traefik (discovers services in Docker and Kubernetes), Envoy (often the proxy inside a service mesh). Some gateways also retry and circuit-break calls to backends.\n\n**Mesh without sidecars.** Istio's **ambient mode** (generally available since late 2024) drops the per-pod sidecar: a per-node proxy handles mTLS, and optional \"waypoint\" proxies add Layer 7 features, using much less memory.\n\n**CQRS tooling.** Axon Framework (Java), MediatR (.NET, a mediator library often used for it), the NestJS CQRS module. Redux on the front end loosely resembles CQRS: actions (commands) update a store, selectors (queries) derive views from it.\n\n**Netflix as a case study.** Netflix open-sourced its building blocks: Zuul (API gateway), Eureka (service discovery: finding where instances run), Ribbon (client-side load balancing) and Hystrix (circuit breaking), with Kafka carrying events. Recommendations computed offline and served from caches are CQRS in spirit. The tools were replaced over time (Hystrix is in maintenance mode); the patterns stayed."
     },
     {
       "type": "key_takeaways",
       "items": [
-        "**Client-server** is the foundational split: clients request, servers respond. The trust boundary means the server always validates inputs regardless of client-side validation.",
-        "**Layered architecture** separates presentation, business logic, and data access; dependencies flow downward only — controllers call services, services call repositories, never the reverse.",
-        "**Monolith** is simpler to build, test, and debug; start here — ideally as a **modular monolith** with enforced module boundaries. **Microservices** give independent deployability and scaling at the real cost of distributed systems complexity. Beware the **distributed monolith**: separate deploys that still must ship together.",
-        "**API gateway** centralises cross-cutting concerns (auth, rate limiting, SSL termination, routing) so individual services remain focused on domain logic and never re-implement infrastructure.",
-        "**Message queues** decouple producers from consumers temporally. Delivery is at-least-once, so consumers must be **idempotent** (dedupe on a unique event ID). Use a **transactional outbox** to avoid the dual-write problem between \"save to DB\" and \"publish event\".",
-        "**CQRS** separates write models (enforce invariants, normalised) from read models (denormalised, UI-shaped) — enabling independently scalable read and write paths at the cost of eventual consistency.",
-        "**Circuit breakers** fast-fail calls to a struggling dependency during a cooldown, then allow a single probe (half-open) before closing again. Combine them with timeouts and retries with backoff + jitter; remember `fetch` does not throw on HTTP 5xx."
+        "**Client-server** is the base split; the server is a **trust boundary** and must validate every input. **Stateless** servers (state in a shared store or a signed token) can be scaled by adding copies.",
+        "**Layered architecture**: controller → service → repository; dependencies point **downward only**. Hexagonal architecture (ports and adapters) lets you swap the database or entry point without touching business rules.",
+        "A **monolith** is one deployable with in-process calls and one database. **Microservices** split by business area, each with its own database (**database per service**), and pay for independence with network failures, eventual consistency and operations work. Start with a **modular monolith**; avoid the **distributed monolith**.",
+        "The **API gateway** is the single entry point and handles cross-cutting concerns (tokens, rate limits, TLS, routing) once; it holds no business logic.",
+        "A **message queue** gives temporal decoupling. Delivery is **at-least-once**, so consumers must be **idempotent** (dedupe on the event ID). Use a **transactional outbox** instead of a dual write.",
+        "**CQRS** separates the write model (rules, normalised) from a read model shaped for the UI, at the cost of eventual consistency.",
+        "A **circuit breaker** fails fast while a dependency is down, then probes it (half-open). Pair it with timeouts and retries with backoff + jitter. Full treatment in Microservice Patterns."
       ]
     }
   ],
@@ -146,7 +444,7 @@
         "It automatically converts REST endpoints to GraphQL"
       ],
       "correct": 0,
-      "explanation": "Without a gateway, every service must independently implement auth, rate limiting, SSL termination, and observability. The gateway handles these once for all services, keeping services focused on domain logic and avoiding duplicated infrastructure code."
+      "explanation": "Without a gateway, every service must implement token checks, rate limiting, TLS termination and request logging itself. The gateway does these once for all services, so services stay focused on business logic."
     },
     {
       "id": "q2",
@@ -159,7 +457,7 @@
         "Temporal decoupling — the producer publishes and continues without waiting for the consumer"
       ],
       "correct": 3,
-      "explanation": "The core value of a message queue is temporal decoupling: the producer publishes and moves on. The consumer processes the event when it is ready, at its own pace, and can even be offline when the event is published — the broker holds the message until delivery is possible."
+      "explanation": "The producer publishes and moves on. The consumer processes the message when it is ready, and can even be offline: in step 8 of the walkthrough the message waits in the queue until the notification service returns."
     },
     {
       "id": "q3",
@@ -172,7 +470,7 @@
         "Producers always publish duplicate events for redundancy"
       ],
       "correct": 2,
-      "explanation": "Most message brokers guarantee at-least-once delivery: if a consumer crashes after processing but before acking, the broker redelivers the message. A consumer that sends two emails for one order is a bug. Idempotency — checking a processed-event log — makes duplicate delivery harmless."
+      "explanation": "Brokers delete a message only after the ack, so a crash before the ack (or a relay crash before marking the outbox row) delivers it again. In the chapter's code, evt-1 arrives twice but only one email is sent, because the consumer skips event IDs it has already processed."
     },
     {
       "id": "q4",
@@ -185,7 +483,7 @@
         "Horizontal — layers at the same level share logic freely"
       ],
       "correct": 0,
-      "explanation": "In layered architecture, dependencies flow strictly downward: the presentation layer calls the service layer, which calls the data access layer. The data access layer never imports from the service layer. This one-way dependency makes each layer independently testable."
+      "explanation": "Controller → service → repository. The repository never calls the service, and the service never builds an HTTP response. This one-way rule lets you test each layer alone, for example the service with a fake repository."
     },
     {
       "id": "q5",
@@ -198,7 +496,7 @@
         "It sends an alert to on-call engineers and waits for manual intervention"
       ],
       "correct": 1,
-      "explanation": "When the circuit opens (due to exceeding the failure threshold), all subsequent calls fail immediately — no network requests are made. This gives the downstream service space to recover and prevents cascading failures caused by a thundering herd of retries."
+      "explanation": "Once failures pass the threshold, the breaker opens and every call fails at once, with no network request. This frees the caller's threads and gives the failing service room to recover. After a cooldown, a half-open probe decides whether to close it again."
     },
     {
       "id": "q6",
@@ -211,7 +509,7 @@
         "Each service has its own dedicated database; other services access its data through the service's API, not direct DB queries"
       ],
       "correct": 3,
-      "explanation": "Database per service means no direct cross-service database queries. Service B must call Service A's API to read A's data. This enforces loose coupling — Service A can change its schema, migrate databases, or restructure its tables without breaking Service B."
+      "explanation": "No service reads another service's tables; it asks through that service's API. The owning service can then change its schema or even its database without breaking anyone."
     },
     {
       "id": "q7",
@@ -224,7 +522,7 @@
         "To store historical audit logs of every state change"
       ],
       "correct": 2,
-      "explanation": "The write store is normalised for correctness and transactional integrity. The read store is denormalised, pre-computed, and shaped exactly for UI queries — avoiding expensive joins on every page load. The tradeoff is eventual consistency between the write and read stores."
+      "explanation": "The write store is normalised for correctness. The read store holds ready-made rows shaped like the page (\"My orders\" with names and titles), so reads need no joins. The cost is a short lag between the two (eventual consistency). Storing every change as history is event sourcing, a separate pattern."
     },
     {
       "id": "q8",
@@ -237,7 +535,7 @@
         "Multiple consumers racing to read the same queue message — prevented by consumer groups"
       ],
       "correct": 1,
-      "explanation": "When a downstream service recovers after an outage, all queued retries from upstream services hit it at once — potentially overwhelming it again. Circuit breakers with exponential backoff and jitter spread the retry load over time, giving the recovering service a chance to stabilise."
+      "explanation": "When a service comes back after an outage, every caller's waiting retries hit it at once and can knock it over again. A circuit breaker stops calls while it is down; exponential backoff (1 s, 2 s, 4 s…) plus jitter (random extra delay) spreads the retries out."
     },
     {
       "id": "q9",
@@ -250,7 +548,7 @@
         "Can inspect HTTP headers and URLs to make routing decisions, enabling path-based routing and canary releases"
       ],
       "correct": 3,
-      "explanation": "Layer 4 load balancers route based on TCP/IP information (IP address and port) without inspecting application-layer content. Layer 7 load balancers inspect HTTP headers, URLs, and cookies — enabling path-based routing (/api/ → one cluster, /static/ → another) and header-based canary releases."
+      "explanation": "A Layer 4 balancer sees only IP addresses and ports. A Layer 7 balancer reads HTTP paths, headers and cookies, so it can send /api/ and /static/ to different servers or route a canary by header."
     },
     {
       "id": "q10",
@@ -263,7 +561,7 @@
         "The product has found product-market fit and is growing"
       ],
       "correct": 2,
-      "explanation": "The right time to extract a service is when concrete pain exists: a module that blocks all deployments (deployment bottleneck), one that needs 10x more resources than the rest (scaling outlier), or one owned by a team whose changes constantly conflict with others (coordination chokepoint). Growth and code size alone are not sufficient reasons."
+      "explanation": "Extract when the pain is concrete: a module that blocks everyone's releases, one that needs far more machines than the rest, or one where teams keep colliding. Code size or age alone are not reasons."
     }
   ]
 }
