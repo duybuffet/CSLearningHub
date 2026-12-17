@@ -430,3 +430,8 @@ cs-learning-hub/
 - No user accounts or cloud sync
 - No AI at runtime (all content pre-generated)
 - No paid hosting
+
+## 12. Addendum: Interview Prep Module (2026-12-18)
+
+- A separate `/interview` area was added in Phase 1 with its own store (`cs-hub-interview`) and content. Details: [interview-prep-module.md](./interview-prep-module.md).
+- Phase 3 of that module adds one Vercel serverless function (AI mock grader). This is planned and supersedes the "no backend" and "no AI at runtime" non-goals above, for that feature only.
