@@ -4,84 +4,27 @@
   "phase": 6,
   "week": 22,
   "icon": "network",
-  "tagline": "TCP's reliable three-way handshake versus UDP's fire-and-forget — why both protocols exist and how to choose between them.",
-  "readTime": "~23 min",
+  "tagline": "One TCP connection traced byte by byte, including a lost segment, then flow control, congestion control, UDP, QUIC and how to choose.",
+  "readTime": "~20 min",
   "sections": [
     {
       "type": "intro",
-      "content": "Every program that communicates over a network eventually reduces to one of two fundamental choices: **TCP** (Transmission Control Protocol) or **UDP** (User Datagram Protocol). Both live at the **Transport Layer** (Layer 4) of the OSI model, sitting above IP (which handles addressing and routing) and below HTTP, DNS, SSH, and every other application protocol you have ever used. Their job is to take raw IP packets — unordered, unreliable, best-effort datagrams — and turn them into something application code can actually work with.\n\nTCP makes a bold promise: every byte you send will arrive at the other end, in the exact order you sent it, or you will be told about the failure. It achieves this through a rich set of mechanisms — a connection handshake, sequence numbers, acknowledgements, retransmission, flow control, and congestion control — all transparent to the application. You write to a socket and read from a socket; the kernel handles everything else. This reliability has a cost: latency, overhead, and complexity inside the kernel.\n\nUDP makes no promises at all. It stamps your data with a source port and a destination port, computes a checksum, and sends it. No handshake. No state. No retransmission. If a packet is lost, UDP does not know and does not care. If packets arrive out of order, UDP passes them up out of order. This sounds like a step backward, but it is exactly what low-latency applications need: a video call cannot wait 200 milliseconds for a retransmitted frame that is already stale; a DNS query can simply re-send itself if no reply arrives.\n\nNeither protocol is universally better. Understanding *why* each mechanism in TCP exists, and *when* the overhead is worth paying, is a core competency for backend engineers, systems programmers, and anyone building or diagnosing networked software."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart TD\n    A[\"Application sends data\"] --> B{\"Which protocol?\"}\n    B -->|\"Reliability needed\"| C[\"TCP\\nConnection-oriented\"]\n    B -->|\"Speed needed\"| D[\"UDP\\nConnectionless\"]\n    C --> E[\"Three-way handshake\"]\n    E --> F[\"Ordered, reliable stream\"]\n    F --> G[\"Four-way teardown\"]\n    D --> H[\"Send datagram directly\"]\n    H --> I[\"No confirmation\"]",
-      "caption": "Decision tree: TCP adds connection setup and guarantees; UDP sends immediately with no state."
+      "content": "In [OSI & TCP/IP Models](/phase/phase6/osi-tcp-ip) you saw that IP is **best effort**: packets can be lost, duplicated or arrive out of order. Yet when you download a file, every byte arrives, in order. And a video call keeps going even when packets are lost. Two different transport protocols make those two behaviours possible:\n\n- **TCP** (Transmission Control Protocol) promises: every byte arrives, in the order sent, or you get an error.\n- **UDP** (User Datagram Protocol) promises almost nothing: it adds ports and a checksum and sends.\n\nThis chapter follows one small TCP connection from start to end, including a lost packet, and counts every number by hand. Then it explains each mechanism (handshake, retransmission, flow control, congestion control, closing), how UDP differs, and how to choose. You need ports, the four-tuple and RTT from the previous chapters."
     },
     {
       "type": "analogy",
-      "title": "Registered Mail vs. Dropping Leaflets from a Plane",
-      "content": "**TCP** is registered mail: you and the post office exchange paperwork before anything is sent (the handshake), every letter gets a serial number and is re-sent if lost, letters are handed over in serial order even if they took different routes, and you get a signed delivery confirmation. Worth the overhead when the contents are irreplaceable — a contract, a bank transfer, a software update.\n\n**UDP** is dropping leaflets from a plane: fast and cheap, no confirmation, unpredictable order, and some never land. For live radio, a video call or a game update that is fine — a missing frame is imperceptible, but stalling the stream for a retransmission would ruin the experience."
+      "title": "Registered mail vs leaflets from a plane",
+      "content": "**TCP** is registered mail. Before anything is sent, you and the post office do paperwork (the handshake). Every letter gets a serial number and is sent again if lost. Letters are handed over in serial order even if they took different routes, and you get delivery confirmations. Worth it when every page matters: a contract, a bank transfer, a software update.\n\n**UDP** is dropping leaflets from a plane: fast and cheap, no confirmation, any order, some never land. For live radio, a video call or a game's position updates that is fine: one missing frame is barely noticed, but stopping everything to wait for a resend would ruin it."
     },
     {
       "type": "explanation",
-      "title": "The TCP Segment: What Actually Travels on the Wire",
-      "content": "Before diving into mechanisms, it helps to understand what a TCP segment actually looks like. The **TCP header** is a minimum of **20 bytes** and carries all the metadata that makes reliability possible.\n\nThe most important fields are:\n\n- **Source port** (2 bytes) and **destination port** (2 bytes) — identify which application process on each host is communicating. Port 80 for HTTP, 443 for HTTPS, 22 for SSH, and so on.\n- **Sequence number** (4 bytes) — the byte-stream offset of the first byte in this segment's payload. Numbering starts at a random Initial Sequence Number (ISN): if the ISN was `x` and 1,000 data bytes have been sent, the next segment carries `seq = x + 1 + 1000` (the SYN itself consumes one number). Wireshark shows *relative* sequence numbers starting at 0 to hide this. This is how the receiver detects gaps and reorders out-of-sequence arrivals.\n- **Acknowledgement number** (4 bytes) — the next byte the receiver expects. An ACK of 1,001 means 'I have received everything up to byte 1,000; send me byte 1,001 next.' This is a *cumulative* acknowledgement.\n- **Data offset** (4 bits) — how many 32-bit words are in the header (minimum 5 = 20 bytes; maximum 15 = 60 bytes with options).\n- **Flags** (6 or 9 bits) — SYN, ACK, FIN, RST, PSH, URG (and newer ECE, CWR). These control the connection lifecycle and data urgency.\n- **Window size** (2 bytes) — how many more bytes, beyond the acknowledged point, the receiver can currently buffer. This is the core of flow control. The field is only 16 bits, so the **window scale** option multiplies it to allow windows of up to ~1 GB.\n- **Checksum** (2 bytes) — a one's-complement sum over the header, payload, and a pseudo-header including the IP addresses. Detects corruption in transit.\n- **Options** — variable-length field used by extensions like **MSS** (each side announces the largest segment it will accept), **SACK** (Selective Acknowledgement), **timestamps**, and **window scaling**.\n\nIn contrast, the **UDP header** is exactly **8 bytes**: source port, destination port, length, checksum. No sequence numbers, no flags, no window. Its simplicity is its feature."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart LR\n    subgraph TCP_H [\"TCP Header (20+ bytes)\"]\n        T1[\"Source Port\\n2 bytes\"]\n        T2[\"Dest Port\\n2 bytes\"]\n        T3[\"Sequence Number\\n4 bytes\"]\n        T4[\"ACK Number\\n4 bytes\"]\n        T5[\"Flags + Window\\n4 bytes\"]\n        T6[\"Checksum + Urgent\\n4 bytes\"]\n    end\n    subgraph UDP_H [\"UDP Header (8 bytes)\"]\n        U1[\"Source Port\\n2 bytes\"]\n        U2[\"Dest Port\\n2 bytes\"]\n        U3[\"Length\\n2 bytes\"]\n        U4[\"Checksum\\n2 bytes\"]\n    end",
-      "caption": "TCP header is 2.5x larger than UDP's even at its minimum size — every extra field serves a specific reliability purpose."
-    },
-    {
-      "type": "explanation",
-      "title": "The Three-Way Handshake: Establishing a Connection",
-      "content": "Before TCP transfers any application data, both sides must agree on **initial sequence numbers** (ISNs). This prevents a stale packet from a previous connection on the same port pair from being mis-delivered into a new connection. The handshake takes exactly three messages:\n\n1. **SYN** — the client picks a random ISN (call it `x`) and sends a segment with the SYN flag set and `seq=x`. The 'random' ISN is security-critical: predictable ISNs enabled TCP session hijacking attacks in the 1990s. Modern kernels use a cryptographic function to generate unpredictable ISNs.\n\n2. **SYN-ACK** — the server picks its own ISN (`y`), acknowledges the client's SYN by setting `ack=x+1` (meaning 'I expect byte x+1 next'), and sets both SYN and ACK flags. The server has now allocated a **half-open connection** in its SYN queue.\n\n3. **ACK** — the client acknowledges the server's SYN with `ack=y+1`. At this point both sides have synchronised sequence numbers in both directions and the server moves from SYN_RECEIVED to **ESTABLISHED**. (The client moved from SYN_SENT to ESTABLISHED as soon as the SYN-ACK arrived, and may send its first data together with this ACK.)\n\nThree messages is the minimum that lets each side confirm the other has received its ISN. With two, the server could not tell whether the client received its SYN-ACK (or whether the SYN was an old duplicate). Logically there are four steps — SYN, ACK, SYN, ACK — but the server combines its ACK and its own SYN into one segment. The handshake costs one RTT before any data flows, and RTT is set by distance: under 1 ms on a LAN, ~10–30 ms within a region, 100–200 ms between continents, 500 ms+ over geostationary satellite.\n\n**Half-open connections and the SYN backlog**: Between steps 2 and 3, the server holds state for potentially thousands of half-open connections in a kernel queue. A **SYN flood attack** exploits this: an attacker sends millions of SYN packets with spoofed source IPs so the completing ACK never arrives, exhausting the server's SYN backlog. The solution is **SYN cookies**: instead of storing state, the server encodes the connection parameters into the ISN (`y`) using a cryptographic hash. When the ACK arrives, the server re-derives the parameters from the ACK number without having stored anything. Linux turns SYN cookies on automatically when the SYN queue overflows (`net.ipv4.tcp_syncookies=1`).\n\n**The accept queue**: completed connections wait in a second kernel queue until the application calls `accept()`. Its size comes from the `listen()` backlog, capped by `net.core.somaxconn`. If the application accepts too slowly, this queue overflows and new handshakes are dropped — a common cause of mysterious connection timeouts under load."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "sequenceDiagram\n    participant C as Client\n    participant S as Server\n    Note over C,S: Three-Way Handshake\n    C->>S: SYN seq=1000\n    S->>C: SYN-ACK seq=5000 ack=1001\n    C->>S: ACK ack=5001\n    Note over C,S: Data Transfer\n    C->>S: Data seq=1001 len=500\n    S->>C: ACK ack=1501\n    Note over C,S: Four-Way Teardown\n    C->>S: FIN seq=1501\n    S->>C: ACK ack=1502\n    S->>C: FIN seq=5001\n    C->>S: ACK ack=5002",
-      "caption": "Full TCP connection lifecycle with concrete sequence numbers. Notice ACK = previous seq + 1, confirming receipt of all prior bytes."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "stateDiagram-v2\n  [*] --> CLOSED\n  CLOSED --> LISTEN : server calls listen\n  CLOSED --> SYN_SENT : client connect sends SYN\n  LISTEN --> SYN_RECEIVED : SYN in, SYN-ACK out\n  SYN_SENT --> ESTABLISHED : SYN-ACK in, ACK out\n  SYN_RECEIVED --> ESTABLISHED : ACK in\n  ESTABLISHED --> FIN_WAIT_1 : close sends FIN\n  ESTABLISHED --> CLOSE_WAIT : FIN in, ACK out\n  FIN_WAIT_1 --> FIN_WAIT_2 : ACK in\n  FIN_WAIT_2 --> TIME_WAIT : FIN in, ACK out\n  CLOSE_WAIT --> LAST_ACK : close sends FIN\n  LAST_ACK --> CLOSED : ACK in\n  TIME_WAIT --> CLOSED : 2 x MSL timer expires",
-      "caption": "The TCP state machine (simplified — simultaneous open/close and the CLOSING state are omitted). The active closer goes FIN_WAIT_1 → FIN_WAIT_2 → TIME_WAIT; the passive closer goes CLOSE_WAIT → LAST_ACK. These are the names `ss -tan` and `netstat` print."
-    },
-    {
-      "type": "explanation",
-      "title": "Reliability: Sequence Numbers, ACKs, and Retransmission",
-      "content": "Once established, TCP treats the data as a **continuous byte stream** rather than individual packets. The sequence number in each segment tells the receiver exactly where in the stream those bytes belong. The receiver's ACK tells the sender exactly how far the stream has been consumed.\n\n**Cumulative acknowledgement** means one ACK can acknowledge thousands of bytes: if the sender sends segments covering bytes 0-499, 500-999, and 1000-1499, a single ACK with `ack=1500` acknowledges all three. This is efficient under normal conditions.\n\n**Retransmission** is triggered in two ways. If the sender's **retransmission timer** expires before an ACK arrives, it assumes the segment was lost and re-sends it. The retransmission timeout (RTO) is computed from a smoothed RTT plus four times its variation (RFC 6298; Linux uses a 200 ms floor) and doubles on each repeated failure, up to 120 seconds on Linux.\n\nA faster trigger is **duplicate ACKs**. If a segment is lost but later segments arrive, the receiver keeps ACKing the last contiguous byte it received. The sender sees the same ACK number three times in a row (**triple duplicate ACK**) and infers that the missing segment is lost without waiting for a timeout. This is **fast retransmit**, and it dramatically reduces latency in the common case of a single dropped packet in an otherwise healthy flow. Modern Linux goes further with **RACK-TLP** (RFC 8985), which detects loss by *time* — a segment sent well before one that has already been acknowledged is presumed lost — and probes quickly for losses at the tail of a burst.\n\n**Selective Acknowledgement (SACK)** is a TCP option that extends this further: instead of only ACKing the last contiguous byte, the receiver can report *exactly which ranges* it has received. The sender then retransmits only the missing holes rather than everything after the gap. SACK is now supported by virtually all modern operating systems and is negotiated during the handshake."
-    },
-    {
-      "type": "explanation",
-      "title": "Flow Control: Don't Overwhelm the Receiver",
-      "content": "Reliability is not enough if the sender is faster than the receiver can process. A fast sender could fill the receiver's kernel socket buffer and cause it to drop packets — which TCP would then retransmit endlessly in a loop. **Flow control** prevents this by having the receiver dictate the pace.\n\nEvery TCP ACK carries a **receive window** (`rwnd`) — the number of bytes the receiver can accept into its kernel buffer right now. The sender must not have more than `rwnd` bytes of **unacknowledged data in flight** at any time. As the receiver's application reads data from the buffer (via `recv()` or similar), the kernel increases `rwnd` in subsequent ACKs, allowing the sender to inject more data.\n\nA classic problem is the **silly window syndrome**: if the receiver's application reads data in tiny increments (one byte at a time), it might advertise a window of 1 byte, causing the sender to send 1-byte segments each with a 40-byte TCP+IP header — catastrophically inefficient. **Nagle's algorithm** on the sender side and **Clark's solution** on the receiver side address this by coalescing small writes and delaying window advertisements until a meaningful amount of buffer space has opened up.\n\nNagle's algorithm has a notorious interaction with **delayed ACKs** (receivers wait up to ~40 ms on Linux, 200 ms on Windows, hoping to piggyback the ACK on a reply): a client doing write-write-read can stall for a full delayed-ACK timeout on every request. Latency-sensitive protocols — SSH, database drivers, RPC frameworks — set `TCP_NODELAY` to disable Nagle (`socket.setNoDelay(true)` in Node.js).\n\n**Zero-window probing**: if `rwnd` drops to 0, the sender must stop transmitting. But it still needs to know when the receiver recovers. TCP handles this with periodic **window probes** — the sender sends a 1-byte segment every few seconds until the receiver advertises a non-zero window again. Without probing, both sides would deadlock forever waiting for each other."
-    },
-    {
-      "type": "explanation",
-      "title": "Congestion Control: Don't Overwhelm the Network",
-      "content": "Flow control prevents overwhelming *the receiver*. A separate mechanism prevents overwhelming *the network itself*. Without congestion control, multiple TCP connections on a shared link would each try to send at maximum speed, causing routers to drop packets, triggering retransmissions, causing more drops — a **congestion collapse**. This famously happened on the early internet in 1986, reducing throughput by a factor of 1,000. Van Jacobson's 1988 paper introduced the algorithms that saved it.\n\nTCP maintains a **congestion window** (`cwnd`) alongside the flow-control window. The sender's effective window is `min(rwnd, cwnd)`. `cwnd` starts small and grows based on feedback from the network.\n\n**Slow Start**: `cwnd` begins at 1-10 segments (the Initial Window, IW). For each ACK received, `cwnd` increases by one segment — this is exponential growth (doubling every RTT) because each segment generates one ACK. Slow start continues until `cwnd` reaches the **slow-start threshold** (`ssthresh`) or until packet loss is detected.\n\n**Congestion Avoidance**: above `ssthresh`, `cwnd` grows by 1 segment per RTT rather than per ACK — linear growth. This is the steady-state probing phase.\n\n**On loss**: if a timeout occurs, `cwnd` drops to 1 and `ssthresh` is set to half the current `cwnd`. Slow start begins again. If triple duplicate ACKs occur (fast retransmit), Reno halves `cwnd` and CUBIC cuts it to 70% (β = 0.7) rather than dropping to 1 — a gentler response to a less severe signal.\n\n**Modern algorithms** go beyond this framework:\n- **CUBIC** (Linux default since kernel 2.6.19 in 2006, and still the default on Linux, Windows and macOS): grows `cwnd` as a cubic function of time since the last loss — quickly back towards the previous maximum, cautiously around it, then probing beyond — which works far better than Reno on fast, long-distance links.\n- **BBR** (Google; v1 2016, v3 2023): instead of treating packet loss as the congestion signal, BBR continuously estimates the bottleneck bandwidth and minimum RTT and paces packets to match, keeping queues short (less bufferbloat) and coping well with random loss. It carries most Google and YouTube traffic and is available in Linux (`net.ipv4.tcp_congestion_control=bbr`), but it is not the Linux default, and early versions were criticised for taking more than their fair share against CUBIC flows.\n- **ECN** (Explicit Congestion Notification): routers can mark packets instead of dropping them, allowing TCP to react to congestion before packets are lost — both endpoints must negotiate it and the bottleneck router must mark packets (routers that do not support ECN just forward the bits untouched). **L4S** (RFC 9330–9332, 2023) builds on ECN for consistently low queuing delay and is beginning to be deployed."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart LR\n    subgraph TCP [\"TCP Mechanisms\"]\n        T1[\"Handshake\"]\n        T2[\"Seq + ACK\"]\n        T3[\"Retransmit\"]\n        T4[\"Flow Control\"]\n        T5[\"Congestion Control\"]\n    end\n    subgraph UDP [\"UDP — Minimal\"]\n        U1[\"Port numbers\"]\n        U2[\"Checksum\"]\n    end\n    TCP -->|\"Powers\"| AppTCP[\"HTTP HTTPS SSH DB FTP\"]\n    UDP -->|\"Powers\"| AppUDP[\"DNS Games VoIP QUIC TFTP\"]",
-      "caption": "TCP layers five distinct mechanisms on top of IP; UDP adds only port multiplexing and an optional checksum."
-    },
-    {
-      "type": "code_example",
-      "language": "javascript",
-      "label": "Example",
-      "code": "// Node.js TCP server and client using the built-in 'net' module\n// Demonstrates: connection, data exchange, and four-way teardown\n\nconst net = require('net');\n\n// ── TCP Server ────────────────────────────────────────────────\nconst server = net.createServer((socket) => {\n  // This callback fires AFTER the three-way handshake completes.\n  // The kernel handled SYN, SYN-ACK, ACK transparently.\n  console.log(`Client connected: ${socket.remoteAddress}:${socket.remotePort}`);\n\n  // socket is a full-duplex stream — data arrives in order, reliably\n  socket.on('data', (chunk) => {\n    const message = chunk.toString().trim();\n    console.log(`Received: \"${message}\"`);\n\n    // TCP guarantees this reply reaches the client in order\n    socket.write(`Echo: ${message.toUpperCase()}\\n`);\n  });\n\n  // 'end' fires when the remote side sends a FIN (half-close)\n  socket.on('end', () => {\n    console.log('Client sent FIN — connection half-closed');\n  });\n\n  // 'close' fires after the full four-way teardown completes\n  socket.on('close', () => console.log('Connection fully closed'));\n\n  socket.on('error', (err) => {\n    // Common errors: ECONNRESET (peer sent RST), ETIMEDOUT (keepalive expired)\n    console.error(`Socket error: ${err.code} - ${err.message}`);\n  });\n});\n\nserver.listen(9000, '127.0.0.1', () => {\n  console.log('TCP server listening on 127.0.0.1:9000');\n\n  // ── TCP Client ────────────────────────────────────────────────\n  const client = net.createConnection(\n    { port: 9000, host: '127.0.0.1' },\n    () => {\n      // Callback fires after handshake — kernel allocated local ephemeral port\n      console.log(`Connected (local port: ${client.localPort})`);\n      client.write('hello tcp\\n');\n    }\n  );\n\n  client.on('data', (chunk) => {\n    console.log(`Server replied: \"${chunk.toString().trim()}\"`);\n    // client.end() sends a FIN — initiates four-way teardown from client side.\n    // The connection enters TIME_WAIT on this side for ~60s after close.\n    client.end();\n    server.close(); // stop accepting new connections\n  });\n\n  client.on('error', (err) => console.error(`Client error: ${err.code}`));\n});\n\n// Expected output (the two \"connected\" lines may appear in either order):\n// TCP server listening on 127.0.0.1:9000\n// Client connected: 127.0.0.1:54321\n// Connected (local port: 54321)     <- OS-assigned ephemeral port\n// Received: \"hello tcp\"\n// Server replied: \"Echo: HELLO TCP\"\n// Client sent FIN — connection half-closed\n// Connection fully closed",
-      "explanation": "The `net` module exposes raw TCP. The connection callback fires only after the kernel completes the three-way handshake — your code never sees SYN or SYN-ACK. `socket.write()` pushes bytes into the kernel's send buffer; TCP handles segmentation, sequencing, ACKs, and retransmission invisibly. `client.end()` sends a FIN, triggering the four-way teardown. The local port will sit in TIME_WAIT for ~60 seconds, absorbing any delayed duplicate packets."
-    },
-    {
-      "type": "explanation",
-      "title": "The Four-Way Teardown and TIME_WAIT",
-      "content": "Closing a TCP connection requires four messages because each direction of the stream closes independently. This is the **half-close** design: either side can stop *sending* while still *receiving* (useful for protocols like HTTP/1.0 where the server signals end-of-response by closing its write side while still draining the request).\n\n1. **FIN** — the initiator has no more data to send. Sequence number is the next byte after all data.\n2. **ACK** — the remote side acknowledges the FIN. It may still have data to send, so the connection is now half-closed.\n3. **FIN** — once the remote side finishes sending, it too closes its write side.\n4. **ACK** — the original initiator acknowledges the second FIN.\n\nThe initiator of the close then enters **TIME_WAIT** for **2×MSL** (Maximum Segment Lifetime). RFC 793 suggested an MSL of two minutes; Linux hard-codes TIME_WAIT at **60 seconds**, and Windows defaults to 120 seconds. TIME_WAIT has two purposes:\n\n- **Ensure the final ACK reaches the server**: if the server's FIN was not ACKed, it will re-send the FIN, and TIME_WAIT ensures the client can respond to it.\n- **Absorb delayed duplicates**: any old segments from this connection that were delayed in the network will arrive during TIME_WAIT and be discarded, preventing them from corrupting a new connection on the same 4-tuple (src IP, src port, dst IP, dst port).\n\n**TIME_WAIT at scale**: a busy server that closes thousands of connections per second can accumulate thousands of TIME_WAIT sockets. They no longer hold a file descriptor (the application has already closed the socket), but each occupies a small kernel structure and, more importantly, its 4-tuple. Practical mitigations include `SO_REUSEADDR` (allows binding a port even with a TIME_WAIT socket on it), `tcp_tw_reuse` (Linux sysctl that reuses TIME_WAIT sockets for new *outgoing* connections when the timestamp option proves they are safe), and designing protocols so the *client* initiates the close, spreading TIME_WAIT across many clients instead of concentrating it on one server. The two symptoms to recognise: a *client* or proxy that opens many short-lived connections to one destination runs out of ephemeral ports and `connect()` fails with `EADDRNOTAVAIL` (fix with connection pooling/keep-alive or a wider `ip_local_port_range`), and a *server* restarted while old connections linger fails `bind()` with `EADDRINUSE` unless it sets `SO_REUSEADDR`, which production servers do by default.\n\n**CLOSE_WAIT piling up** is the mirror-image problem, and it is almost always an application bug: the peer has closed, the kernel has ACKed its FIN, and the connection is waiting for *your code* to call `close()`. Thousands of CLOSE_WAIT sockets (`ss -tan state close-wait`) point to a code path that forgets to close connections — a leaky pool or a missing `finally`."
+      "title": "Five words you need first",
+      "content": "- **Segment**: one TCP message, a header plus some data (from the previous chapter).\n- **Sequence number (seq)**: TCP numbers every *byte* it sends. A segment's seq is the number of its first byte. Each side starts from a random **ISN** (Initial Sequence Number).\n- **Acknowledgement (ACK)**: the receiver's reply \"send me byte N next\". It is **cumulative**: `ack=1501` means \"I have every byte up to 1500\".\n- **Flags**: bits in the header that mark a segment's purpose: **SYN** (start, \"synchronise numbers\"), **ACK**, **FIN** (I have finished sending), **RST** (reset: abort the connection).\n- **RTT** (round-trip time): how long a message takes to go there and back.\n\n**The example.** A client opens a connection to a server, sends 500 bytes as five segments of 100 bytes, and closes. The client's ISN is 1000 and the server's is 5000. The router on the way drops the second segment. This is a simplified model: real ISNs are random 32-bit numbers, and real segments carry up to the MSS (1460 bytes on Ethernet)."
     },
     {
       "type": "walkthrough",
-      "title": "A TCP connection's life, step by step",
-      "caption": "Blue dots travel client to server, green dots server to client. Step through one connection: the handshake, slow start, a dropped segment, a slow reader and the close.",
+      "title": "One TCP connection, step by step",
+      "caption": "Blue dots travel client → server, green dots server → client. Follow the numbers: they are the same in the table, the diagram and the code below.",
       "nodes": [
         {
           "id": "client",
@@ -93,7 +36,7 @@
         {
           "id": "router",
           "label": "Router",
-          "sub": "bottleneck link",
+          "sub": "on the path",
           "x": 200,
           "y": 120
         },
@@ -107,8 +50,8 @@
       ],
       "steps": [
         {
-          "title": "SYN: pick a random starting number",
-          "content": "The client picks a random initial sequence number and sends a segment with the SYN flag: `seq=1000`. It is now in SYN_SENT. The server is in LISTEN, waiting for exactly this.",
+          "title": "SYN: \"my numbers start at 1000\"",
+          "content": "The client sends a segment with the SYN flag and `seq=1000`, its ISN. It is now in state SYN_SENT. The server is in LISTEN, waiting for exactly this.",
           "show": [
             "client",
             "router",
@@ -132,8 +75,8 @@
           }
         },
         {
-          "title": "SYN-ACK: the server answers with its own",
-          "content": "The server picks its own ISN, acknowledges the client's with `ack=1001` (\"I expect byte 1001 next\") and sets both flags. It keeps a **half-open** entry in its SYN queue, the state a SYN flood tries to exhaust.",
+          "title": "SYN-ACK: \"mine start at 5000, I got yours\"",
+          "content": "The server picks ISN 5000 and answers `seq=5000 ack=1001` with both SYN and ACK set. The SYN itself used up number 1000, so the first data byte will be 1001. The server keeps a **half-open** entry in its SYN queue.",
           "show": [
             "client",
             "router",
@@ -160,8 +103,8 @@
           }
         },
         {
-          "title": "ACK: both sides are synchronised",
-          "content": "The client sends `ack=5001` and may put its first data in the same segment. Both sides now know each other's sequence numbers, and the connection waits in the accept queue until the app calls `accept()`.",
+          "title": "ACK: connection established",
+          "content": "The client sends `ack=5001`. Both sides now know each other's numbers: ESTABLISHED. This cost one RTT before any data. (The client may already put data in this same segment.)",
           "show": [
             "client",
             "router",
@@ -185,8 +128,8 @@
           }
         },
         {
-          "title": "Slow start: probe the network",
-          "content": "The sender does not know how much the path can carry, so `cwnd` starts at about 10 segments and grows by one per ACK, doubling every round trip. What it may have in flight is `min(rwnd, cwnd)`.",
+          "title": "Five segments, one is lost",
+          "content": "The client sends `seq=1001`, `1101`, `1201`, `1301`, `1401`, 100 bytes each, without waiting for ACKs in between. The router's queue is full and drops `seq=1101`. The others arrive.",
           "show": [
             "client",
             "router",
@@ -196,35 +139,6 @@
             {
               "from": "client",
               "to": "router",
-              "flow": "forward"
-            },
-            {
-              "from": "router",
-              "to": "server",
-              "flow": "both"
-            }
-          ],
-          "tags": {
-            "client": "cwnd 10 → 20 → 40"
-          }
-        },
-        {
-          "title": "The router's queue overflows",
-          "content": "Doubling eventually sends more than the bottleneck link can carry. The router's queue fills and it drops one segment. The segments behind it still arrive, so the stream at the server now has a hole.",
-          "show": [
-            "client",
-            "router",
-            "server"
-          ],
-          "edges": [
-            {
-              "from": "client",
-              "to": "router",
-              "flow": "forward"
-            },
-            {
-              "from": "router",
-              "to": "server",
               "flow": "forward"
             }
           ],
@@ -232,12 +146,13 @@
             "router": "hot"
           },
           "tags": {
-            "router": "queue full: drop"
+            "client": "seq 1001 … 1401",
+            "router": "drops 1101"
           }
         },
         {
           "title": "Duplicate ACKs point at the hole",
-          "content": "With **cumulative ACKs** the server can only acknowledge the last contiguous byte, so every later segment produces the same ACK again. With SACK it also reports which ranges after the hole it already has.",
+          "content": "After `1001` the server answers `ack=1101`. Then `1201`, `1301` and `1401` arrive, but byte 1101 is still missing, and a cumulative ACK can only name the first missing byte. So it answers `ack=1101` three more times: three **duplicate ACKs**. It keeps the later bytes in its buffer.",
           "show": [
             "client",
             "router",
@@ -255,14 +170,17 @@
               "flow": "back"
             }
           ],
+          "state": {
+            "client": "hot"
+          },
           "tags": {
-            "server": "dup ACK ×3",
-            "client": "same ack again"
+            "server": "ack=1101 again",
+            "client": "3 duplicate ACKs"
           }
         },
         {
-          "title": "Fast retransmit, smaller window",
-          "content": "Three duplicate ACKs tell the sender the segment is lost without waiting for the retransmission timer. It re-sends only the missing segment and cuts `cwnd`: Reno halves it, CUBIC keeps 70%. A full timeout would drop it to 1.",
+          "title": "Fast retransmit fills the hole",
+          "content": "Three duplicate ACKs tell the client that `1101` is lost, without waiting for a timer. It resends only that segment. Now the server has bytes 1001–1500 in a row and answers `ack=1501`: one ACK confirms all of them. The client also slows down (congestion control, below).",
           "show": [
             "client",
             "router",
@@ -277,33 +195,6 @@
             {
               "from": "router",
               "to": "server",
-              "flow": "forward"
-            }
-          ],
-          "tags": {
-            "client": "cwnd ×0.7",
-            "server": "hole filled"
-          }
-        },
-        {
-          "title": "Flow control: the receiver is full",
-          "content": "Now the server app reads slowly and its socket buffer fills, so its ACKs advertise `rwnd=0`. The sender must stop, however healthy the network is, and sends tiny **window probes** until the window opens again.",
-          "show": [
-            "client",
-            "router",
-            "server"
-          ],
-          "edges": [
-            {
-              "from": "client",
-              "to": "router",
-              "dashed": true,
-              "flow": "forward"
-            },
-            {
-              "from": "router",
-              "to": "server",
-              "dashed": true,
               "flow": "forward"
             }
           ],
@@ -311,13 +202,13 @@
             "server": "hot"
           },
           "tags": {
-            "server": "rwnd=0",
-            "client": "1-byte probe"
+            "client": "resend seq=1101",
+            "server": "ack=1501"
           }
         },
         {
           "title": "Close each direction, then TIME_WAIT",
-          "content": "Each side sends its own FIN and ACKs the other's: four messages, because each direction closes independently. The client closed first, so it waits in **TIME_WAIT** (60 s on Linux) to absorb stray late segments.",
+          "content": "Client: `FIN seq=1501`; server: `ack=1502`. Server: `FIN seq=5001`; client: `ack=5002`. Four messages, because each direction closes on its own. The client closed first, so it waits in **TIME_WAIT** (60 s on Linux).",
           "show": [
             "client",
             "router",
@@ -344,57 +235,127 @@
     },
     {
       "type": "explanation",
-      "title": "UDP in Depth: When Simplicity Is a Feature",
-      "content": "UDP's design philosophy is that the network is fast enough and applications know their reliability requirements better than the kernel does. The **8-byte header** covers only four fields: source port, destination port, length, and checksum. The checksum is optional in IPv4 (though all major OSes enable it) and mandatory in IPv6.\n\nWithout a handshake, a UDP sender can start transmitting immediately — no handshake round trip before the first byte. Without sequence numbers, the kernel does not reorder packets or buffer out-of-order arrivals. Without ACKs, the sender never waits for confirmation. Without congestion control, UDP will send at whatever rate the application provides, regardless of network conditions. This last point is a double-edged sword: UDP-based applications that do not implement their own congestion control can be antisocial on shared networks, monopolising bandwidth and causing loss for TCP flows.\n\n**What UDP gives you:**\n\n- **Datagrams are message-oriented**, not stream-oriented. Each `sendto()` call produces exactly one datagram; each `recvfrom()` call returns exactly one datagram. There is no need to frame messages — the message boundary is preserved by the protocol itself (unlike TCP, where you must implement your own length-prefixed or delimiter-based framing).\n- **Broadcast and multicast**: TCP is strictly point-to-point (one sender, one receiver). UDP supports sending to a broadcast address (all hosts on a subnet) or a multicast group (subscribed hosts). This is essential for discovery protocols (mDNS, SSDP, DHCP), media distribution (IPTV), and some game lobby systems.\n- **No head-of-line blocking**: if one datagram is lost, later datagrams are not blocked waiting for it. Each is independent. This matters deeply for real-time applications.\n\n**What you must implement yourself when using UDP:**\n\nApplications that need some reliability on top of UDP must build their own, but only as much as they actually need. DNS simply retransmits the query after a timeout. DHCP does the same. A video codec might request retransmission of keyframes but skip retransmission of inter-frames. A game might implement forward error correction (FEC) — sending redundant data so that a single packet loss can be reconstructed without waiting for a retransmit. QUIC implements full reliability, ordering, and TLS, but does so without TCP's head-of-line blocking."
+      "title": "The whole connection in one table",
+      "content": "| # | Direction | Segment | What it says |\n|---|---|---|---|\n| 1 | C → S | SYN `seq=1000` | my bytes are numbered from 1000 |\n| 2 | S → C | SYN-ACK `seq=5000 ack=1001` | mine from 5000; send me 1001 next |\n| 3 | C → S | ACK `ack=5001` | established |\n| 4 | C → S | data `seq=1001`, 100 B | bytes 1001–1100 |\n| 5 | S → C | `ack=1101` | got up to 1100 |\n| 6 | C → S | data `seq=1101` | **lost** |\n| 7–9 | C → S | data `seq=1201`, `1301`, `1401` | bytes 1201–1500 |\n| 7–9 | S → C | `ack=1101` × 3 | still missing 1101 (duplicates) |\n| 10 | C → S | data `seq=1101` again | fast retransmit |\n| 11 | S → C | `ack=1501` | got everything up to 1500 |\n| 12–15 | both | FIN, ACK, FIN, ACK | each direction closed; client in TIME_WAIT |\n\nThree things to take from this:\n\n**1. TCP numbers bytes, not packets.** `seq` jumps by 100 because each segment carries 100 bytes. SYN and FIN each use up one number, which is why the data starts at 1001 and the client's FIN is acknowledged with 1502.\n\n**2. Loss is detected from the ACKs.** The receiver never says \"1101 is missing\"; it just keeps asking for 1101. The sender infers the loss.\n\n**3. The application never saw any of this.** The server program read 500 bytes in order. The lost segment only cost time."
+    },
+    {
+      "type": "diagram",
+      "caption": "The example connection. The crossed arrow is the lost segment; the three duplicate ACKs trigger the resend, and one cumulative ACK (1501) then covers all 500 bytes.",
+      "mermaid": "sequenceDiagram\n    participant C as Client\n    participant S as Server\n    Note over C,S: Three-way handshake\n    C->>S: SYN seq=1000\n    S->>C: SYN-ACK seq=5000 ack=1001\n    C->>S: ACK ack=5001\n    Note over C,S: Data, 5 segments of 100 bytes\n    C->>S: seq=1001\n    S->>C: ACK 1101\n    C--xS: seq=1101 lost\n    C->>S: seq=1201, 1301, 1401\n    S->>C: ACK 1101, 1101, 1101 (duplicates)\n    C->>S: seq=1101 fast retransmit\n    S->>C: ACK 1501\n    Note over C,S: Four-way close\n    C->>S: FIN seq=1501\n    S->>C: ACK ack=1502\n    S->>C: FIN seq=5001\n    C->>S: ACK ack=5002"
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Example",
-      "code": "// Node.js UDP client and server using the 'dgram' module\n// Demonstrates: fire-and-forget, message boundaries, no connection\n\nconst dgram = require('dgram');\n\n// ── UDP Server ────────────────────────────────────────────────\nconst server = dgram.createSocket('udp4');\n\nserver.on('message', (msg, rinfo) => {\n  // Each call to this handler is ONE complete datagram — message\n  // boundaries are preserved. No framing needed.\n  console.log(`UDP server received \"${msg}\" from ${rinfo.address}:${rinfo.port}`);\n\n  // Send a reply — also fire-and-forget. No guarantee client receives it.\n  const reply = Buffer.from(`Pong: ${msg}`);\n  server.send(reply, rinfo.port, rinfo.address, (err) => {\n    if (err) console.error('Send error:', err);\n    // 'err' means the OS could not enqueue the send, NOT that it was\n    // dropped — UDP has no delivery confirmation\n  });\n});\n\nserver.on('listening', () => {\n  const addr = server.address();\n  console.log(`UDP server listening on ${addr.address}:${addr.port}`);\n});\n\nserver.on('error', (err) => {\n  console.error('Server error:', err);\n  server.close();\n});\n\nserver.bind(41234);\n\n// ── UDP Client ────────────────────────────────────────────────\n// No connect() needed — UDP is connectionless.\n// We create a socket, send directly, and listen for a response.\nconst client = dgram.createSocket('udp4');\n\nclient.on('message', (msg) => {\n  console.log(`UDP client received: \"${msg}\"`);\n  // No teardown — just stop listening\n  client.close();\n  server.close();\n});\n\n// Send after a brief delay to let server bind\nsetTimeout(() => {\n  const message = Buffer.from('Ping');\n  // There is NO handshake here. Datagram goes directly.\n  client.send(message, 41234, '127.0.0.1', (err) => {\n    if (err) console.error('Client send error:', err);\n    // If server is down, this succeeds (OS enqueued it) but no reply comes\n  });\n}, 50);\n\n// Expected output:\n// UDP server listening on 0.0.0.0:41234\n// UDP server received \"Ping\" from 127.0.0.1:XXXXX\n// UDP client received: \"Pong: Ping\"\n\n// If server was not running, client.send() would still succeed —\n// UDP has no way to know the destination is unreachable until\n// the OS returns an ICMP Port Unreachable, which may be suppressed.",
-      "explanation": "Unlike TCP's `net.createConnection`, there is no handshake, no `connect()` required, and no streaming — each `send()` produces exactly one datagram and each `message` event delivers exactly one. The callback to `send()` confirms OS enqueueing only, not delivery. Notice there is no teardown: UDP sockets are simply closed when finished. The comment about ICMP Port Unreachable illustrates UDP's best-effort nature."
+      "label": "The example as a small simulation",
+      "code": "// The chapter's example: handshake, 5 segments of 100 bytes, segment 2 is lost,\n// three duplicate ACKs trigger fast retransmit, then the close.\nconst log = (dir, msg) => console.log(`${dir}  ${msg}`);\nconst SEG = 100;\n\n// Handshake: ISNs 1000 (client) and 5000 (server)\nlog('C->S', 'SYN seq=1000');\nlog('S->C', 'SYN-ACK seq=5000 ack=1001');\nlog('C->S', 'ACK ack=5001');\n\n// Receiver keeps the bytes it has and always ACKs the next byte it still needs\nconst received = new Set();\nlet nextExpected = 1001;\nfunction receive(seq) {\n  received.add(seq);\n  while (received.has(nextExpected)) nextExpected += SEG; // slide past contiguous data\n  return nextExpected;\n}\n\n// Sender sends 5 segments; the network drops the one starting at 1101\nlet lastAck = null, dupAcks = 0;\nconst segments = [1001, 1101, 1201, 1301, 1401];\nfor (const seq of segments) {\n  if (seq === 1101) { log('C->S', `data seq=${seq} len=${SEG}   (dropped by the router)`); continue; }\n  log('C->S', `data seq=${seq} len=${SEG}`);\n  const ack = receive(seq);\n  dupAcks = ack === lastAck ? dupAcks + 1 : 0;\n  lastAck = ack;\n  log('S->C', `ACK ack=${ack}${dupAcks ? `   (duplicate #${dupAcks})` : ''}`);\n  if (dupAcks === 3) {\n    log('C->S', `data seq=${ack} len=${SEG}   (fast retransmit, no timer wait)`);\n    log('S->C', `ACK ack=${receive(ack)}   (cumulative: everything up to byte 1500)`);\n  }\n}\n\n// Four-way close: each direction separately\nlog('C->S', 'FIN seq=1501');\nlog('S->C', 'ACK ack=1502');\nlog('S->C', 'FIN seq=5001');\nlog('C->S', 'ACK ack=5002   (client enters TIME_WAIT)');",
+      "explanation": "This is a model, not real TCP: it replays the example's numbers so you can change them (drop a different segment, use 200-byte segments) and watch the ACKs. Output:\n\n```text\nC->S  SYN seq=1000\nS->C  SYN-ACK seq=5000 ack=1001\nC->S  ACK ack=5001\nC->S  data seq=1001 len=100\nS->C  ACK ack=1101\nC->S  data seq=1101 len=100   (dropped by the router)\nC->S  data seq=1201 len=100\nS->C  ACK ack=1101   (duplicate #1)\nC->S  data seq=1301 len=100\nS->C  ACK ack=1101   (duplicate #2)\nC->S  data seq=1401 len=100\nS->C  ACK ack=1101   (duplicate #3)\nC->S  data seq=1101 len=100   (fast retransmit, no timer wait)\nS->C  ACK ack=1501   (cumulative: everything up to byte 1500)\nC->S  FIN seq=1501\nS->C  ACK ack=1502\nS->C  FIN seq=5001\nC->S  ACK ack=5002   (client enters TIME_WAIT)\n```\n\n`receive()` is the cumulative-ACK rule: it slides `nextExpected` past every byte it has in a row and stops at the first hole."
     },
     {
       "type": "explanation",
-      "title": "Port Numbers and Socket Pairs",
-      "content": "Both TCP and UDP use **port numbers** to multiplex multiple communication channels over the same IP address. A port is a 16-bit integer (0-65535). The combination of (protocol, local IP, local port, remote IP, remote port) forms a **5-tuple** that uniquely identifies a connection or flow in the kernel's socket table.\n\n**Port ranges by convention:**\n- **Well-known ports (0-1023)**: assigned by IANA, require root/admin privileges to bind (on Linux, root or the `CAP_NET_BIND_SERVICE` capability). HTTP=80, HTTPS=443, SSH=22, DNS=53, SMTP=25, FTP=21.\n- **Registered ports (1024-49151)**: IANA-registered for specific applications, no special privilege required on most systems. PostgreSQL=5432, MySQL=3306, Redis=6379, MongoDB=27017, Kubernetes API=6443.\n- **Ephemeral ports (49152-65535)**: dynamically assigned by the OS to client sockets. The exact range varies: Linux defaults to 32768-60999 (configurable via `/proc/sys/net/ipv4/ip_local_port_range`); macOS uses 49152-65535.\n\n**How a server handles many clients on one port**: the server socket listens on, say, port 443. Each incoming TCP connection creates a *new socket* distinguished by the client's IP and ephemeral port. The listening socket never changes; the kernel dispatches each connection to a distinct connected socket. For UDP, the server reads from one socket and uses `recvfrom` to get the sender's address for each datagram.\n\n**NAT and port rewriting**: behind NAT, the gateway rewrites your private `IP:port` to its public IP and a different port, so the remote server only sees the public address (mechanism: [IP Addressing & Routing](/phase/phase6/ip-routing)). For UDP this has a catch: with no connection state, NAT mappings time out quickly (often 30-60 seconds), so long-lived UDP applications like VoIP must send keep-alive datagrams regularly."
+      "title": "What is in a TCP header, and a UDP header",
+      "content": "The **TCP header** is at least **20 bytes**:\n\n- **Source and destination port** (2 bytes each).\n- **Sequence number** (4 bytes): the first byte's number, as in the example. Wireshark shows *relative* numbers starting at 0 to hide the random ISN.\n- **Acknowledgement number** (4 bytes): the next byte expected.\n- **Data offset** (4 bits): header length in 32-bit words (5 = 20 bytes, up to 15 = 60 bytes with options).\n- **Flags**: SYN, ACK, FIN, RST, PSH, URG, plus the newer ECE and CWR.\n- **Window** (2 bytes): how many more bytes the receiver can take right now (flow control, below). The **window scale** option multiplies it so windows can reach about 1 GB.\n- **Checksum** (2 bytes): detects corruption; it covers header, data and a \"pseudo-header\" with the IP addresses.\n- **Options**: **MSS**, **SACK** (Selective Acknowledgement), **timestamps**, window scale.\n\nThe **UDP header** is exactly **8 bytes**: source port, destination port, length, checksum. No sequence numbers, no ACKs, no flags, no window."
     },
     {
       "type": "diagram",
-      "mermaid": "flowchart LR\n    subgraph Client\n        C1[\"App A\\nport 54321\"]\n        C2[\"App B\\nport 54322\"]\n    end\n    subgraph Server\n        S1[\"Listen\\nport 443\"]\n        S2[\"Connection 1\\nsocket fd=5\"]\n        S3[\"Connection 2\\nsocket fd=6\"]\n    end\n    C1 -->|\"TCP\"| S2\n    C2 -->|\"TCP\"| S3\n    S1 -->|\"accept()\"| S2\n    S1 -->|\"accept()\"| S3",
-      "caption": "One listening socket on port 443 spawns a new connected socket per client via accept(). The kernel dispatches by 5-tuple."
+      "caption": "Even at its minimum, the TCP header is 2.5 times the UDP header. Every extra field serves reliability, ordering or flow control.",
+      "mermaid": "flowchart LR\n    subgraph TCP_H [\"TCP header, 20+ bytes\"]\n        T1[\"Source port\\n2 bytes\"]\n        T2[\"Dest port\\n2 bytes\"]\n        T3[\"Sequence number\\n4 bytes\"]\n        T4[\"ACK number\\n4 bytes\"]\n        T5[\"Offset, flags, window\\n4 bytes\"]\n        T6[\"Checksum, urgent\\n4 bytes\"]\n    end\n    subgraph UDP_H [\"UDP header, 8 bytes\"]\n        U1[\"Source port\\n2 bytes\"]\n        U2[\"Dest port\\n2 bytes\"]\n        U3[\"Length\\n2 bytes\"]\n        U4[\"Checksum\\n2 bytes\"]\n    end"
     },
     {
       "type": "explanation",
-      "title": "QUIC and HTTP/3: Learning from Both Protocols",
-      "content": "HTTP/2 multiplexes many requests over one TCP connection, so it inherits **TCP head-of-line blocking**: one lost segment stalls *every* stream until it is retransmitted (HTTP versions compared: [HTTP, HTTPS & DNS](/phase/phase6/http-dns)).\n\n**QUIC** (originally Google's QUIC, now IETF-standardised as RFC 9000) was designed from the ground up to avoid this. It runs over UDP and implements its own stream-level reliability:\n\n- **Stream-level ordering, not connection-level**: a lost packet only stalls the stream it belongs to. Other streams continue unaffected.\n- **Connection ID instead of 5-tuple**: a QUIC connection is identified by opaque connection IDs (each endpoint chooses the IDs its peer should put in packets, and can rotate them), not by (IP, port) pairs. This means a connection survives network changes — switching from Wi-Fi to LTE does not break the connection, a huge benefit for mobile devices.\n- **0-RTT and 1-RTT handshakes**: QUIC integrates TLS 1.3 into its handshake. A new connection needs 1 RTT before the first request, versus 2 RTT for TCP + TLS 1.3 and 3 RTT for TCP + TLS 1.2. A resumed connection can send application data in its very first packet (0-RTT) using a session ticket — but 0-RTT data can be replayed by an attacker, so servers should accept it only for idempotent requests.\n- **Congestion control per connection**: QUIC implements its own congestion control (pluggable — CUBIC and BBR are both common), and because it runs in user space, it is easier to update than kernel-space TCP.\n- **Encrypted transport header**: packet numbers and most header fields are encrypted, so middleboxes cannot inspect or \"optimise\" the protocol. TCP extensions often get stuck behind old middleboxes that drop unfamiliar options (\"ossification\"); QUIC keeps the freedom to evolve.\n\nHTTP/3 is simply HTTP semantics over QUIC; by 2025–26 it is on by default in the major browsers and CDNs and carries very roughly a fifth to a third of web requests depending on the measurement. Because browsers fall back to HTTP/2 over TCP when UDP port 443 is blocked, enabling QUIC never makes a site less reachable."
+      "title": "A closer look at the handshake",
+      "content": "**Why ISNs are random.** Starting each connection at a random number keeps stray segments from an old connection on the same ports from being taken as part of a new one. It is also a security measure: predictable ISNs allowed attackers to inject data into connections (session hijacking) in the 1990s, so modern kernels generate them with a cryptographic function.\n\n**Why three messages.** Each side must send its ISN and hear that it arrived: that is SYN, ACK, SYN, ACK. The server merges its ACK and its SYN into one segment, so three messages. With only two, the server could not know whether the client got its SYN-ACK, or whether the SYN was an old duplicate.\n\n**What one RTT costs.** Under 1 ms inside a data centre or LAN, about 10–30 ms within a region, 100–200 ms between continents, 500 ms or more over a geostationary satellite.\n\n**SYN flood.** Between steps 2 and 3 the server stores a half-open entry. An attacker sends millions of SYNs from fake (spoofed) source addresses; the final ACKs never come and the **SYN queue** fills, so real clients are refused. The fix is **SYN cookies**: the server stores nothing and instead encodes the connection details into its ISN with a cryptographic hash; when the ACK arrives it recomputes them from the ack number. Linux turns this on automatically when the queue overflows (`net.ipv4.tcp_syncookies=1`).\n\n**The accept queue.** Finished handshakes wait in a second kernel queue until the program calls `accept()`. Its size comes from the `listen()` backlog, capped by `net.core.somaxconn`. If the program accepts too slowly, the queue overflows and new connections time out under load."
+    },
+    {
+      "type": "diagram",
+      "caption": "TCP's state machine, simplified (simultaneous open/close and the CLOSING state are left out). The side that closes first goes FIN_WAIT_1 → FIN_WAIT_2 → TIME_WAIT; the other side goes CLOSE_WAIT → LAST_ACK. These are the names `ss -tan` and `netstat` print.",
+      "mermaid": "stateDiagram-v2\n  [*] --> CLOSED\n  CLOSED --> LISTEN : server calls listen\n  CLOSED --> SYN_SENT : client connect sends SYN\n  LISTEN --> SYN_RECEIVED : SYN in, SYN-ACK out\n  SYN_SENT --> ESTABLISHED : SYN-ACK in, ACK out\n  SYN_RECEIVED --> ESTABLISHED : ACK in\n  ESTABLISHED --> FIN_WAIT_1 : close sends FIN\n  ESTABLISHED --> CLOSE_WAIT : FIN in, ACK out\n  FIN_WAIT_1 --> FIN_WAIT_2 : ACK in\n  FIN_WAIT_2 --> TIME_WAIT : FIN in, ACK out\n  CLOSE_WAIT --> LAST_ACK : close sends FIN\n  LAST_ACK --> CLOSED : ACK in\n  TIME_WAIT --> CLOSED : 2 x MSL timer expires"
     },
     {
       "type": "explanation",
-      "title": "Choosing TCP vs UDP: A Decision Framework",
-      "content": "The choice between TCP and UDP is rarely arbitrary. Here is a structured way to think about it:\n\n**Use TCP when:**\n- Data integrity is non-negotiable and a missing or corrupted byte would break the application (databases, file transfer, SSH, email, financial transactions, API calls).\n- The protocol is request-response and the latency of a handshake is acceptable (virtually all web APIs).\n- You need connection multiplexing and backpressure without implementing them yourself.\n- You are communicating with unknown infrastructure where UDP may be blocked by firewalls (some locked-down enterprise networks block UDP other than DNS).\n\n**Use UDP when:**\n- **Latency beats correctness**: a real-time game, voice call, or live video stream where a 200 ms retransmission delay would be worse than a skipped frame or a brief audio glitch.\n- **You will implement your own reliability**: QUIC does this. Some game engines implement their own reliable-UDP layer with custom ACK bitmasks and FEC.\n- **You need broadcast or multicast**: service discovery (mDNS, SSDP), DHCP, IPTV, routing protocols (RIP, OSPF Hello packets).\n- **The query fits in one datagram and retrying is trivial**: DNS, NTP, SNMP, TFTP.\n- **You are building on top of QUIC**: if your stack uses HTTP/3, you are already using UDP underneath without thinking about it.\n\n**Common real-world protocol choices:**\n| Protocol | Transport | Why |\n|---|---|---|\n| HTTP/1.1, HTTP/2 | TCP | Data integrity; browser ecosystem |\n| HTTP/3 | UDP (via QUIC) | Eliminate head-of-line blocking |\n| DNS | UDP (primary); TCP for zone transfers and truncated (TC-bit) answers | Single query/reply fits one datagram |\n| SSH | TCP | Command streams must be reliable and ordered |\n| VoIP / WebRTC | UDP | Real-time; latency critical; can tolerate packet loss |\n| Online gaming | UDP (often custom reliability layer) | Position updates; old data is worthless |\n| NTP | UDP | Single timestamp exchange |\n| DHCP | UDP + broadcast | No IP yet to establish TCP |\n| gRPC | TCP (HTTP/2) | HTTP/3 support exists only in a few implementations |"
+      "title": "Reliability: timers, duplicate ACKs and SACK",
+      "content": "The diagram above is a **state machine**: a fixed list of states a connection can be in, and the events that move it from one to another. In the example the client went CLOSED → SYN_SENT → ESTABLISHED → FIN_WAIT_1 → FIN_WAIT_2 → TIME_WAIT.\n\nTCP detects loss in two ways:\n\n**1. Retransmission timer.** If no ACK arrives within the **RTO** (retransmission timeout), the sender assumes the segment is lost and sends it again. The RTO is the smoothed RTT plus four times its variation (RFC 6298; Linux uses a 200 ms minimum), and it doubles after each failed try, up to 120 s on Linux. Timeouts are slow, and TCP treats them as a strong sign of trouble.\n\n**2. Duplicate ACKs (fast retransmit).** What you saw in the example: three duplicate ACKs mean \"a later segment arrived, an earlier one did not\", so the sender resends at once. This handles the common case of a single lost packet in a busy flow.\n\n**SACK** (Selective Acknowledgement) is an option agreed during the handshake. Instead of only \"send me 1101\", the receiver can also say \"and I already have 1201–1500\". The sender then resends only the holes. Nearly all modern systems support it."
     },
     {
-      "type": "callout",
-      "variant": "info",
-      "content": "**Why UDP exists at all:** TCP and IP began as a single protocol (Cerf and Kahn, 1974). They were split in 1978 because real-time packet speech (early VoIP) needed a transport that did *not* retransmit — hence the separation between routing (IP) and transport (TCP or UDP)."
+      "type": "explanation",
+      "title": "Flow control: do not overwhelm the receiver",
+      "content": "Reliability is not enough if the sender is faster than the receiving program reads. **Flow control** lets the receiver set the pace. Every ACK carries a **receive window** (`rwnd`): how many bytes still fit in the receiver's kernel buffer. The sender may have at most `rwnd` bytes sent but not yet acknowledged (\"in flight\"). In the example, the five segments (500 bytes) were sent back to back because the window was larger than 500.\n\nWhen the program reads (`recv()`), space frees up and later ACKs advertise a bigger window. If `rwnd` hits **0**, the sender must stop. It then sends tiny **window probes** every few seconds until the window opens; without them both sides could wait for each other forever.\n\n**Small-packet problems.** If a program reads one byte at a time, the receiver could advertise 1-byte windows and the sender would send 1-byte segments with 40 bytes of headers: **silly window syndrome**. Two fixes: **Nagle's algorithm** on the sender holds back small writes while earlier data is unacknowledged and sends them together; **Clark's solution** on the receiver waits until a useful amount of space is free before advertising it.\n\nNagle clashes with **delayed ACKs**: receivers wait up to about 40 ms (Linux) or 200 ms (Windows) before ACKing, hoping to attach the ACK to a reply. A client that does write, write, read can then stall for that delay on every request. Latency-sensitive programs (SSH, database drivers, RPC frameworks) set `TCP_NODELAY` to turn Nagle off (`socket.setNoDelay(true)` in Node.js)."
+    },
+    {
+      "type": "explanation",
+      "title": "Congestion control: do not overwhelm the network",
+      "content": "Flow control protects the receiver. **Congestion control** protects the routers in between. Without it, every connection would send as fast as it could, routers would drop packets, senders would resend, and more would be dropped: **congestion collapse**. That happened on the early internet in 1986, cutting throughput by about 1,000×. Van Jacobson's 1988 algorithms fixed it.\n\nThe sender keeps a **congestion window** (`cwnd`), its own guess of what the path can carry. What it may have in flight is `min(rwnd, cwnd)`.\n\n- **Slow start**: `cwnd` starts small (the initial window, about 10 segments on modern systems) and grows by one segment per ACK, which doubles it every RTT.\n- **Congestion avoidance**: once `cwnd` reaches the **slow-start threshold** (`ssthresh`), it grows by just one segment per RTT.\n- **On a timeout**: `ssthresh` becomes half of `cwnd`, `cwnd` drops to 1 segment, and slow start begins again.\n- **On three duplicate ACKs** (the example): a milder reaction. Classic **Reno** halves `cwnd`; **CUBIC**, the default on Linux, Windows and macOS, cuts it to 70%. It does not go back to 1.\n\nSo in the example, after the fast retransmit the client's `cwnd` was reduced but not reset."
+    },
+    {
+      "type": "explanation",
+      "title": "Closing: four messages, TIME_WAIT and CLOSE_WAIT",
+      "content": "Each direction of a TCP connection closes separately, which is why the example needed four messages. This allows a **half-close**: one side stops *sending* but keeps *receiving*. Classic use: a client sends its whole request, calls `shutdown(SHUT_WR)` to send FIN (\"no more from me\"), and keeps reading the response until the server closes too.\n\nThe side that closes first enters **TIME_WAIT** for 2 × **MSL** (Maximum Segment Lifetime, the longest a stray segment may live in the network). RFC 793 suggested an MSL of 2 minutes; Linux fixes TIME_WAIT at **60 seconds**, Windows defaults to 120. It has two jobs:\n\n- If the last ACK was lost, the other side resends its FIN, and the closer can still answer.\n- Late duplicates of this connection die out instead of being taken for data in a new connection with the same four-tuple.\n\n**TIME_WAIT at scale.** These sockets no longer hold a file descriptor, but each keeps its four-tuple busy. Two symptoms: a **client** or proxy opening many short connections to one destination runs out of ephemeral ports and `connect()` fails with `EADDRNOTAVAIL` (fix: connection pooling or keep-alive, or a wider `ip_local_port_range`); a **server** restarted while old connections linger fails `bind()` with `EADDRINUSE` unless it sets `SO_REUSEADDR` (production servers do). `tcp_tw_reuse` lets Linux reuse TIME_WAIT sockets for new *outgoing* connections when timestamps prove it safe.\n\n**CLOSE_WAIT piling up** is the mirror image and almost always a bug in *your* code: the peer closed, the kernel ACKed, and the socket waits for your program to call `close()`. Thousands of them (`ss -tan state close-wait`) mean a code path forgets to close connections: a leaky pool or a missing `finally`."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Real TCP in Node.js",
+      "code": "// A real TCP server and client with Node's 'net' module.\n// The kernel does the handshake, sequence numbers, ACKs and retransmission for us.\nconst net = require('net');\n\nconst server = net.createServer((socket) => {\n  // Runs only AFTER the three-way handshake has completed\n  console.log(`server: connection from ${socket.remoteAddress}:${socket.remotePort}`);\n  socket.on('data', (chunk) => socket.write(`Echo: ${chunk.toString().trim().toUpperCase()}`));\n  socket.on('end', () => {            // the client sent FIN: its direction is closed\n    console.log('server: client sent FIN (half-closed), closing my side too');\n    socket.end();                     // send our own FIN\n  });\n  socket.on('close', () => { console.log('server: connection fully closed'); server.close(); });\n  socket.on('error', (err) => console.error(`server: ${err.code}`)); // e.g. ECONNRESET = peer sent RST\n});\n\nserver.listen(9000, '127.0.0.1', () => {\n  const client = net.createConnection({ port: 9000, host: '127.0.0.1' }, () => {\n    console.log(`client: connected from ephemeral port ${client.localPort}`);\n    client.write('hello tcp');\n  });\n  client.on('data', (chunk) => {\n    console.log(`client: got \"${chunk}\"`);\n    client.end();                     // send FIN; this side will sit in TIME_WAIT\n  });\n  client.on('error', (err) => console.error(`client: ${err.code}`));\n});",
+      "explanation": "Now the real thing: the kernel does everything from the walkthrough. A run printed:\n\n```text\nclient: connected from ephemeral port 50459\nserver: connection from 127.0.0.1:50459\nclient: got \"Echo: HELLO TCP\"\nserver: client sent FIN (half-closed), closing my side too\nserver: connection fully closed\n```\n\nThe connection callbacks run only after the handshake; your code never sees SYN or SYN-ACK. `write()` copies bytes into the kernel's send buffer; splitting into segments, numbering, ACKs and resends happen invisibly. `client.end()` sends FIN; the server's `'end'` event is the half-close, and its `socket.end()` sends the second FIN. The client's port then sits in TIME_WAIT for about 60 s. Your port number will differ."
+    },
+    {
+      "type": "explanation",
+      "title": "UDP: when simplicity is the feature",
+      "content": "UDP's idea: the application knows better than the kernel how much reliability it needs. The 8-byte header has a checksum that is optional in IPv4 (every major OS fills it in) and mandatory in IPv6.\n\nWith no handshake, the first packet already carries data. With no sequence numbers, the kernel never reorders or holds anything back. With no ACKs, the sender never waits. With no congestion control, UDP sends as fast as the program asks, so a UDP app that does not limit itself can crowd out TCP flows on a shared link.\n\n**What UDP gives you**\n- **Message boundaries**: one `send()` = one datagram, and one receive returns exactly one datagram. With TCP's byte stream you must mark message boundaries yourself (a length prefix or a delimiter).\n- **Broadcast and multicast**: TCP is strictly one-to-one. UDP can send to every host on a subnet or to a group: discovery protocols (mDNS, SSDP, DHCP), IPTV.\n- **No head-of-line blocking**: **head-of-line blocking** means one lost packet holds up everything behind it, as the missing `seq=1101` held up bytes 1201–1500 in the example. In UDP each datagram is independent, so later ones are delivered at once.\n\n**What you build yourself**, only as much as you need: DNS and DHCP just resend the query after a timeout. A video app may resend key frames but skip the rest. A game may use **FEC** (forward error correction: send extra redundant data so a lost packet can be rebuilt without a resend). QUIC builds full reliability and encryption on top of UDP."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "UDP in Node.js",
+      "code": "// UDP with Node's 'dgram' module: no connection, one send() = one datagram.\nconst dgram = require('dgram');\n\nconst server = dgram.createSocket('udp4');\nserver.on('message', (msg, rinfo) => {\n  // One call = one whole datagram: message boundaries are kept\n  console.log(`server: got \"${msg}\" from ${rinfo.address}:${rinfo.port}`);\n  server.send(`Pong: ${msg}`, rinfo.port, rinfo.address); // also fire-and-forget\n});\n\nserver.bind(41234, '127.0.0.1', () => {\n  const client = dgram.createSocket('udp4');\n  client.on('message', (msg) => {\n    console.log(`client: got \"${msg}\"`);\n    client.close();                   // nothing to tear down: just close the socket\n    server.close();\n  });\n  // No handshake: the first packet already carries data.\n  // The callback means \"the OS queued it\", NOT \"it arrived\".\n  client.send('Ping', 41234, '127.0.0.1', (err) => { if (err) console.error(err); });\n});",
+      "explanation": "A run printed:\n\n```text\nserver: got \"Ping\" from 127.0.0.1:65062\nclient: got \"Pong: Ping\"\n```\n\nCompare with the TCP version: no connection callback, no `end()`, no FIN. `send()`'s callback only means the OS queued the datagram. If no server were listening, `send()` would still succeed and no reply would come; at most the OS may get an ICMP \"port unreachable\" back, which is often not reported."
+    },
+    {
+      "type": "explanation",
+      "title": "Ports and sockets",
+      "content": "Both TCP and UDP use 16-bit **ports** (0–65535). The kernel identifies each connection or flow by the **five-tuple** (protocol, local IP, local port, remote IP, remote port).\n\n- **Well-known ports (0–1023)**: need root or admin rights to listen on (on Linux, root or the `CAP_NET_BIND_SERVICE` capability). HTTP 80, HTTPS 443, SSH 22, DNS 53, SMTP 25, FTP 21.\n- **Registered ports (1024–49151)**: no special rights. PostgreSQL 5432, MySQL 3306, Redis 6379, MongoDB 27017, Kubernetes API 6443.\n- **Ephemeral ports**: picked by the OS for clients. IANA suggests 49152–65535 (Windows, macOS); Linux uses 32768–60999 by default (`/proc/sys/net/ipv4/ip_local_port_range`).\n\nA TCP server listens on one socket; each `accept()` returns a new connected socket for one client. A UDP server reads every datagram from one socket and learns each sender's address per datagram. Behind NAT ([IP Addressing & Routing](/phase/phase6/ip-routing)), UDP mappings expire quickly (often 30–60 s) because there is no connection to watch, so long-lived UDP apps such as VoIP send keep-alive datagrams."
+    },
+    {
+      "type": "diagram",
+      "caption": "One listening socket on port 443 hands out a new connected socket per client through accept(). The kernel routes each segment to the right socket by its five-tuple.",
+      "mermaid": "flowchart LR\n    subgraph Client\n        C1[\"App A\\nport 54321\"]\n        C2[\"App B\\nport 54322\"]\n    end\n    subgraph Server\n        S1[\"Listening socket\\nport 443\"]\n        S2[\"Connection 1\\nsocket fd=5\"]\n        S3[\"Connection 2\\nsocket fd=6\"]\n    end\n    C1 -->|\"TCP\"| S2\n    C2 -->|\"TCP\"| S3\n    S1 -->|\"accept()\"| S2\n    S1 -->|\"accept()\"| S3"
+    },
+    {
+      "type": "explanation",
+      "title": "QUIC and HTTP/3: the best of both",
+      "content": "**HTTP/2** sends many requests over one TCP connection. So it inherits TCP's head-of-line blocking: one lost segment stalls *every* request until it is resent, exactly like bytes 1201–1500 waiting for 1101. (HTTP versions: [HTTP, HTTPS & DNS](/phase/phase6/http-dns).)\n\n**QUIC** (RFC 9000, first built at Google) runs over UDP and does its own reliability, per stream:\n\n- **Per-stream ordering**: a lost packet stalls only the stream it belongs to.\n- **Connection IDs instead of the four-tuple**: a connection is named by IDs each side chooses (and can rotate), so it survives a change of address, for example walking from Wi-Fi to mobile data.\n- **Fewer round trips**: QUIC builds in **TLS 1.3**, the encryption layer that HTTPS normally runs on top of TCP (covered in the next chapter). A new connection needs 1 RTT before the first request, versus 2 for TCP + TLS 1.3 and 3 for TCP + TLS 1.2. A returning client can even send data in its first packet (**0-RTT**) using a **session ticket** saved from the last visit. But an attacker can replay 0-RTT data, so servers accept it only for **idempotent** requests (ones that do no extra harm if repeated, like a GET).\n- **Congestion control in user space**: CUBIC and BBR are both common, and it is easier to update than kernel TCP.\n- **Encrypted headers**: middleboxes cannot read or \"optimise\" packet numbers. New TCP options often break on old middleboxes that drop unfamiliar fields (called **ossification**); QUIC avoids that.\n\n**HTTP/3** is HTTP over QUIC. As of 2025 it is on by default in major browsers and CDNs and carries very roughly a fifth to a third of web requests, depending on who measures. Browsers fall back to HTTP/2 over TCP when UDP port 443 is blocked, so enabling it never makes a site less reachable."
+    },
+    {
+      "type": "explanation",
+      "title": "Choosing TCP or UDP",
+      "content": "**Use TCP when** every byte must arrive (databases, file transfer, SSH, email, payments, APIs); a request-response protocol can afford one handshake (almost all web APIs); you want ordering and backpressure without writing them; or you talk to unknown networks that may block UDP.\n\n**Use UDP when** late data is worthless (games, voice, live video); you will build your own reliability (QUIC, game engines with custom ACKs and FEC); you need broadcast or multicast (mDNS, SSDP, DHCP, IPTV); or a query fits in one datagram and retrying is trivial (DNS, NTP, SNMP, TFTP).\n\n| Protocol | Transport | Why |\n|---|---|---|\n| HTTP/1.1, HTTP/2 | TCP | every byte matters |\n| HTTP/3 | UDP (QUIC) | no head-of-line blocking across streams |\n| DNS | UDP; TCP for zone transfers and truncated answers | a query and reply fit in one datagram |\n| SSH | TCP | commands must arrive complete and in order |\n| VoIP / WebRTC | UDP | real time; can lose a little |\n| Online games | UDP, often with a custom reliability layer | old positions are worthless |\n| NTP | UDP | one timestamp exchange |\n| DHCP | UDP + broadcast | no IP address yet to open TCP |\n| gRPC | TCP (HTTP/2) | HTTP/3 support is still limited |"
     },
     {
       "type": "callout",
       "variant": "tip",
-      "content": "**Common misconceptions and interview traps:**\n\n- **'UDP has no checksum'** — false. UDP has a 16-bit checksum (optional in IPv4, mandatory in IPv6). It uses the same one's-complement algorithm as TCP's, over a pseudo-header, the header and the data.\n- **'UDP is always faster'** — not always. On modern hardware with a warm TCP connection, TCP's overhead is minimal. For bulk transfers, TCP's congestion control often saturates the link as efficiently as any alternative.\n- **'TCP guarantees delivery'** — more precisely, TCP guarantees that *if the connection stays up*, all data is delivered in order. If the network partitions long enough to exhaust retransmission attempts, TCP gives up and returns an error to the application. It does not guarantee delivery across all possible failure modes.\n- **TIME_WAIT is not a bug** — it is a deliberate protection against delayed duplicate packets corrupting new connections. Aggressively disabling it (e.g., `tcp_tw_recycle`, removed in Linux 4.12) has caused subtle production bugs in NAT environments.\n- **'Microservices should use UDP for performance'** — practically no gRPC or REST microservice bottlenecks on TCP handshake overhead. The dominant latencies are serialisation, database queries, and application logic — not the sub-millisecond handshake inside a data centre (and connection pooling removes even that)."
+      "title": "Misconceptions and interview traps",
+      "content": "- **\"UDP has no checksum.\"** False: 16 bits, optional in IPv4, mandatory in IPv6, same algorithm as TCP's.\n- **\"UDP is always faster.\"** Not always. On a warm TCP connection the overhead is small, and for bulk transfers TCP fills the link about as well as anything. Choose UDP for *latency tolerance to loss*, not raw speed.\n- **\"TCP guarantees delivery.\"** More precisely: if the connection stays up, data arrives complete and in order. If the network is cut long enough, TCP gives up and returns an error.\n- **\"TIME_WAIT is a bug.\"** It is a deliberate protection. The old `tcp_tw_recycle` setting that removed it broke clients behind NAT and was deleted in Linux 4.12.\n- **\"Microservices should use UDP for speed.\"** Inside a data centre the handshake is under a millisecond and connection pools remove it entirely. Serialisation, databases and application code dominate.\n- **Piles of CLOSE_WAIT** mean your code forgets to call `close()`."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: modern loss detection and congestion control",
+      "content": "- **RACK-TLP** (RFC 8985), used by modern Linux, detects loss by *time*: a segment sent well before one that is already acknowledged is presumed lost. It also probes quickly for losses at the tail of a burst, where there are no later segments to create duplicate ACKs.\n- **CUBIC** (Linux default since kernel 2.6.19, 2006; also the default on Windows and macOS) grows `cwnd` as a cubic function of the time since the last loss: fast back toward the previous maximum, careful near it, then probing beyond. It suits fast, long-distance links far better than Reno.\n- **BBR** (Google; v1 2016, v3 2023) does not treat loss as the signal. It keeps estimating the bottleneck bandwidth and the minimum RTT and paces packets to match, keeping router queues short (less **bufferbloat**, delay caused by overfull queues) and coping well with random loss. It carries most Google and YouTube traffic and can be enabled on Linux (`net.ipv4.tcp_congestion_control=bbr`), but is not the default; early versions took more than a fair share against CUBIC.\n- **ECN** (Explicit Congestion Notification): routers *mark* packets instead of dropping them, so TCP slows down before any loss. Both ends must agree to it and the bottleneck router must mark. **L4S** (RFC 9330–9332, 2023) builds on ECN for consistently low queueing delay and is starting to be deployed."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: why UDP exists at all",
+      "content": "TCP and IP started as one protocol (Cerf and Kahn, 1974). They were split in 1978 because real-time packet speech, an early form of VoIP, needed a transport that did *not* resend lost data. That split is why routing (IP) is separate from transport (TCP or UDP) today."
     },
     {
       "type": "key_takeaways",
       "items": [
-        "**TCP's three-way handshake** (SYN → SYN-ACK → ACK) synchronises sequence numbers before data flows. Sequence numbers let the receiver detect gaps, reorder out-of-order segments, and confirm exactly which bytes have been received via cumulative ACKs.",
-        "**TCP states to know**: SYN_SENT / SYN_RECEIVED → ESTABLISHED; the active closer goes FIN_WAIT_1 → FIN_WAIT_2 → **TIME_WAIT** (60 s on Linux), the passive closer **CLOSE_WAIT** → LAST_ACK. Piles of CLOSE_WAIT mean your code is not calling `close()`.",
-        "**Reliability in TCP** is achieved through the combination of sequence numbers, cumulative ACKs, retransmission timers, fast retransmit on triple duplicate ACKs, and SACK for precise hole-filling — each mechanism addressing a different failure mode.",
-        "**Flow control** (receive window `rwnd`) prevents overwhelming the receiver's buffer. **Congestion control** (slow start, congestion avoidance, CUBIC, BBR) prevents overwhelming the network (CUBIC is the default on Linux, Windows and macOS; BBR models bandwidth and RTT instead of reacting to loss) — both use the sender's effective window `min(rwnd, cwnd)` to rate-limit transmission.",
-        "**UDP's 8-byte header** (vs TCP's 20+ bytes) adds only port multiplexing and an optional checksum — no state, no handshake, no ordering, no retransmission. Applications get raw datagrams and implement only the reliability they need.",
-        "**QUIC (HTTP/3)** implements per-stream reliability, 0-RTT connection resumption, and connection migration over UDP — eliminating TCP's head-of-line blocking while retaining end-to-end reliability, and representing the trajectory of modern transport protocols.",
-        "**Port ranges** divide into well-known (0-1023, root required), registered (1024-49151), and ephemeral (OS-assigned: IANA 49152-65535, Linux 32768-60999). A TCP server on one port handles thousands of clients by distinguishing connections via the full 5-tuple (protocol, src IP, src port, dst IP, dst port).",
-        "**Choose TCP** for correctness-critical workloads (databases, APIs, file transfer, SSH). **Choose UDP** when latency trumps reliability (real-time media, gaming, DNS), when broadcast/multicast is needed, or when building a custom transport like QUIC that implements its own reliability more efficiently."
+        "TCP numbers **bytes**: a segment's `seq` is its first byte; an ACK names the next byte wanted and is **cumulative**. SYN and FIN each use one number (example: ISN 1000 → data from 1001 → FIN acknowledged with 1502).",
+        "The **three-way handshake** (SYN → SYN-ACK → ACK) exchanges random ISNs and costs one RTT. SYN floods fill the SYN queue; **SYN cookies** fix it. Slow `accept()` overflows the accept queue.",
+        "Loss is detected by a **timeout** (RTO) or by **three duplicate ACKs** (fast retransmit, no timer wait); **SACK** reports which ranges arrived so only holes are resent.",
+        "**Flow control** (`rwnd`) protects the receiver; **congestion control** (`cwnd`: slow start, congestion avoidance) protects the network. In flight ≤ `min(rwnd, cwnd)`. Timeout → `cwnd` back to 1; duplicate ACKs → `cwnd` reduced (Reno ×0.5, CUBIC ×0.7).",
+        "Closing takes four messages because each direction closes separately (half-close). The first closer waits in **TIME_WAIT** (2×MSL, 60 s on Linux), which can exhaust *client* ports; piles of **CLOSE_WAIT** mean your code forgets `close()`.",
+        "**UDP**: 8-byte header, no handshake, order, resend or congestion control; keeps message boundaries, supports broadcast/multicast and has no head-of-line blocking.",
+        "**QUIC/HTTP/3** rebuilds reliability over UDP per stream, merges in TLS 1.3 (1 RTT, 0-RTT on resume for idempotent requests) and survives network changes via connection IDs.",
+        "Choose **TCP** when every byte matters; choose **UDP** when late data is useless, for broadcast/multicast, or for one-datagram queries. Ports: well-known 0–1023, registered 1024–49151, ephemeral 49152–65535 (Linux 32768–60999)."
       ]
     }
   ],
@@ -405,7 +366,7 @@
   "quiz": [
     {
       "id": "q1",
-      "question": "How many messages are exchanged during a TCP three-way handshake, and what are they?",
+      "question": "How many messages are exchanged in a TCP three-way handshake, and what are they?",
       "type": "mcq",
       "options": [
         "3 messages: SYN, SYN-ACK, ACK",
@@ -414,124 +375,124 @@
         "2 messages: CONNECT then ACCEPT"
       ],
       "correct": 0,
-      "explanation": "The three-way handshake is: (1) Client sends SYN with its Initial Sequence Number, (2) Server replies SYN-ACK with its own ISN and acknowledges the client's ISN, (3) Client sends ACK acknowledging the server's ISN. Three messages are necessary and sufficient to synchronise bidirectional sequence numbers."
+      "explanation": "Client SYN (its ISN, 1000 in the example) → server SYN-ACK (its ISN 5000, ack=1001) → client ACK (ack=5001). Logically it is SYN, ACK, SYN, ACK, but the server merges its ACK and SYN into one segment."
     },
     {
       "id": "q2",
-      "question": "What is the minimum header size of a UDP datagram, and what four fields does it contain?",
+      "question": "What is the size of a UDP header, and which four fields does it contain?",
       "type": "mcq",
       "options": [
         "4 bytes: source port, dest port, checksum, flags",
         "12 bytes: source port, dest port, sequence, checksum",
-        "20 bytes: same fields as TCP",
+        "20 bytes: the same fields as TCP",
         "8 bytes: source port, dest port, length, checksum"
       ],
       "correct": 3,
-      "explanation": "A UDP header is exactly 8 bytes: 2 bytes source port, 2 bytes destination port, 2 bytes length (header + data), 2 bytes checksum. There are no sequence numbers, acknowledgement numbers, flags, or window fields. TCP's minimum header is 20 bytes."
+      "explanation": "Exactly 8 bytes: 2 each for source port, destination port, length (header + data) and checksum. No sequence or ACK numbers, flags or window. TCP's minimum is 20 bytes."
     },
     {
       "id": "q3",
-      "question": "Which TCP mechanism prevents a fast sender from overwhelming the receiver's kernel buffer?",
+      "question": "Which TCP mechanism stops a fast sender from overflowing the receiver's kernel buffer?",
       "type": "mcq",
       "options": [
-        "Congestion control (slow start + CUBIC)",
+        "Congestion control (slow start, CUBIC)",
         "The three-way handshake",
-        "Flow control via the receive window (rwnd)",
+        "Flow control with the receive window (rwnd)",
         "Selective Acknowledgement (SACK)"
       ],
       "correct": 2,
-      "explanation": "Flow control uses the receive window (rwnd) advertised in each ACK. The sender must not have more than rwnd bytes of unacknowledged data in flight. Congestion control (slow start, CUBIC) addresses network capacity, not receiver buffer capacity. Both use the sender's effective window min(rwnd, cwnd)."
+      "explanation": "Every ACK advertises rwnd, and the sender may not have more than rwnd unacknowledged bytes in flight. Congestion control is about the network's capacity, not the receiver's buffer. The effective limit is min(rwnd, cwnd)."
     },
     {
       "id": "q4",
-      "question": "What specific problem does QUIC (HTTP/3) solve that TCP-based HTTP/2 could not?",
+      "question": "What problem does QUIC (HTTP/3) solve that HTTP/2 over TCP cannot?",
       "type": "mcq",
       "options": [
-        "QUIC encrypts data; HTTP/2 over TCP does not",
-        "TCP cannot multiplex multiple requests over one connection",
-        "TCP head-of-line blocking where a lost segment stalls all multiplexed streams",
-        "QUIC has a smaller header than TCP reducing per-packet overhead"
+        "QUIC encrypts data; HTTP/2 over TCP cannot be encrypted",
+        "TCP cannot carry several requests over one connection",
+        "Head-of-line blocking: one lost TCP segment stalls every stream on the connection",
+        "QUIC headers are smaller than TCP headers"
       ],
       "correct": 2,
-      "explanation": "HTTP/2 multiplexes streams over a single TCP connection. A single lost TCP segment stalls ALL streams because TCP must deliver bytes in order. QUIC implements per-stream reliability over UDP — a lost packet stalls only the stream it belongs to, leaving other streams unaffected. QUIC also integrates TLS and supports connection migration."
+      "explanation": "HTTP/2 puts many streams on one TCP byte stream, so one lost segment holds back all of them (like bytes 1201–1500 waiting for 1101). QUIC orders data per stream, so a loss stalls only its own stream."
     },
     {
       "id": "q5",
-      "question": "What is TCP's 'slow start' algorithm, and what triggers the end of the slow start phase?",
+      "question": "What is TCP slow start, and what ends it?",
       "type": "mcq",
       "options": [
-        "cwnd begins at 1-10 segments and doubles each RTT; slow start ends when cwnd reaches ssthresh or loss is detected",
-        "The sender waits for explicit permission from the receiver before sending each segment",
+        "cwnd starts at about 1–10 segments and doubles every RTT; it ends when cwnd reaches ssthresh or loss is detected",
+        "The sender waits for the receiver's permission before each segment",
         "The ISP throttles new connections until they prove they are not malicious",
-        "The receiver gradually increases its window from 0, limiting the sender's initial rate"
+        "The receiver grows its window from 0 to limit the sender's first bytes"
       ],
       "correct": 0,
-      "explanation": "Slow start begins with a congestion window (cwnd) of 1-10 segments. Each ACK increases cwnd by one segment, causing exponential (doubling per RTT) growth. Slow start ends when cwnd reaches the slow-start threshold (ssthresh), or immediately on packet loss, which resets cwnd and ssthresh. After ssthresh, linear growth (congestion avoidance) takes over."
+      "explanation": "Each ACK adds one segment to cwnd, so it doubles per RTT. Slow start ends at ssthresh (then growth becomes linear) or on loss. On a timeout cwnd goes back to 1 and slow start restarts; on three duplicate ACKs cwnd is only reduced (Reno halves it, CUBIC keeps 70%)."
     },
     {
       "id": "q6",
-      "question": "Why does the TCP connection enter TIME_WAIT after closing, and how long does it last?",
+      "question": "Why does a TCP connection enter TIME_WAIT after closing, and for how long?",
       "type": "mcq",
       "options": [
-        "The kernel waits for any pending application data to be flushed to disk",
-        "The socket stays in TIME_WAIT for 2×MSL (60 s on Linux) to ensure the final ACK arrived and absorb delayed duplicates",
-        "TIME_WAIT signals to the OS that the port can be immediately reused for a new connection",
-        "The server holds state until the client confirms it received all data"
+        "The kernel waits for pending data to be written to disk",
+        "For 2×MSL (60 s on Linux), so a lost final ACK can be answered and late duplicates die out",
+        "It tells the OS the port can be reused immediately",
+        "The server keeps state until the client confirms it got all data"
       ],
       "correct": 1,
-      "explanation": "TIME_WAIT lasts 2×MSL — fixed at 60 seconds on Linux, 120 seconds by default on Windows. It serves two purposes: (1) if the server did not receive the final ACK it will re-send its FIN, and TIME_WAIT lets the client respond; (2) any delayed duplicate packets from this connection arriving during TIME_WAIT are discarded, preventing them from corrupting a new connection on the same 5-tuple."
+      "explanation": "TIME_WAIT lasts 2×MSL: fixed at 60 s on Linux, 120 s by default on Windows. (1) If the other side did not get the final ACK, it resends FIN and the closer can still answer. (2) Late duplicates of this connection are discarded instead of corrupting a new connection with the same four-tuple."
     },
     {
       "id": "q7",
-      "question": "A SYN flood attack exploits which specific TCP mechanism, and what is the standard mitigation?",
+      "question": "A SYN flood exploits which TCP mechanism, and what is the standard fix?",
       "type": "mcq",
       "options": [
-        "It overflows the receive window by sending massive payloads; mitigated by flow control",
-        "It hijacks sequence numbers to inject data; mitigated by random ISN generation",
-        "It triggers TIME_WAIT exhaustion by rapidly opening and closing connections",
-        "It exhausts the SYN backlog by sending many SYNs with spoofed IPs; mitigated by SYN cookies"
+        "It overflows the receive window with huge payloads; fixed by flow control",
+        "It guesses sequence numbers to inject data; fixed by random ISNs",
+        "It exhausts ports via TIME_WAIT by opening and closing connections fast",
+        "It fills the SYN queue with SYNs from spoofed IPs; fixed by SYN cookies"
       ],
       "correct": 3,
-      "explanation": "A SYN flood sends many SYN packets with spoofed source IPs. The server allocates a half-open connection for each and sends SYN-ACK, but the completing ACK never arrives. The SYN backlog fills and legitimate connections are rejected. SYN cookies solve this by encoding connection parameters into the server's ISN cryptographically — no state is stored until the ACK arrives and is verified."
+      "explanation": "Each SYN makes the server keep a half-open entry and send a SYN-ACK, but the final ACK never comes, so the queue fills and real clients are refused. SYN cookies encode the connection details into the server's ISN, so nothing is stored until a valid ACK arrives."
     },
     {
       "id": "q8",
-      "question": "Which layer of the OSI model do both TCP and UDP operate at, and what does that layer's job encompass?",
+      "question": "At which OSI layer do TCP and UDP work, and what is that layer's job?",
       "type": "mcq",
       "options": [
-        "Layer 3 (Network) — responsible for routing packets between different networks",
-        "Layer 2 (Data Link) — responsible for MAC addressing and frame delivery on a single link",
-        "Layer 4 (Transport) — responsible for process-to-process communication and port multiplexing",
-        "Layer 7 (Application) — responsible for application protocols like HTTP and DNS"
+        "Layer 3 (Network): routing packets between networks",
+        "Layer 2 (Data Link): MAC addresses and frames on one link",
+        "Layer 4 (Transport): program-to-program delivery using ports",
+        "Layer 7 (Application): protocols such as HTTP and DNS"
       ],
       "correct": 2,
-      "explanation": "TCP and UDP both operate at Layer 4 (Transport). The Transport layer sits above IP (Layer 3, which handles host-to-host routing) and adds port numbers to enable process-to-process communication — multiple applications on the same IP address can receive data independently. TCP adds reliability; UDP adds only ports and an optional checksum."
+      "explanation": "Both are Layer 4. IP (Layer 3) gets packets from machine to machine; the transport layer adds ports so the right program receives them. TCP adds reliability on top; UDP adds only ports and a checksum."
     },
     {
       "id": "q9",
-      "question": "Why is UDP preferred over TCP for DNS queries, but TCP is used for DNS zone transfers?",
+      "question": "Why does DNS use UDP for normal queries but TCP for zone transfers?",
       "type": "mcq",
       "options": [
-        "UDP is encrypted; TCP is not, so DNS queries need UDP's security",
-        "A DNS query and reply fit in one datagram and the client retries on timeout; zone transfers are large multi-record transfers that need TCP's reliability and flow control",
-        "TCP cannot handle the volume of DNS traffic; UDP scales better",
-        "DNS uses UDP because TCP would reveal the querier's IP address"
+        "UDP is encrypted and TCP is not",
+        "A query and reply fit in one datagram and the client just retries on timeout; a zone transfer is a large copy that needs TCP's reliability",
+        "TCP cannot handle the volume of DNS traffic",
+        "TCP would reveal the client's IP address"
       ],
       "correct": 1,
-      "explanation": "A typical DNS query and reply each fit in a single UDP datagram (512 bytes in classic DNS; with EDNS(0) most resolvers now advertise about 1,232 bytes to avoid IP fragmentation, and fall back to TCP when an answer is truncated). If no reply comes, the DNS client simply re-sends the query — effectively implementing its own lightweight reliability. Zone transfers copy an entire DNS zone (potentially thousands of records) between name servers, which is a large reliable transfer requiring TCP's sequencing, flow control, and retransmission."
+      "explanation": "A typical query and answer each fit in one UDP datagram (512 bytes in classic DNS; with EDNS(0) most resolvers now allow about 1,232 bytes and switch to TCP when an answer is truncated). If no reply comes, the client resends. A zone transfer copies a whole zone, possibly thousands of records, between name servers."
     },
     {
       "id": "q10",
-      "question": "What is a 'triple duplicate ACK' in TCP, and what action does it trigger?",
+      "question": "In the chapter's example, segment seq=1101 is lost and the server answers ack=1101 three more times. What is this, and what happens next?",
       "type": "mcq",
       "options": [
-        "The receiver sending the same ACK number three consecutive times, indicating a gap; triggers fast retransmit without waiting for a timeout",
-        "Three identical connection requests from the same client; the server drops the duplicates",
-        "Three ACKs sent simultaneously for one segment to improve reliability",
-        "An ACK with the SYN, ACK, and FIN flags all set simultaneously"
+        "Three duplicate ACKs; the client resends seq=1101 at once (fast retransmit) without waiting for its timer",
+        "Three identical connection requests; the server drops the duplicates",
+        "Three ACKs sent on purpose for one segment to improve reliability",
+        "An ACK with SYN, ACK and FIN all set"
       ],
       "correct": 0,
-      "explanation": "If a segment is lost but later segments arrive, the receiver keeps ACKing the last contiguous byte (the gap boundary). The sender sees the same ACK number arrive three times in a row — a triple duplicate ACK. This is a strong signal that the missing segment was lost rather than merely delayed. Fast retransmit immediately retransmits the missing segment without waiting for the retransmission timer to expire, dramatically reducing latency in the common case of a single dropped packet."
+      "explanation": "Segments 1201, 1301 and 1401 arrived, but a cumulative ACK can only name the first missing byte, 1101. Seeing the same ACK three extra times, the client concludes 1101 was lost, resends it immediately, and the server then answers ack=1501."
     }
   ]
 }
