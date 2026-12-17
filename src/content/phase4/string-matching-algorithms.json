@@ -4,118 +4,335 @@
   "phase": 4,
   "week": 16,
   "icon": "sort",
-  "tagline": "Finding a pattern inside a text efficiently — from search engines to DNA sequencing, string matching is one of computing's most practical problems.",
-  "readTime": "~18 min",
+  "tagline": "Finding a pattern inside a text efficiently: from Ctrl+F to DNA search, one of computing’s most practical problems.",
+  "readTime": "~14 min",
   "sections": [
     {
       "type": "intro",
-      "content": "Every time you press Ctrl+F to find a word in a document, every time a search engine indexes a webpage, every time a virus scanner checks your file against a signature database, and every time a bioinformatics tool hunts a gene sequence through a three-billion-character genome — a **string matching algorithm** is running. The problem sounds deceptively simple: given a **text** T of length n and a **pattern** P of length m, report every position in T where P appears as a substring. But the difference between a naive implementation and a clever one can be the difference between a millisecond and several minutes on large inputs.\n\nThe brute-force approach is obvious — slide the pattern along the text one character at a time and compare. This works perfectly for small strings, but its worst-case behaviour is **O(n·m)** comparisons. If you are searching a megabyte of DNA (n ≈ 10⁶) for a hundred-character gene (m = 100), that is up to 100 million character comparisons per query. With a cleverer algorithm, the same search takes at most n + m ≈ 1,000,100 comparisons.\n\nThree classic algorithms cover the design space: **naive** (no preprocessing, O(n·m) worst case), **Knuth-Morris-Pratt (KMP)** (O(n+m) guaranteed), and **Rabin-Karp** (O(n+m) expected via hashing, and easy to extend to many patterns).\n\nUnderstanding these three algorithms builds deep intuition that recurs throughout computer science: the value of **preprocessing**, the power of **amortised analysis**, the trade-off between **worst-case and expected guarantees**, and the engineering art of choosing the right tool for the problem at hand."
+      "content": "You press Ctrl+F and type a word. The editor must report every place that word appears. Search engines, virus scanners and DNA tools solve the same problem at a much larger scale.\n\nThe problem: given a **text** T of length n and a **pattern** P of length m, report every position in T where P starts. The obvious method can cost about n·m character comparisons; a smarter one needs about n + m. On a million-character text and a 100-character pattern, that is 100 million comparisons versus about one million.\n\nThis chapter follows one small example through three algorithms: **naive**, **KMP** and **Rabin-Karp**. You need [Big-O](/phase/phase2/big-o-complexity) and the idea of a hash from [Hash Tables](/phase/phase3/hash-tables)."
+    },
+    {
+      "type": "analogy",
+      "title": "Three detectives, one investigation",
+      "content": "Three detectives search a novel for 'ABCABD'. **Detective Naive** lays the template over the text. On any mismatch she slides it one position and starts over, throwing away every clue she just gathered.\n\n**Detective KMP** studies the pattern first and notices that 'ABCAB' begins and ends with 'AB'. So if she matches 'ABCAB' and then fails, she continues from pattern position 2 instead of restarting, and never re-reads a letter of the novel.\n\n**Detective Rabin-Karp** turns the pattern into a number (a fingerprint), fingerprints each six-letter window of the novel, and only compares letters when the fingerprints match. With many fingerprints in a lookup table, she checks dozens of patterns at once."
+    },
+    {
+      "type": "explanation",
+      "title": "The example, and the naive algorithm",
+      "content": "The example for the whole chapter: text **T = ABCABCABD** (n = 9), pattern **P = ABCABD** (m = 6). Positions count from 0, so T[0] = A and T[5] = C. P occurs once, at position 3.\n\n**Naive search** tries every start position i from 0 to n − m (here 0 to 3; later starts cannot fit). At each start it compares T[i + j] with P[j] for j = 0, 1, … and stops at the first mismatch.\n\n| Start i | What happens | Comparisons |\n|---|---|---|\n| 0 | ABCAB matches, then T[5] = C ≠ P[5] = D | 6 |\n| 1 | T[1] = B ≠ A | 1 |\n| 2 | T[2] = C ≠ A | 1 |\n| 3 | all 6 match: **found at 3** | 6 |\n\nTotal: **14 comparisons**. The waste is at start 0: the algorithm learned that T[0..4] = ABCAB, then moved to start 1 and forgot it. It later re-reads T[3] and T[4].\n\n**Worst case:** text 'AAAA…A' and pattern 'AA…AB'. Every start matches m − 1 characters before the final B fails, so about n·m comparisons: **O(n·m)**. **Best case:** the first character almost never matches, so about n comparisons. On natural-language text, mismatches come early, which is why naive search is often fine in editors."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Naive search",
+      "code": "// Naive search: try every start position, compare left to right.\nfunction naiveSearch(text, pattern) {\n  const n = text.length, m = pattern.length;\n  const matches = [];\n  let comparisons = 0;\n  for (let i = 0; i <= n - m; i++) {      // i <= n - m, not i < n\n    let j = 0;\n    while (j < m) {\n      comparisons++;\n      if (text[i + j] !== pattern[j]) break;\n      j++;\n    }\n    if (j === m) matches.push(i);\n  }\n  return { matches, comparisons };\n}\n\nconsole.log(naiveSearch(\"ABCABCABD\", \"ABCABD\"));",
+      "explanation": "Output, matching the table:\n\n```text\n{ matches: [ 3 ], comparisons: 14 }\n```\n\nThe loop bound is `i <= n - m`. Using `i < n` would try starts where the pattern cannot fit and read past the end of the text."
+    },
+    {
+      "type": "explanation",
+      "title": "KMP’s idea: reuse what you already matched",
+      "content": "**KMP** (Knuth-Morris-Pratt, 1977) fixes the waste. At start 0 we matched ABCAB before failing. The last two of those characters, AB, are also the first two characters of the pattern. So the next possible match already has 2 characters matched: we can continue comparing at pattern position 2 without moving back in the text.\n\nThat \"how much can I keep?\" number is precomputed for every pattern position in a table called **lps** (also called the failure function):\n\n**lps[j]** = the length of the longest **proper prefix** of P[0..j] that is also a **suffix** of P[0..j]. A prefix is a start of the string, a suffix is an end, and \"proper\" means not the whole string.\n\nFor P = ABCABD:\n\n| j | P[0..j] | Longest prefix that is also a suffix | lps[j] |\n|---|---|---|---|\n| 0 | A | (none, a single letter has no proper prefix) | 0 |\n| 1 | AB | none | 0 |\n| 2 | ABC | none | 0 |\n| 3 | ABCA | A | 1 |\n| 4 | ABCAB | AB | 2 |\n| 5 | ABCABD | none | 0 |\n\n**The rule during search:** after a mismatch at pattern position j > 0, set **j = lps[j − 1]** and compare again. The text position i does not move back. (A second pattern to practise on: ABAAB has lps = [0, 0, 1, 1, 2].)"
+    },
+    {
+      "type": "walkthrough",
+      "title": "KMP on the example, step by step",
+      "caption": "i is the position in the text, j the position in the pattern. Watch i: it never moves backwards.",
+      "nodes": [
+        {
+          "id": "text",
+          "label": "Text T",
+          "sub": "ABCABCABD",
+          "x": 60,
+          "y": 60
+        },
+        {
+          "id": "cmp",
+          "label": "Compare",
+          "sub": "T[i] vs P[j]",
+          "x": 200,
+          "y": 60
+        },
+        {
+          "id": "pat",
+          "label": "Pattern P",
+          "sub": "ABCABD",
+          "x": 60,
+          "y": 185
+        },
+        {
+          "id": "lps",
+          "label": "lps table",
+          "sub": "0,0,0,1,2,0",
+          "kind": "db",
+          "x": 200,
+          "y": 185
+        },
+        {
+          "id": "out",
+          "label": "Matches",
+          "x": 340,
+          "y": 120
+        }
+      ],
+      "steps": [
+        {
+          "title": "Build the lps table first",
+          "content": "Before reading the text, KMP builds lps for ABCABD: [0, 0, 0, 1, 2, 0]. This costs O(m) and is done once per pattern.",
+          "show": [
+            "text",
+            "pat",
+            "cmp",
+            "lps",
+            "out"
+          ],
+          "edges": [
+            {
+              "from": "pat",
+              "to": "lps",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "text": "dim",
+            "cmp": "dim",
+            "out": "dim",
+            "lps": "hot"
+          },
+          "tags": {
+            "lps": "built once, O(m)"
+          }
+        },
+        {
+          "title": "Match five characters",
+          "content": "T[0..4] = ABCAB equals P[0..4]. After each match both pointers move: i goes 0 → 5 and j goes 0 → 5.",
+          "show": [
+            "text",
+            "pat",
+            "cmp",
+            "lps",
+            "out"
+          ],
+          "edges": [
+            {
+              "from": "text",
+              "to": "cmp",
+              "flow": "forward"
+            },
+            {
+              "from": "pat",
+              "to": "cmp",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "lps": "dim",
+            "out": "dim",
+            "cmp": "hot"
+          },
+          "tags": {
+            "text": "i 0 → 5",
+            "pat": "j 0 → 5",
+            "cmp": "ABCAB = ABCAB"
+          }
+        },
+        {
+          "title": "Mismatch at i = 5",
+          "content": "T[5] = C but P[5] = D. Naive search would now go back to start 1 and re-read text. KMP does not.",
+          "show": [
+            "text",
+            "pat",
+            "cmp",
+            "lps",
+            "out"
+          ],
+          "edges": [
+            {
+              "from": "text",
+              "to": "cmp",
+              "flow": "forward"
+            },
+            {
+              "from": "pat",
+              "to": "cmp",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "lps": "dim",
+            "out": "dim",
+            "cmp": "down"
+          },
+          "tags": {
+            "text": "i = 5",
+            "pat": "j = 5",
+            "cmp": "T[5]=C ≠ P[5]=D"
+          }
+        },
+        {
+          "title": "Fall back in the pattern only",
+          "content": "j becomes lps[4] = 2: the AB at the end of what we matched is the AB at the start of the pattern. i stays at 5.",
+          "show": [
+            "text",
+            "pat",
+            "cmp",
+            "lps",
+            "out"
+          ],
+          "edges": [
+            {
+              "from": "lps",
+              "to": "pat",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "cmp": "dim",
+            "out": "dim",
+            "pat": "hot"
+          },
+          "tags": {
+            "text": "i stays 5",
+            "pat": "j = lps[4] = 2"
+          }
+        },
+        {
+          "title": "Continue from j = 2",
+          "content": "T[5] = C equals P[2] = C, then A, B, D match too. i goes 5 → 9 and j goes 2 → 6 = m.",
+          "show": [
+            "text",
+            "pat",
+            "cmp",
+            "lps",
+            "out"
+          ],
+          "edges": [
+            {
+              "from": "text",
+              "to": "cmp",
+              "flow": "forward"
+            },
+            {
+              "from": "pat",
+              "to": "cmp",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "lps": "dim",
+            "out": "dim",
+            "cmp": "hot"
+          },
+          "tags": {
+            "text": "i 5 → 9",
+            "pat": "j 2 → 6",
+            "cmp": "C,A,B,D match"
+          }
+        },
+        {
+          "title": "Report the match",
+          "content": "j reached m = 6, so a match starts at i − j = 9 − 6 = **3**. Total: 10 comparisons, versus 14 for naive search.",
+          "show": [
+            "text",
+            "pat",
+            "cmp",
+            "lps",
+            "out"
+          ],
+          "edges": [
+            {
+              "from": "cmp",
+              "to": "out",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "text": "dim",
+            "pat": "dim",
+            "lps": "dim",
+            "out": "hot"
+          },
+          "tags": {
+            "out": "at 9 − 6 = 3"
+          }
+        }
+      ]
+    },
+    {
+      "type": "explanation",
+      "title": "The KMP run in one table",
+      "content": "| Comparison | i | j | T[i] vs P[j] | Result |\n|---|---|---|---|---|\n| 1–5 | 0–4 | 0–4 | ABCAB vs ABCAB | match, now i = 5, j = 5 |\n| 6 | 5 | 5 | C vs D | mismatch → j = lps[4] = 2 |\n| 7 | 5 | 2 | C vs C | match |\n| 8–10 | 6–8 | 3–5 | ABD vs ABD | match, j = 6 = m → **found at 3** |\n\nOnly T[5] was compared twice; no character to its left was ever read again.\n\n**A longer fallback chain.** Suppose T[5] had been X instead of C. Then j = 5 fails → j = lps[4] = 2; P[2] = C ≠ X → j = lps[1] = 0; P[0] = A ≠ X → j is 0, so i moves on. j can fall back several times, but i still never goes back.\n\n**Why the search is O(n).** i moves forward at most n times. j goes up only when i goes up, and every fallback lowers j, so the total number of fallbacks is at most the total number of increases, which is at most n. Spreading that cost over the whole run is **amortised analysis** ([Big-O](/phase/phase2/big-o-complexity)): one fallback can be expensive, but the total is linear.\n\n**Overlapping matches.** After a full match, set **j = lps[m − 1]**, not 0. For P = AA in T = AAAA, lps = [0, 1]; after the match at 0, j becomes 1, so the second A of that match starts the next one. Matches: 0, 1 and 2."
+    },
+    {
+      "type": "explanation",
+      "title": "Building the lps table",
+      "content": "The table is built by matching the pattern against itself with two pointers: `i` scans the pattern from position 1, and `len` is the length of the current prefix that is also a suffix. lps[0] is always 0.\n\n- **Case 1, P[i] == P[len]:** the prefix-suffix grows. Set lps[i] = len + 1, move both forward.\n- **Case 2, P[i] != P[len] and len > 0:** fall back to the next shorter prefix-suffix, **len = lps[len − 1]**, and try again without moving i.\n- **Case 3, P[i] != P[len] and len == 0:** nothing to fall back to. lps[i] = 0, move i.\n\nOn ABCABD at i = 5: P[5] = D vs P[2] = C fails (case 2, len = lps[1] = 0), then D vs P[0] = A fails (case 3), so lps[5] = 0.\n\nThe cost is **O(m)** by the same argument as the search: `i` moves at most m times, and `len` cannot fall more often than it grew.\n\nCase 2 is where most KMP bugs live: writing `len = 0` instead of `len = lps[len - 1]` skips valid shorter prefix-suffixes and gives a wrong table."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "KMP",
+      "code": "// ── KMP step 1: the lps table, O(m) ───────────────────────────────\n// lps[j] = length of the longest proper prefix of pattern[0..j]\n//          that is also a suffix of pattern[0..j]\nfunction buildLPS(pattern) {\n  const m = pattern.length;\n  const lps = new Array(m).fill(0); // lps[0] is always 0\n  let len = 0;                      // length of the current prefix-suffix\n  let i = 1;\n\n  while (i < m) {\n    if (pattern[i] === pattern[len]) {\n      lps[i] = ++len;               // case 1: extend it\n      i++;\n    } else if (len > 0) {\n      len = lps[len - 1];           // case 2: fall back to a shorter one, keep i\n    } else {\n      lps[i] = 0;                   // case 3: nothing to fall back to\n      i++;\n    }\n  }\n  return lps;\n}\n\n// ── KMP step 2: search, O(n) ──────────────────────────────────────\nfunction kmpSearch(text, pattern) {\n  const n = text.length, m = pattern.length;\n  if (m === 0) return [];\n  const lps = buildLPS(pattern);\n  const matches = [];\n  let i = 0; // text index: ONLY moves forward\n  let j = 0; // pattern index: falls back through lps\n\n  while (i < n) {\n    if (text[i] === pattern[j]) {\n      i++;\n      j++;\n    }\n    if (j === m) {\n      matches.push(i - j);          // full match starts at i - j\n      j = lps[j - 1];               // keep going; allows overlapping matches\n    } else if (i < n && text[i] !== pattern[j]) {\n      if (j > 0) j = lps[j - 1];    // fall back without moving i\n      else i++;                     // nothing matched: next text character\n    }\n  }\n  return matches;\n}\n\n// The chapter's example\nconsole.log(buildLPS(\"ABCABD\"));\nconsole.log(kmpSearch(\"ABCABCABD\", \"ABCABD\"));\n\n// A second pattern for practice (quiz q3)\nconsole.log(buildLPS(\"ABAAB\"));\n\n// Overlapping matches\nconsole.log(kmpSearch(\"AAAA\", \"AA\"));\nconsole.log(kmpSearch(\"ABABA\", \"ABA\"));",
+      "explanation": "Output:\n\n```text\n[ 0, 0, 0, 1, 2, 0 ]\n[ 3 ]\n[ 0, 0, 1, 1, 2 ]\n[ 0, 1, 2 ]\n[ 0, 2 ]\n```\n\nThe first two lines are the chapter's example: the lps table and the match at 3. The third is the practice pattern ABAAB. The last two show overlapping matches: AA in AAAA at 0, 1, 2, and ABA in ABABA at 0 and 2. Both only work because the code sets `j = lps[j - 1]` after a match."
+    },
+    {
+      "type": "explanation",
+      "title": "Rabin-Karp: compare numbers instead of strings",
+      "content": "Rabin-Karp (1987) turns each window of m characters into a number, a **hash**, and compares numbers. Comparing two numbers is O(1); comparing two strings is O(m).\n\n**A simplified teaching hash** (real code differs, see below): code the letters A = 1, B = 2, C = 3, D = 4 and read a window as a base-10 number. The pattern ABCABD becomes 123124. The four windows of our text:\n\n| Start | Window | Hash | Equal to 123124? |\n|---|---|---|---|\n| 0 | ABCABC | 123123 | no |\n| 1 | BCABCA | 231231 | no |\n| 2 | CABCAB | 312312 | no |\n| 3 | ABCABD | 123124 | **yes → check letters → match** |\n\n**Rolling the hash** costs O(1) per slide instead of O(m). From 123123 to the next window: remove the leaving A (1 × 10⁵) → 23123; multiply by the base → 231230; add the entering A (1) → **231231**. In general, with base b:\n\n`H_new = ((H_old − leaving · b^(m−1)) · b + entering) mod q`\n\n**Why \"mod q\".** With real text the numbers grow far too large, so every step keeps only the **remainder after dividing by q** (**mod q**, covered in [Math for Algorithms](/phase/phase4/math-for-algorithms)). q is usually a large **prime**, a number divisible only by 1 and itself, because primes spread remainders evenly.\n\n**Collisions.** Different strings can then share a hash. With q = 101, ABCABD (123124) and ABDACD (124134) both leave remainder 5. So a hash match is **necessary but not sufficient**: always confirm by comparing the letters.\n\n**Expected O(n + m).** \"Expected\" means on average over random choices, here the hash's base, not a promise for every input (probability is covered in [Probability for CS](/phase/phase11/probability-for-cs)). With q near 10⁹, about n/q windows collide by accident: almost none. But a fixed, publicly known base and modulus can be attacked: someone crafts many colliding windows and forces O(n·m) checking. Defences: pick the base at random at startup (the original analysis assumes this), or use two independent moduli (**double hashing**).\n\n**Many patterns at once.** Put the hashes of k patterns of the same length into a hash set. One pass over the text checks each window against all k in O(1) expected time, instead of k separate KMP passes costing O(k·n)."
+    },
+    {
+      "type": "code_example",
+      "language": "javascript",
+      "label": "Rabin-Karp",
+      "code": "// ── Rabin-Karp with a rolling hash: O(n + m) expected ─────────\nconst BASE = 131;            // the multiplier b\nconst MOD = 1_000_000_007;   // large prime\n// Keep every intermediate value below 2^53 (Number.MAX_SAFE_INTEGER):\n// hash < 1e9 and code < 65,537, so hash * BASE and code * highPow stay < 2^53.\nconst code = (s, k) => s.charCodeAt(k) + 1; // UTF-16 unit + 1, never 0\n\nfunction rabinKarp(text, pattern) {\n  const n = text.length, m = pattern.length;\n  const matches = [];\n  if (m === 0 || m > n) return matches;\n\n  // Precompute BASE^(m-1) mod MOD — the weight of the leftmost character\n  let highPow = 1;\n  for (let k = 0; k < m - 1; k++) highPow = (highPow * BASE) % MOD;\n\n  // Initial hashes of the pattern and the first window\n  let patHash = 0, winHash = 0;\n  for (let k = 0; k < m; k++) {\n    patHash = (patHash * BASE + code(pattern, k)) % MOD;\n    winHash = (winHash * BASE + code(text, k)) % MOD;\n  }\n\n  for (let i = 0; i <= n - m; i++) {\n    // Hash match is necessary, not sufficient: verify to rule out collisions\n    if (winHash === patHash && text.startsWith(pattern, i)) matches.push(i);\n\n    if (i < n - m) {\n      // Remove text[i] (weight BASE^(m-1)); + MOD keeps the value non-negative\n      winHash = (winHash - (code(text, i) * highPow) % MOD + MOD) % MOD;\n      // Shift left one position and add text[i + m]\n      winHash = (winHash * BASE + code(text, i + m)) % MOD;\n    }\n  }\n  return matches;\n}\n\nconsole.log(rabinKarp(\"ABCABCABD\", \"ABCABD\")); // the chapter's example\nconsole.log(rabinKarp(\"aaaaaa\", \"aa\"));         // overlapping matches\nconsole.log(rabinKarp(\"Hello World\", \"World\")); // any characters work\n\n// ── Multi-pattern: k patterns of the same length m, one pass ──\nfunction rabinKarpMulti(text, patterns) {\n  const m = patterns[0].length;\n  if (m === 0 || patterns.some(p => p.length !== m)) throw new Error('equal, non-empty lengths');\n  const hashOf = (s, from) => {\n    let h = 0;\n    for (let k = from; k < from + m; k++) h = (h * BASE + code(s, k)) % MOD;\n    return h;\n  };\n  const byHash = new Map();                 // hash -> patterns (several may collide)\n  for (const p of patterns) {\n    const h = hashOf(p, 0);\n    if (!byHash.has(h)) byHash.set(h, []);\n    byHash.get(h).push(p);\n  }\n  let highPow = 1;\n  for (let k = 0; k < m - 1; k++) highPow = (highPow * BASE) % MOD;\n\n  const found = [];\n  if (text.length < m) return found;\n  let h = hashOf(text, 0);\n  for (let i = 0; i + m <= text.length; i++) {\n    for (const p of byHash.get(h) ?? []) {   // O(1) expected lookup\n      if (text.startsWith(p, i)) found.push([i, p]);\n    }\n    if (i + m < text.length) {\n      h = (h - (code(text, i) * highPow) % MOD + MOD) % MOD;\n      h = (h * BASE + code(text, i + m)) % MOD;\n    }\n  }\n  return found;\n}\nconsole.log(rabinKarpMulti(\"the cat sat on the mat\", [\"cat\", \"mat\", \"dog\"]));",
+      "explanation": "Output:\n\n```text\n[ 3 ]\n[ 0, 1, 2, 3, 4 ]\n[ 6 ]\n[ [ 4, 'cat' ], [ 19, 'mat' ] ]\n```\n\nThe real code uses base 131 and q = 1,000,000,007, a large prime. Three JavaScript details make it correct:\n\n1. **Negative remainders.** JavaScript's `%` keeps the sign of the left side, so after subtracting the leaving character we add `MOD` before the final `% MOD`.\n2. **Safe integers.** Numbers are exact only up to 2⁵³ ≈ 9·10¹⁵. Each product here is (below 10⁹) × (below 65,537), so it stays exact; multiplying two full remainders (~10¹⁸) would silently lose precision. Use `BigInt` or a smaller modulus if you need that.\n3. **Character codes.** `charCodeAt + 1` works for any character and never gives 0. Do not map letters with `charCodeAt - 96` (so that 'a' = 1): uppercase letters and spaces become negative, and real matches are missed, for example 'World' in 'Hello World'.\n\nThe multi-pattern version stores a *list* of patterns per hash, because two patterns can collide."
     },
     {
       "type": "diagram",
       "mermaid": "flowchart TD\n  A[\"String Matching Problem\\nText T length n, Pattern P length m\"]\n  A --> B[\"Naive Algorithm\\nNo preprocessing\"]\n  A --> C[\"KMP Algorithm\\nPattern preprocessing\"]\n  A --> D[\"Rabin-Karp Algorithm\\nHash-based comparison\"]\n  B --> B2[\"O(n*m) worst case\\nSimple, no extra space\"]\n  C --> C2[\"O(n+m) worst case\\nO(m) failure function\"]\n  D --> D2[\"O(n+m) expected\\nO(n*m) adversarial\\nGreat for multi-pattern\"]",
-      "caption": "Three algorithms for the same problem — different preprocessing strategies, different complexity guarantees, different practical strengths."
-    },
-    {
-      "type": "analogy",
-      "title": "Three Detectives, One Investigation",
-      "content": "Three detectives search a novel for 'ABCABD'. **Detective Naive** lays the template over the text, and on any mismatch slides it one position and starts over — discarding every clue she just gathered.\n\n**Detective KMP** studies the pattern first and notices 'ABCAB' begins and ends with 'AB'. So if she matches 'ABCAB' and then fails, she resumes from pattern position 2 instead of restarting — and never re-reads a character of the novel.\n\n**Detective Rabin-Karp** turns the pattern into a numeric fingerprint, fingerprints each six-letter window, and only compares letters when the fingerprints match. Store many fingerprints in a lookup table and she checks dozens of patterns at once."
+      "caption": "The three algorithms side by side. Same problem, different preprocessing, different guarantees."
     },
     {
       "type": "explanation",
-      "title": "The Naive Algorithm: Simple and Honest",
-      "content": "The naive algorithm is worth understanding precisely because it makes the problem concrete and reveals exactly what the smarter algorithms improve upon.\n\nThe outer loop runs from position i = 0 to i = n - m (inclusive) — those are the only positions where the pattern can start and still fit inside the text. At each starting position, the inner loop compares T[i+j] with P[j] for j from 0 to m-1. If all m characters match, we record a hit. If any character mismatches, we break the inner loop and move to i+1.\n\n**Best case**: The first character of the pattern never matches any character in the text — every outer iteration does only one comparison, giving O(n) total. For example, searching for pattern 'XYZ' in a text of all 'A's.\n\n**Worst case**: Every attempt almost succeeds before failing at the last character. Classic adversarial input: text = 'AAAA...A' (n A's) and pattern = 'AA...AB' (m-1 A's followed by B). Every starting position matches m-1 characters before the final B fails. There are roughly n-m+1 ≈ n starting positions, giving O(n·m) total comparisons. A text with n = 100,000 and m = 1,000 would need up to 100 million character comparisons.\n\n**Average case in practice**: For natural language text and patterns, the naive algorithm is often fast because mismatches tend to happen after just a few character comparisons. The O(n·m) worst case requires adversarially constructed inputs. This is why the naive algorithm is often acceptable for interactive text search in editors.\n\nThe key wasteful behaviour is that every time we slide to a new starting position, we discard all the comparison work from the previous position. If we matched 'ABCAB' and then failed at 'C' vs 'D', we know the text contains 'ABCAB' starting at position i — but the naive algorithm ignores this knowledge and restarts from zero at position i+1."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart LR\n  A[\"Text: A B C A B C A B D\\nPattern: A B C A B D\"]\n  B[\"i=0: ABCAB match, C vs D fail → slide\"]\n  C[\"i=1: B≠A → slide immediately\"]\n  D[\"i=2: C≠A → slide immediately\"]\n  E[\"i=3: ABCABD = match found!\"]\n  A --> B --> C --> D --> E",
-      "caption": "Naive algorithm slides one position at a time. At i=0 it makes 6 comparisons (5 matches, then C vs D fails) and then re-reads text it has already seen. KMP never re-reads: it keeps the text pointer at index 5 and resumes with 2 pattern characters ('AB') already matched — the same as jumping straight to alignment i=3."
-    },
-    {
-      "type": "explanation",
-      "title": "KMP: The Failure Function Idea",
-      "content": "KMP's core insight is that when a mismatch occurs at pattern position j (after successfully matching j characters), the characters T[i-j .. i-1] are already known — they equal P[0 .. j-1]. If P[0 .. j-1] contains a prefix that is also a suffix of itself, we can slide the pattern forward by the difference and resume matching from the end of that overlapping prefix, without re-examining any text characters.\n\nFormally, define the **failure function** `lps[j]` (Longest Proper Prefix which is also Suffix) as: the length of the longest proper prefix of the substring P[0..j] that is also a suffix of P[0..j]. 'Proper' means it cannot be the entire string itself.\n\nExamples:\n- P = 'ABAAB': lps = [0, 0, 1, 1, 2]\n  - lps[0] = 0 (single character, no proper prefix)\n  - lps[1] = 0 ('AB' — 'A' is a prefix but is 'A' a suffix? No, suffix is 'B')\n  - lps[2] = 1 ('ABA' — 'A' is both prefix and suffix, length 1)\n  - lps[3] = 1 ('ABAA' — 'A' matches, 'AB'/'ABA' do not match suffix 'AA'/'BAA')\n  - lps[4] = 2 ('ABAAB' — 'AB' is both prefix and suffix, length 2)\n\n- P = 'ABABCABAB': lps = [0, 0, 1, 2, 0, 1, 2, 3, 4]\n  - lps[7] = 3 means 'ABABCABA' has 'ABA' as both prefix and suffix\n  - lps[8] = 4 means 'ABABCABAB' has 'ABAB' as both prefix and suffix\n\nDuring the search phase, when a mismatch occurs at pattern index j, instead of resetting j to 0, we reset j to `lps[j-1]`. This tells us: 'the last `lps[j-1]` characters of the text that we already matched form the beginning of a potentially valid new match.' The text pointer i is never moved backwards — it only ever advances. This is why the search phase is O(n).\n\nWhy is the total work O(n)? The text pointer i increments exactly n times total. The pattern pointer j can decrease when a mismatch occurs, but it can only decrease a total number of times bounded by the total number of times it has increased. Since i increases at most n times and j increases with i, j can decrease at most n times overall. So the total number of operations in the search loop is O(n)."
-    },
-    {
-      "type": "explanation",
-      "title": "KMP: Building the Failure Function",
-      "content": "The lps array is itself built by a self-similar process — the pattern is matched against itself using the same sliding idea.\n\nWe maintain a pointer `len` representing the length of the current matching prefix-suffix, and a position pointer `i` scanning forward through the pattern starting at index 1 (lps[0] is always 0 by definition).\n\n**Case 1** — P[i] == P[len]: the current character extends the matching prefix-suffix. Set lps[i] = len + 1, then advance both i and len.\n\n**Case 2** — P[i] != P[len] and len > 0: we cannot extend the current prefix-suffix, but we do not give up immediately. We fall back: set len = lps[len-1]. This is the same prefix-suffix trick applied recursively: the current border of length `len` cannot be extended, so we try the next-longest border of that border, which is exactly `lps[len-1]`. We do NOT increment i; we try again with the shorter prefix.\n\n**Case 3** — P[i] != P[len] and len == 0: there is no prefix-suffix at position i at all. Set lps[i] = 0 and increment i.\n\nThe overall time complexity of building lps is O(m): `i` advances at most m times; `len` decreases can only happen as many times as it has increased, and it increases at most m times, so total operations are O(m).\n\nThis two-pointer self-matching is a beautiful example of using a problem's structure against itself — the same reasoning that makes the search phase efficient also makes the preprocessing efficient."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "sequenceDiagram\n  participant I as Text pointer i\n  participant J as Pattern pointer j\n  Note over I,J: i=0 j=0: T[0]=A P[0]=A match, i++ j++\n  Note over I,J: i=4 j=4: T[4]=D P[4]=C MISMATCH\n  Note over I,J: j = lps[3] = 2, i stays at 4\n  Note over I,J: i=4 j=2: T[4]=D P[2]=A MISMATCH\n  Note over I,J: j = lps[1] = 0, i stays at 4\n  Note over I,J: i=4 j=0: T[4]=D P[0]=A MISMATCH, i++\n  Note over I,J: i continues forward, j never causes i to go back",
-      "caption": "KMP mismatch handling: i never retreats. When a mismatch occurs, j falls back through the lps chain until a match is found or j reaches 0, then i advances."
-    },
-    {
-      "type": "code_example",
-      "language": "javascript",
-      "label": "Example",
-      "code": "// ── KMP: Build Failure Function (lps array) — O(m) ─────────────\nfunction buildLPS(pattern) {\n  const m = pattern.length;\n  const lps = new Array(m).fill(0);\n  // lps[0] is always 0 — no proper prefix for a single character\n  let len = 0; // length of the current longest prefix-suffix\n  let i = 1;\n\n  while (i < m) {\n    if (pattern[i] === pattern[len]) {\n      // Case 1: extend the current prefix-suffix\n      lps[i] = ++len;\n      i++;\n    } else if (len > 0) {\n      // Case 2: fall back to next shorter prefix-suffix\n      // Do NOT increment i — try again with shorter prefix\n      len = lps[len - 1];\n    } else {\n      // Case 3: no prefix-suffix possible at position i\n      lps[i] = 0;\n      i++;\n    }\n  }\n  return lps;\n}\n\n// ── KMP: Search Phase — O(n) ───────────────────────────────────\nfunction kmpSearch(text, pattern) {\n  const n = text.length, m = pattern.length;\n  if (m === 0) return [];\n  const lps = buildLPS(pattern);\n  const matches = [];\n  let i = 0; // text index — ONLY moves forward\n  let j = 0; // pattern index — can reset via lps\n\n  while (i < n) {\n    if (text[i] === pattern[j]) {\n      i++;\n      j++;\n    }\n    if (j === m) {\n      // Full match found at text index (i - j)\n      matches.push(i - j);\n      // Use lps to continue searching (handles overlapping matches)\n      j = lps[j - 1];\n    } else if (i < n && text[i] !== pattern[j]) {\n      if (j > 0) {\n        j = lps[j - 1]; // fall back without moving i\n      } else {\n        i++; // no prefix to fall back to, advance text\n      }\n    }\n  }\n  return matches;\n}\n\n// ── Worked Example ──────────────────────────────────────────────\nconst text = \"ABABDABACDABABCABAB\";\nconst pattern = \"ABABCABAB\";\n\nconst lps = buildLPS(pattern);\nconsole.log(\"LPS array:\", lps);\n// pattern: A B A B C A B A B\n// lps:   [ 0,0,1,2,0,1,2,3,4 ]\n// lps[8]=4 means 'ABABCABAB' has 'ABAB' as longest prefix=suffix\n\nconst result = kmpSearch(text, pattern);\nconsole.log(\"Matches at indices:\", result);\n// Matches at indices: [10]\n// text[10..18] = 'ABABCABAB' — verified!\n\n// Test overlapping matches:\nconsole.log(kmpSearch(\"AAAA\", \"AA\")); // [0, 1, 2]\n// At index 0: AA matches\n// After match, j = lps[1] = 1 (not 0!), so next search starts\n// with one 'A' already matched — correctly finds overlap at index 1",
-      "explanation": "The critical detail in the search: after a full match (j === m), we set j = lps[j-1], not j = 0. This allows overlapping matches to be found. For pattern 'AA' in text 'AAAA', lps = [0,1]. After a match at index 0, j resets to lps[1] = 1, meaning we start the next attempt already having matched one 'A' — the second character of the previous match serves as the first character of the next. This yields matches at indices 0, 1, and 2."
-    },
-    {
-      "type": "explanation",
-      "title": "Rabin-Karp: Turning Strings into Numbers",
-      "content": "KMP achieves O(n+m) by being clever about mismatch handling. Rabin-Karp achieves the same expected complexity with a completely different strategy: **avoid character-by-character comparison almost entirely by hashing**.\n\nThe central idea: if we had a hash function H such that H(window) == H(pattern) implies window == pattern, we could simply compute hashes and compare integers instead of strings. Comparing two integers is O(1); comparing two strings is O(m). The challenge is computing the hash of each new window quickly as the window slides one position to the right.\n\n**Polynomial rolling hash**: Represent a string s[0..m-1] as a polynomial evaluated at base b, modulo a large prime q:\n\n`H = (s[0] * b^(m-1) + s[1] * b^(m-2) + ... + s[m-1] * b^0) mod q`\n\nWhen we slide one position right — removing s[0] and adding s[m] — the new hash is:\n\n`H_new = ((H_old − s[0] · b^(m−1)) · b + s[m]) mod q`\n\nThis is O(1) per slide: subtract the contribution of the character leaving the window (scaled by its position weight `b^(m-1)`), multiply by b to shift all remaining contributions left by one position, then add the new character. We precompute `b^(m-1) mod q` once in O(m), then each slide is O(1).\n\n**Hash collisions**: Two different strings can have the same hash value. A hash match is a **necessary but not sufficient** condition for a real match. So when hashes match, we do a full O(m) character comparison to confirm. If the hash is good, collisions are rare, and the verification step costs nearly nothing amortised. For random-looking input and a prime q ≈ 10⁹, the expected number of false positives is about n/q — negligible. But a *fixed*, publicly known base and modulus can be attacked: an adversary can craft many colliding windows and force O(n·m) verification work. Defences: pick the base at random at startup (the analysis Rabin and Karp actually gave assumes randomness), or use two independent moduli (double hashing).\n\n**Multi-pattern advantage**: Rabin-Karp shines when searching for k patterns simultaneously. Precompute all k pattern hashes and store them in a hash set. For each window, compute the rolling hash and check set membership in O(1). A single O(n) pass through the text finds all occurrences of any pattern — whereas running KMP k times would cost O(k·n). Fingerprinting fixed-length windows like this appears in some signature scanners, although most production engines (ClamAV, Snort, Suricata) rely on Aho-Corasick-style automata instead."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart LR\n  A[\"Pattern: ABC\\nHash = 42891\"]\n  B[\"Window 1: ABX\\nHash = 51023\\n42891 ≠ 51023 skip\"]\n  C[\"Window 2: BXY\\nRolling update O(1)\\nHash = 33017 skip\"]\n  D[\"Window 3: XYA\\nRolling update O(1)\\nHash = 11442 skip\"]\n  E[\"Window k: ABC\\nHash = 42891\\nMATCH confirm chars\"]\n  A --> B --> C --> D --> E",
-      "caption": "Rabin-Karp slides a window of length m across the text. Each update is O(1) via rolling hash; only hash matches trigger the O(m) character verification."
-    },
-    {
-      "type": "code_example",
-      "language": "javascript",
-      "label": "Example",
-      "code": "// ── Rabin-Karp Rolling Hash — O(n+m) expected ─────────────────\nconst BASE = 131;            // > alphabet size of typical text; any odd base works\nconst MOD = 1_000_000_007;   // large prime\n// Keep every intermediate value below 2^53 (Number.MAX_SAFE_INTEGER):\n// hash < 1e9 and code < 65,537, so hash * BASE and code * highPow stay < 2^53.\nconst code = (s, k) => s.charCodeAt(k) + 1; // UTF-16 unit + 1, never 0\n\nfunction rabinKarp(text, pattern) {\n  const n = text.length, m = pattern.length;\n  const matches = [];\n  if (m === 0 || m > n) return matches;\n\n  // Precompute BASE^(m-1) mod MOD — the weight of the leftmost character\n  let highPow = 1;\n  for (let k = 0; k < m - 1; k++) highPow = (highPow * BASE) % MOD;\n\n  // Initial hashes of the pattern and the first window\n  let patHash = 0, winHash = 0;\n  for (let k = 0; k < m; k++) {\n    patHash = (patHash * BASE + code(pattern, k)) % MOD;\n    winHash = (winHash * BASE + code(text, k)) % MOD;\n  }\n\n  for (let i = 0; i <= n - m; i++) {\n    // Hash match is necessary, not sufficient: verify to rule out collisions\n    if (winHash === patHash && text.startsWith(pattern, i)) matches.push(i);\n\n    if (i < n - m) {\n      // Remove text[i] (weight BASE^(m-1)); + MOD keeps the value non-negative\n      winHash = (winHash - (code(text, i) * highPow) % MOD + MOD) % MOD;\n      // Shift left one position and add text[i + m]\n      winHash = (winHash * BASE + code(text, i + m)) % MOD;\n    }\n  }\n  return matches;\n}\n\nconsole.log(rabinKarp(\"abcababcabc\", \"abc\")); // [0, 5, 8]\nconsole.log(rabinKarp(\"aaaaaa\", \"aa\"));       // [0, 1, 2, 3, 4] — overlaps\nconsole.log(rabinKarp(\"Hello World\", \"World\")); // [6] — any characters\n\n// ── Multi-pattern: k patterns of the same length m, one pass ──\nfunction rabinKarpMulti(text, patterns) {\n  const m = patterns[0].length;\n  if (m === 0 || patterns.some(p => p.length !== m)) throw new Error('equal, non-empty lengths');\n  const hashOf = (s, from) => {\n    let h = 0;\n    for (let k = from; k < from + m; k++) h = (h * BASE + code(s, k)) % MOD;\n    return h;\n  };\n  const byHash = new Map();                 // hash -> patterns (several may collide)\n  for (const p of patterns) {\n    const h = hashOf(p, 0);\n    if (!byHash.has(h)) byHash.set(h, []);\n    byHash.get(h).push(p);\n  }\n  let highPow = 1;\n  for (let k = 0; k < m - 1; k++) highPow = (highPow * BASE) % MOD;\n\n  const found = [];\n  if (text.length < m) return found;\n  let h = hashOf(text, 0);\n  for (let i = 0; i + m <= text.length; i++) {\n    for (const p of byHash.get(h) ?? []) {   // O(1) expected lookup\n      if (text.startsWith(p, i)) found.push([i, p]);\n    }\n    if (i + m < text.length) {\n      h = (h - (code(text, i) * highPow) % MOD + MOD) % MOD;\n      h = (h * BASE + code(text, i + m)) % MOD;\n    }\n  }\n  return found;\n}\nconsole.log(rabinKarpMulti(\"the cat sat on the mat\", [\"cat\", \"mat\", \"dog\"]));\n// [[4, 'cat'], [19, 'mat']]",
-      "explanation": "Three JavaScript-specific details carry the correctness. (1) **Negative remainders**: JavaScript's `%` takes the sign of the left operand, so after subtracting the outgoing character we add `MOD` before the final `% MOD`. (2) **Safe integers**: Numbers are doubles, exact only up to 2⁵³ ≈ 9·10¹⁵. Every product here is (value < 10⁹) × (value < 65,537), so it stays exact; multiplying two full residues (~10¹⁸) would silently lose precision — use `BigInt` or a smaller modulus if you need that. (3) **Character codes**: mapping with `charCodeAt + 1` works for any text and never maps a character to 0. (The original version mapped `'a'` to 1 via `charCodeAt - 96`, which made uppercase letters and spaces negative and caused real matches to be missed — e.g. it found nothing for 'World' in 'Hello World'.) The multi-pattern version stores a *list* per hash because two different patterns can collide."
-    },
-    {
-      "type": "explanation",
-      "title": "Choosing the Right Algorithm: A Decision Framework",
-      "content": "All three algorithms solve the same problem but with different trade-offs. Here is a practical decision framework:\n\n**Use naive search when:**\n- The pattern is very short (m ≤ 10) and the text is small. The O(m·n) cost is negligible.\n- You want the simplest possible code with no risk of off-by-one errors in the failure function.\n- The text comes from natural language and mismatches happen early on average (making the effective complexity much better than O(n·m)).\n- You need to ship in five minutes.\n\n**Use KMP when:**\n- You need a worst-case guarantee of O(n+m) — for example, when the input might be adversarially constructed (a fuzzer, a competitive programming problem, or a security-critical application).\n- You are searching for a single pattern.\n- Memory is tight — KMP only needs O(m) extra space for the lps array.\n- You want to understand the algorithm that interviewers ask about most frequently for string matching.\n\n**Use Rabin-Karp when:**\n- You are searching for **multiple patterns** simultaneously — Rabin-Karp's hash-set approach handles k patterns in one pass instead of k separate passes.\n- The pattern is long, making even rare hash collisions cheap relative to the O(m) verification cost.\n- You need to detect approximate matches or plagiarism (by comparing hashes of overlapping chunks — rsync's rolling checksum for delta transfer and content-defined chunking in deduplicating backup tools such as restic and Borg are built on rolling hashes).\n- You can tolerate expected rather than worst-case complexity.\n\n**Beyond these three** — for extremely demanding applications, the **Aho-Corasick** algorithm generalises KMP to multi-pattern search with a guaranteed O(n + total_pattern_length + number_of_matches) complexity. It builds a finite automaton from all patterns and processes the text in a single linear scan. Antivirus engines, network intrusion detection systems, and Grep's `--fixed-strings` mode use variants of this approach when dealing with thousands of patterns."
-    },
-    {
-      "type": "explanation",
-      "title": "Real-World Applications and Complexity Analysis in Depth",
-      "content": "**DNA sequencing**: The human genome has about 3.2 billion base pairs (characters from the alphabet {A, T, C, G}). Finding a gene or a mutation marker (pattern length m = 20–1000 bp) requires O(n) algorithms — naive would be too slow even on modern hardware. BLAST (Basic Local Alignment Search Tool), used by every biology lab in the world, uses heuristics built on these ideas.\n\n**Text editors and search tools**: GNU `grep` uses a Boyer-Moore variant for a single fixed string (sub-linear on average, because it can skip ahead by up to m characters per step) and Commentz-Walter / Aho-Corasick-style automata for many strings with `-F`. VS Code's search across files is powered by ripgrep, whose literal search uses SIMD-accelerated `memchr` and the Teddy multi-pattern algorithm.\n\n**Network intrusion detection**: Snort and Suricata match network packets against thousands of signatures in real time. Every packet traversing the wire is checked against every signature — a classic multi-pattern problem where Aho-Corasick (built on the same failure-function idea as KMP) is the standard solution.\n\n**Plagiarism detection**: document-fingerprinting schemes such as *winnowing* (used by Stanford's MOSS code-plagiarism detector) hash every overlapping k-gram with a rolling hash, keep a small subset of the hashes as the document's fingerprint, and compare fingerprints against a database. This is Rabin-Karp's rolling hash applied at scale.\n\n**Amortised analysis revisited**: The O(n) search bound for KMP is an amortised argument. In any single iteration of the search loop, j might decrease many times before finding a match. But across the entire search, j can decrease at most as many times as it has increased, and it increases at most n times (once per character matched). This 'tokens' argument — assign one token each time j increases, spend one each time it decreases — proves the total work is O(n). Recognising amortised arguments is a key skill for algorithm analysis beyond string matching.\n\n**Space complexity**: Naive needs O(1) extra space. KMP needs O(m) for the lps array. Rabin-Karp needs O(1) extra space beyond storing the hashes. For very large patterns stored in streaming form, Rabin-Karp's O(1) space advantage can matter."
+      "title": "Choosing an algorithm",
+      "content": "| Use | When |\n|---|---|\n| **Built-in** (`indexOf`, `includes`) | almost always in production code: engines use tuned searches |\n| **Naive** | short patterns, small or natural text, simplest code |\n| **KMP** | you need an O(n + m) **worst-case** guarantee, e.g. inputs crafted to be slow (from attackers or a **fuzzer**, a tool that generates random inputs to find bugs); single pattern; O(m) extra memory |\n| **Rabin-Karp** | **many patterns** of one length in one pass; rolling fingerprints of overlapping chunks (rsync, deduplicating backups); expected rather than worst-case time is acceptable |\n\nExtra memory: naive O(1), KMP O(m) for lps, Rabin-Karp O(1) beyond the hashes.\n\n**Beyond these three:** **Aho-Corasick** extends KMP's fallback idea to many patterns at once, in guaranteed O(n + total pattern length + number of matches). It builds a **finite automaton** (a machine that reads one character at a time and moves between a fixed set of states, see [Finite Automata](/phase/phase12/finite-automata)) from all patterns and reads the text once."
     },
     {
       "type": "diagram",
       "mermaid": "flowchart TD\n  A[\"Need string matching\"]\n  A --> B{\"Single or\\nmultiple patterns?\"}\n  B --> |\"Single\"| C{\"Worst-case\\nguarantee needed?\"}\n  B --> |\"Multiple k patterns\"| D[\"Rabin-Karp multi\\nor Aho-Corasick\\nO(n + total_len)\"]\n  C --> |\"Yes\"| E[\"KMP\\nO(n+m) guaranteed\"]\n  C --> |\"No, small input\"| F[\"Naive\\nO(n*m) simple\"]",
-      "caption": "Algorithm selection decision tree for the algorithms in this chapter. KMP is the textbook answer when you need a worst-case guarantee; for multi-pattern search, Aho-Corasick (guaranteed) or Rabin-Karp (expected) wins. In production code, call the built-in (`indexOf`, `includes`) first — engines already use tuned Boyer-Moore-style searches."
-    },
-    {
-      "type": "explanation",
-      "title": "Boyer-Moore, Z-Algorithm, and What Built-ins Actually Do",
-      "content": "Two more algorithms round out what an engineer is expected to recognise.\n\n**Boyer-Moore** (1977) compares the pattern **right to left**. On a mismatch, the *bad-character rule* shifts the pattern so the offending text character lines up with its last occurrence in the pattern (or skips past it entirely if it does not occur), and the *good-suffix rule* reuses a matched suffix much like KMP reuses a prefix. With a large alphabet, most mismatches allow a jump of nearly m characters, so typical searches examine only about n/m text characters — **sub-linear**. **Horspool's** simplification keeps only the bad-character table and is what many libraries use; full Boyer-Moore with the good-suffix rule is O(n + m) worst case for finding the first match.\n\n**Z-algorithm**: compute `Z[i]` = length of the longest substring starting at i that is also a prefix of the string, in O(n). Running it on `pattern + '\\u0000' + text` (a separator that occurs in neither) finds every i where `Z[i] === m` — an O(n + m) alternative to KMP that many people find easier to derive.\n\n**What to use in JavaScript**: `text.indexOf(p)`, `includes`, and `split` are implemented natively. V8 picks a strategy by pattern length — a simple linear scan for very short patterns, Boyer-Moore-Horspool, and full Boyer-Moore when Horspool is doing badly — so hand-written KMP in JS is almost always *slower* than the built-in. Write KMP when you need its specific guarantees or its lps table (periodicity, borders, streaming), or in an interview."
-    },
-    {
-      "type": "explanation",
-      "title": "Common Mistakes and Edge Cases to Watch",
-      "content": "**Off-by-one in naive search**: The outer loop should run `i <= n - m`, not `i < n`. If you use `i < n`, you check starting positions where the pattern cannot possibly fit and risk reading out of bounds.\n\n**Forgetting lps[0] = 0**: The failure function always sets lps[0] = 0 because a single character has no proper prefix. Starting the build loop at i = 1 is correct — start at i = 0 and you immediately cause an off-by-one in the two-pointer logic.\n\n**The fallback chain in buildLPS**: When P[i] != P[len] and len > 0, the correct action is `len = lps[len - 1]`, NOT `len = 0`. Jumping directly to 0 would miss valid shorter prefix-suffixes and produce an incorrect lps table. This is the most common KMP bug.\n\n**Overlapping matches**: After finding a match at position i-j in KMP, the code must set `j = lps[j-1]` to continue searching for the next match. Setting `j = 0` would miss overlapping occurrences. For pattern 'ABA' in text 'ABABA', there are two overlapping matches at indices 0 and 2.\n\n**Negative modulo in Rabin-Karp**: Most languages (Python is an exception) allow `%` to return negative values when the left operand is negative. When removing the leftmost character's contribution, the subtraction can underflow. Always add MOD before taking `% MOD`: `(hash - contribution + MOD) % MOD`.\n\n**Hash collisions producing false positives**: Rabin-Karp must always verify a hash match with direct character comparison. Skipping verification (treating a hash match as a guaranteed string match) is a correctness bug that can silently return wrong results or be exploited for denial-of-service attacks (by crafting inputs that cause many collisions).\n\n**Empty pattern**: Both KMP and Rabin-Karp should handle m = 0 as a special case. An empty pattern technically matches at every position, but most implementations return either an empty list or [0] — clarify the expected behaviour before implementing."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart LR\n  A[\"Pattern: ABABCABAB\"]\n  B[\"lps: 0,0,1,2,0,1,2,3,4\"]\n  C[\"Mismatch at j=4 after matching ABAB\"]\n  D[\"j = lps[3] = 2\\nAB already matched\"]\n  E[\"Resume from j=2\\ni unchanged\"]\n  A --> B --> C --> D --> E",
-      "caption": "LPS fallback in action: a mismatch at j=4 (the 'C' position) falls back to j=lps[3]=2, meaning the 'AB' we matched at positions 0-1 is still valid — the pattern pointer jumps back inside the pattern, not to zero."
+      "caption": "A decision tree for this chapter’s algorithms. In production JavaScript, try the built-in first."
     },
     {
       "type": "callout",
       "variant": "tip",
-      "content": "**Interview insights and exam traps**: KMP is the canonical O(n+m) answer, and the most common follow-up is 'explain the failure function' — practice the definition out loud: 'lps[j] is the length of the longest proper prefix of pattern[0..j] that is also a suffix,' then trace a small example like 'ABABC': lps = [0,0,1,2,0]. For Rabin-Karp, always mention collisions and verification. Finally: naive search is not wrong — for small patterns on natural text it is often faster in practice than KMP due to lower constant factors and cache friendliness."
+      "title": "What this means for interviews",
+      "content": "- KMP is the classic O(n + m) answer. The usual follow-up is \"explain the failure function\". Say the definition aloud: \"lps[j] is the length of the longest proper prefix of P[0..j] that is also a suffix\", then trace a small pattern such as ABCABD → [0, 0, 0, 1, 2, 0].\n- For Rabin-Karp, always mention collisions and the letter-by-letter check.\n- Naive search is not wrong: on short patterns and natural text it is often faster than KMP in practice, thanks to simpler code and better cache use.\n- State the index base and loop bounds out loud: `i <= n - m` is a frequent off-by-one."
+    },
+    {
+      "type": "explanation",
+      "title": "Common mistakes and edge cases",
+      "content": "- **Naive loop bound:** `i <= n - m`, not `i < n`.\n- **Starting the lps loop at i = 0:** lps[0] is 0 by definition; the loop starts at 1.\n- **`len = 0` instead of `len = lps[len - 1]`** in the lps builder: the most common KMP bug.\n- **`j = 0` after a match:** misses overlaps. ABA in ABABA has matches at 0 and 2.\n- **Negative modulo:** in most languages (Python is an exception) `%` can return a negative number. Write `(hash - contribution + MOD) % MOD`.\n- **Skipping the check after a hash match:** wrong results, and an opening for a **denial-of-service** attack (input crafted to make the server do huge amounts of work).\n- **Empty pattern:** it \"matches\" everywhere. Implementations return [] or [0]; agree on the behaviour before coding."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: Boyer-Moore, the Z-algorithm and what built-ins do",
+      "content": "**Boyer-Moore** (1977) compares the pattern **right to left**. On a mismatch, the *bad-character rule* shifts the pattern so the mismatched text character lines up with its last occurrence in the pattern, or past it if it does not occur. The *good-suffix rule* reuses a matched suffix, much as KMP reuses a prefix. With a large alphabet most mismatches allow a jump of nearly m, so a typical search reads only about n/m text characters: **sub-linear**, fewer steps than the text has characters. **Horspool's** simplification keeps only the bad-character table and is what many libraries use. Full Boyer-Moore with the good-suffix rule is O(n + m) in the worst case for finding the first match.\n\n**Z-algorithm:** compute Z[i] = the length of the longest substring starting at i that is also a prefix of the string, in O(n). Run it on `pattern + '\\u0000' + text` (a separator that appears in neither); every i with Z[i] = m is a match. It is an O(n + m) alternative to KMP that many people find easier to derive.\n\n**JavaScript built-ins:** `indexOf`, `includes` and `split` are native. V8 (the engine in Node.js and Chrome) picks a strategy by pattern length: a simple scan for very short patterns, Boyer-Moore-Horspool, and full Boyer-Moore when Horspool does badly (as of 2026; check the V8 source). Hand-written KMP in JS is almost always *slower* than the built-in. Write KMP when you need its guarantee or its lps table, or in an interview."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: string matching in real systems",
+      "content": "- **DNA**: the human genome is about 3.2 billion letters from {A, C, G, T}. BLAST (Basic Local Alignment Search Tool), used in biology labs everywhere, finds short exact \"seed\" matches first and extends them, using heuristics built on these ideas.\n- **grep and editors**: GNU `grep` uses a Boyer-Moore variant for one fixed string, and Commentz-Walter or Aho-Corasick-style automata for many strings with `-F`. VS Code's search runs ripgrep, whose literal search uses **SIMD** (one CPU instruction working on many bytes at once) in `memchr` (a fast \"find this byte\" routine) and the Teddy multi-pattern algorithm.\n- **Intrusion detection**: Snort and Suricata check network packets against thousands of signatures in real time, a multi-pattern problem where Aho-Corasick is the standard tool. Virus scanners such as ClamAV also rely mostly on Aho-Corasick-style automata.\n- **Plagiarism detection**: *winnowing*, used by Stanford's MOSS, hashes every overlapping **k-gram** (substring of k characters) with a rolling hash, keeps a small subset as the document's fingerprint, and compares fingerprints. This is Rabin-Karp's rolling hash at scale. rsync's delta transfer and backup tools such as restic and Borg also use rolling hashes to find matching chunks."
     },
     {
       "type": "key_takeaways",
       "items": [
-        "**Naive string matching** is O(n·m) worst case — fine for small or typical inputs, catastrophically slow on adversarial ones like 'AAAA…' text with an 'AAA…B' pattern.",
-        "**KMP** builds the **lps (failure function) array** in O(m): lps[j] is the length of the longest proper prefix of P[0..j] that is also a suffix. On a mismatch, j falls back to lps[j-1] instead of 0.",
-        "**The text pointer i in KMP never moves backward**, so the search phase is O(n); j can decrease at most as many times as it has increased (amortised O(n)).",
-        "**Rabin-Karp** uses a **polynomial rolling hash**, updated in O(1) per slide; hash matches are verified in O(m) — expected O(n+m), worst case O(n·m) with adversarial collisions.",
-        "Rabin-Karp's collision bound assumes a **random** base/modulus — a fixed public one can be attacked to force O(n·m) verification; randomise the base or use double hashing.",
-        "**Rabin-Karp excels at multi-pattern search**: precompute all k pattern hashes into a hash set, then one O(n) text scan checks every window against all k patterns simultaneously — far better than k separate O(n) KMP passes.",
-        "**Common bugs**: forgetting `+ MOD` before `% MOD` in Rabin-Karp subtraction; using `len = 0` instead of `len = lps[len-1]` in KMP's lps builder; setting j = 0 after a KMP match (misses overlapping occurrences — always use `j = lps[j-1]`); bounding the naive outer loop at `i < n` instead of `i <= n - m`; in JavaScript, also keep rolling-hash products below 2⁵³ and never map characters to 0 or negative codes.",
-        "**Production reality**: grep uses a Boyer-Moore variant (≈ n/m characters examined — sub-linear!) and V8's `indexOf` uses Boyer-Moore-Horspool for longer patterns, so prefer the built-in in JS; antivirus tools use Aho-Corasick for thousands of patterns."
+        "**Naive** search is O(n·m) in the worst case (text AAAA…, pattern AA…AB). On our example it made 14 comparisons; it is fine for short patterns and natural text.",
+        "**KMP** precomputes **lps** in O(m): lps[j] is the length of the longest proper prefix of P[0..j] that is also a suffix. For ABCABD it is [0, 0, 0, 1, 2, 0].",
+        "On a mismatch at j > 0, KMP sets **j = lps[j − 1]** and the **text pointer i never moves back**, so the search is O(n) (amortised: j cannot fall more often than it rose). Our example: 10 comparisons.",
+        "After a full match, set j = lps[m − 1], not 0, to find **overlapping** matches.",
+        "**Rabin-Karp** compares hashes of windows; a **rolling hash** updates in O(1) per slide. Hash equality is necessary but not sufficient, so verify the letters. Expected O(n + m), worst case O(n·m).",
+        "A fixed public base and modulus can be attacked; randomise the base or use double hashing. Rabin-Karp shines at **many patterns** of one length in one pass.",
+        "Common bugs: `len = 0` instead of `len = lps[len - 1]`, `j = 0` after a match, loop bound `i < n`, missing `+ MOD` before `% MOD`, products above 2⁵³ in JavaScript, mapping characters to 0 or negative codes.",
+        "In production use the built-in (`indexOf`): V8 uses Boyer-Moore-Horspool-style searches. Aho-Corasick handles thousands of patterns with a worst-case guarantee."
       ]
     }
   ],
@@ -135,7 +352,7 @@
         "O(m²)"
       ],
       "correct": 0,
-      "explanation": "The naive algorithm tries all n−m+1 starting positions and does up to m comparisons at each. The adversarial case is text='AAAA...A' and pattern='AAA...AB': m-1 characters match at every position before failing. This gives (n-m+1)·m ≈ O(n·m) total comparisons."
+      "explanation": "Naive search tries all n − m + 1 start positions and makes up to m comparisons at each. The worst case is text AAAA…A with pattern AA…AB: m − 1 characters match at every start before the final B fails, about (n − m + 1)·m comparisons, so O(n·m)."
     },
     {
       "id": "q2",
@@ -148,7 +365,7 @@
         "The index in the text where the pattern last failed to match"
       ],
       "correct": 1,
-      "explanation": "lps[j] is the length of the longest proper prefix of the substring pattern[0..j] that is simultaneously a suffix of the same substring. 'Proper' means it cannot be the entire string. This value tells KMP where to resume matching after a mismatch at position j+1: reset j to lps[j] and continue without retreating the text pointer."
+      "explanation": "lps[j] is the length of the longest proper prefix of pattern[0..j] that is also a suffix of it (\"proper\" = not the whole string). After a mismatch at pattern position j + 1, KMP sets j to lps[j] and continues without moving the text pointer back. For ABCABD, lps[4] = 2 because ABCAB starts and ends with AB."
     },
     {
       "id": "q3",
@@ -174,7 +391,7 @@
         "i skips forward by m positions to the next candidate"
       ],
       "correct": 2,
-      "explanation": "The text pointer i in KMP never moves backward — it only ever advances. When a mismatch occurs at pattern position j, only j is updated (set to lps[j-1]). The text pointer i stays where it is. This is the core reason the search phase is O(n): i moves forward exactly n times total across the entire search, giving a linear bound."
+      "explanation": "The text pointer i in KMP never moves back. On a mismatch at pattern position j > 0 only j changes, to lps[j − 1]. In the chapter’s example, after C ≠ D at i = 5, j became 2 and i stayed 5. Because i only moves forward, the search is O(n)."
     },
     {
       "id": "q5",
@@ -213,7 +430,7 @@
         "To update the lps failure function for subsequent searches"
       ],
       "correct": 1,
-      "explanation": "Hash collisions occur when two different strings produce the same hash value. A hash match means the strings might be equal, but not certainly. The O(m) character verification step confirms true matches and rejects false positives. With a good hash function and large prime modulus, collisions are rare, so the amortised cost of verification is negligible. Skipping this step would produce incorrect results."
+      "explanation": "Two different strings can have the same hash (a collision). With q = 101, ABCABD and ABDACD both hash to 5 in the chapter’s teaching hash. A hash match means \"maybe equal\", so the O(m) letter check confirms real matches. With a good hash and a large prime modulus collisions are rare, so the checks cost little in total. Skipping them gives wrong results."
     },
     {
       "id": "q8",
@@ -235,11 +452,11 @@
       "options": [
         "The loop runs forever because i never increments",
         "lps[0] gets overwritten with an incorrect value",
-        "The algorithm becomes O(m^2) instead of O(m)",
+        "The algorithm becomes O(m²) instead of O(m)",
         "Valid shorter prefix-suffix matches are missed, producing an incorrect lps array that causes KMP to skip real matches"
       ],
       "correct": 3,
-      "explanation": "When len > 0 and a mismatch occurs, there may be a shorter prefix-suffix that still holds. For example, if len=4 and P[i] != P[4], maybe len=2 still works (lps[3] might be 2). Setting len=0 immediately discards this possibility and may produce lps values that are too small. A wrong lps table causes KMP to either miss valid matches or perform more comparisons than necessary. The fallback chain len = lps[len-1] correctly tries all shorter prefix-suffix lengths."
+      "explanation": "When len > 0 and a mismatch occurs, a shorter prefix-suffix may still work. For example, if len = 4 and P[i] != P[4], maybe len = 2 still works (lps[3] might be 2). Setting len = 0 throws that away and gives lps values that are too small. A wrong table makes KMP fall back too far and miss real matches. The chain len = lps[len − 1] tries every shorter length in turn."
     },
     {
       "id": "q10",
