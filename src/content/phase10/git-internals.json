@@ -4,120 +4,450 @@
   "phase": 10,
   "week": 36,
   "icon": "gear",
-  "tagline": "Understand Git's object model — blobs, trees, commits, and the DAG — so merges, rebases, and refs are never magic again.",
-  "readTime": "~19 min",
+  "tagline": "Build a tiny repository command by command and watch Git create blobs, trees and commits, move branch pointers, merge, rebase and recover \"lost\" work.",
+  "readTime": "~17 min",
   "sections": [
     {
       "type": "intro",
-      "content": "Most developers treat Git as a black box: `git add`, `git commit`, `git push`, and pray. When something goes wrong — a detached HEAD, a failed rebase, a 'not a fast-forward' error — they reach for Stack Overflow rather than understanding what actually happened. But Git's apparent complexity is a facade over a remarkably elegant design. Once you see the underlying structure, those cryptic error messages stop being scary and start being informative.\n\nAt its core, Git is a **content-addressable object store** sitting inside the `.git` directory of every repository. Every piece of data Git tracks is stored as one of exactly four object types: a **blob** (raw file content), a **tree** (directory listing), a **commit** (snapshot plus metadata), or a **tag** (annotated pointer). Every object is identified by a hash of its own content (SHA-1 by default, SHA-256 in newer repositories) — identical content always produces the same ID, and for all practical purposes different content never does.\n\nOn top of that object store sit three more ideas: a **commit DAG** (each commit points to its parents), **refs** (branches, tags and `HEAD` as lightweight named pointers into the graph) and the **staging area** (the snapshot you build with `git add`). Once you hold these, merge conflicts, rebases, cherry-picks and reflog recovery become logical consequences of a simple data model."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart TD\n    WD[\"Working Directory\\nfiles on disk\"]\n    IDX[\"Staging Area / Index\\nnext snapshot draft\"]\n    OBJ[\"Object Store\\n.git/objects\"]\n    BLOB[\"blob\\nraw file content\"]\n    TREE[\"tree\\ndirectory listing\"]\n    CMT[\"commit\\ntree + parent + message\"]\n    REF[\"refs / HEAD\\nnamed pointers\"]\n    WD -->|\"git add\"| IDX\n    IDX -->|\"git commit\"| OBJ\n    OBJ --> BLOB\n    OBJ --> TREE\n    OBJ --> CMT\n    CMT -->|\"pointed to by\"| REF",
-      "caption": "Git's three-stage architecture: working directory feeds into the staging area, which crystallises into the object store. Refs are lightweight pointers into the commit DAG."
+      "content": "Most developers use Git as a black box: `git add`, `git commit`, `git push`, and hope. Then a message like *\"You are in 'detached HEAD' state\"* or *\"not a fast-forward\"* appears, and it feels like magic gone wrong.\n\nUnderneath, Git is a small, simple design: a store of objects named by their content, plus a few named pointers. In this chapter you build a tiny repository one command at a time and see exactly which objects and pointers each command creates. Then the scary messages become plain descriptions of the data.\n\nYou need two earlier ideas: a **hash function** turns any input into a fixed-size fingerprint ([Hash Tables](/phase/phase3/hash-tables)), and a **graph** is nodes joined by edges ([Graphs](/phase/phase3/graphs)). Cryptographic hashes such as SHA-1 are covered properly in [Hashing & Digital Signatures](/phase/phase16/hashing-and-digital-signatures); here you only need: same content, same fingerprint; different content, different fingerprint."
     },
     {
       "type": "analogy",
-      "title": "A Library with Immutable, Fingerprinted Books",
-      "content": "Imagine a library where every book's catalogue number is a fingerprint of its exact content: change one character and the number changes, and identical books share one slot. That is Git's **object store**.\n\nA **commit** is a dated catalogue card: 'the shelves looked like *this tree* (XYZ), following on from card *ABC*'. The cards, each pointing back to its predecessor, form the **commit DAG**. **Branches** are sticky notes on a card that move forward when you commit; **HEAD** is the note saying which sticky note you are looking at (in detached HEAD it points straight at a card). The **staging area** is the shelf you arrange with `git add` before `git commit` photographs it."
+      "title": "A library where every book is named by its content",
+      "content": "Imagine a library where a book's catalogue number is a fingerprint of its exact text. Change one letter and the number changes; two identical books share one number and one shelf slot. That is Git's **object store**.\n\nA **commit** is a dated catalogue card: \"the shelves looked like *this* on this day, and the card before this one was *that*\". Each card points back to the previous card. A **branch** is a sticky note on the newest card of one line of work; it moves to each new card you add. **HEAD** is a note saying which sticky note you are using right now."
     },
     {
       "type": "explanation",
-      "title": "The Four Object Types: Blobs, Trees, Commits, Tags",
-      "content": "Everything Git stores is one of four object types. Understanding each type precisely is the key to understanding all Git behaviour.\n\n**Blobs** are the simplest type: a blob stores raw file content and nothing else. No filename. No path. No permissions. Just bytes. The SHA-1 of a blob is computed from the string `blob <length>\\0<content>`. Because the identity is derived from content alone, two files in completely different directories with identical content produce exactly one blob object. This is how Git achieves storage efficiency without explicit deduplication logic — deduplication is a mathematical consequence of content-addressing.\n\n**Trees** represent directories. A tree object contains a list of entries, where each entry has three fields: a **mode** (`100644` regular file, `100755` executable, `120000` symlink, `040000` subdirectory, `160000` submodule commit — Git tracks only the executable bit, not full Unix permissions), a **name** (the filename or directory name), and a **SHA-1** pointing to either a blob (for a file) or another tree (for a subdirectory). Crucially, a tree does not store file contents directly — it just points to blobs. And because trees are also content-addressed, an unchanged subdirectory's tree SHA stays the same across commits. Git only writes new tree objects for directories that actually changed.\n\n**Commits** are the objects most developers are familiar with, but their internal structure is worth knowing precisely. A commit object contains: a pointer to the **root tree** (the top-level directory snapshot), one or more **parent commit** SHA-1s (zero for the initial commit, one normally, two or more for merge commits), **author** name/email/timestamp, **committer** name/email/timestamp (can differ from author after rebasing or cherry-picking), and the **commit message**. The commit's own SHA-1 is derived from all of this content. Change anything — even the message, even the timestamp — and you get a different SHA-1. This is why every rebased or amended commit gets a new hash: a rebase changes the parent pointer (and committer timestamp), an amend changes the tree, message, or committer timestamp — so the hash changes even when the file contents are identical.\n\n**Tags** come in two varieties. A **lightweight tag** is simply a refs file pointing to a commit SHA — no object is created. An **annotated tag** creates an actual `tag` object in the object store containing: the target object's SHA-1, the target type (usually 'commit'), the tag name, the tagger identity, a timestamp, and a message. Annotated tags (and commits) can be signed with GPG, SSH, or X.509 keys, making them cryptographically verifiable release markers. Use annotated tags for releases; lightweight tags for temporary local bookmarks."
+      "title": "Four words first",
+      "content": "Everything Git knows lives in a hidden `.git` folder at the top of your project. Four words describe what is inside:\n\n| Term | Plain meaning |\n|---|---|\n| **Object** | one stored item: a file's content, a folder listing, or a commit. Objects never change once written. |\n| **Hash** (also called the **SHA**) | the object's name: a fingerprint computed from its content with the SHA-1 algorithm, written as 40 hex characters. People usually type the first 7, e.g. `8d0e412`. |\n| **Ref** (reference) | a human-friendly name pointing to a commit's hash. A branch such as `main` is a ref. |\n| **Index** (also called the **staging area**) | the draft of your next commit, built with `git add`. |\n\nBecause an object is named by its content, the same content always gets the same hash on every computer. This is called **content addressing**."
     },
     {
-      "type": "diagram",
-      "mermaid": "flowchart TD\n    C[\"commit object\\ntree: abc123\\nparent: def456\\nauthor: Ada\"]\n    T[\"tree object\\nREADME.md -> blob 111\\nsrc/ -> tree 222\"]\n    B1[\"blob 111\\nRaw README content\"]\n    T2[\"tree 222\\nmain.js -> blob 333\"]\n    B2[\"blob 333\\nRaw main.js content\"]\n    C --> T\n    T --> B1\n    T --> T2\n    T2 --> B2",
-      "caption": "A single commit points to a root tree. The tree points to blobs (files) and sub-trees (subdirectories). Every object is identified by its SHA-1 hash."
+      "type": "walkthrough",
+      "title": "Building a tiny repository, step by step",
+      "caption": "Boxes appear when Git creates them. Arrows are stored pointers: a commit points to its tree and to its parent, a branch points to a commit, HEAD points to a branch.",
+      "nodes": [
+        {
+          "id": "main",
+          "label": "main",
+          "sub": "branch",
+          "x": 90,
+          "y": 40
+        },
+        {
+          "id": "head",
+          "label": "HEAD",
+          "x": 220,
+          "y": 40
+        },
+        {
+          "id": "feature",
+          "label": "feature",
+          "sub": "branch",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "c1",
+          "label": "be77569",
+          "sub": "commit \"first\"",
+          "x": 60,
+          "y": 120
+        },
+        {
+          "id": "c2",
+          "label": "e11812a",
+          "sub": "commit \"second\"",
+          "x": 200,
+          "y": 120
+        },
+        {
+          "id": "c3",
+          "label": "b7abb93",
+          "sub": "commit \"feature\"",
+          "x": 340,
+          "y": 120
+        },
+        {
+          "id": "tree",
+          "label": "07ed5a7",
+          "sub": "tree",
+          "x": 60,
+          "y": 200
+        },
+        {
+          "id": "blob",
+          "label": "8d0e412",
+          "sub": "blob",
+          "kind": "db",
+          "x": 200,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "git add hello.txt",
+          "content": "The file contains `hello git`. `git add` hashes that content and stores it as a **blob** object named `8d0e412`. It also writes into the **index**: \"`hello.txt` → blob `8d0e412`\". No commit exists yet, and no branch either.",
+          "show": [
+            "blob"
+          ],
+          "edges": [],
+          "state": {
+            "blob": "hot"
+          },
+          "tags": {
+            "blob": "hello git"
+          }
+        },
+        {
+          "title": "git commit -m \"first\"",
+          "content": "Git reads the index and writes a **tree** object, `07ed5a7`: a folder listing with one line, \"`hello.txt` → blob `8d0e412`\". Then it writes a **commit**, `be77569`, holding that tree's hash, the author, the time and the message. It has **no parent**: it is the first commit. Finally the branch `main` is created pointing at `be77569`, and HEAD says \"I am on `main`\".",
+          "show": [
+            "tree",
+            "blob",
+            "c1",
+            "main",
+            "head"
+          ],
+          "edges": [
+            {
+              "from": "c1",
+              "to": "tree",
+              "flow": "forward"
+            },
+            {
+              "from": "tree",
+              "to": "blob",
+              "flow": "forward",
+              "label": "hello.txt"
+            },
+            {
+              "from": "main",
+              "to": "c1",
+              "flow": "forward"
+            },
+            {
+              "from": "head",
+              "to": "main",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "c1": "hot",
+            "tree": "hot",
+            "main": "hot"
+          },
+          "tags": {
+            "c1": "no parent"
+          }
+        },
+        {
+          "title": "A second commit on main",
+          "content": "You add a line to `hello.txt` and commit. Git writes a new blob and a new tree (not drawn) and a commit `e11812a` whose **parent** field is `be77569`. Then it moves `main` to the new commit. The old commit is untouched: Git only adds objects, it never edits them.",
+          "show": [
+            "tree",
+            "blob",
+            "c1",
+            "main",
+            "head",
+            "c2"
+          ],
+          "edges": [
+            {
+              "from": "c1",
+              "to": "tree",
+              "flow": "forward"
+            },
+            {
+              "from": "tree",
+              "to": "blob",
+              "flow": "forward"
+            },
+            {
+              "from": "c2",
+              "to": "c1",
+              "flow": "forward",
+              "label": "parent"
+            },
+            {
+              "from": "main",
+              "to": "c2",
+              "flow": "forward"
+            },
+            {
+              "from": "head",
+              "to": "main",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "c2": "hot",
+            "main": "hot",
+            "tree": "dim",
+            "blob": "dim"
+          },
+          "tags": {
+            "main": "moved"
+          }
+        },
+        {
+          "title": "git switch -c feature",
+          "content": "Creating a branch writes one small file, `.git/refs/heads/feature`, containing the hash `e11812a`. No objects are copied, which is why branches are cheap. HEAD now says \"I am on `feature`\".",
+          "show": [
+            "tree",
+            "blob",
+            "c1",
+            "main",
+            "head",
+            "c2",
+            "feature"
+          ],
+          "edges": [
+            {
+              "from": "c2",
+              "to": "c1",
+              "flow": "forward"
+            },
+            {
+              "from": "main",
+              "to": "c2",
+              "flow": "forward"
+            },
+            {
+              "from": "feature",
+              "to": "c2",
+              "flow": "forward"
+            },
+            {
+              "from": "head",
+              "to": "feature",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "feature": "hot",
+            "head": "hot",
+            "tree": "dim",
+            "blob": "dim",
+            "c1": "dim"
+          },
+          "tags": {
+            "feature": "new 41-byte file"
+          }
+        },
+        {
+          "title": "A commit on feature",
+          "content": "You add `feature.txt` and commit. The new commit `b7abb93` has parent `e11812a`. Git moves the branch HEAD is on, `feature`. `main` stays where it was.",
+          "show": [
+            "tree",
+            "blob",
+            "c1",
+            "main",
+            "head",
+            "c2",
+            "feature",
+            "c3"
+          ],
+          "edges": [
+            {
+              "from": "c2",
+              "to": "c1",
+              "flow": "forward"
+            },
+            {
+              "from": "c3",
+              "to": "c2",
+              "flow": "forward",
+              "label": "parent"
+            },
+            {
+              "from": "main",
+              "to": "c2",
+              "flow": "forward"
+            },
+            {
+              "from": "feature",
+              "to": "c3",
+              "flow": "forward"
+            },
+            {
+              "from": "head",
+              "to": "feature",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "c3": "hot",
+            "feature": "hot",
+            "tree": "dim",
+            "blob": "dim",
+            "c1": "dim"
+          },
+          "tags": {
+            "feature": "moved"
+          }
+        },
+        {
+          "title": "git switch main",
+          "content": "Only HEAD changes: it now says \"I am on `main`\", and Git rewrites your files to match `main`'s commit (so `feature.txt` disappears from the folder). Both branches share the history `e11812a` → `be77569`; nothing is duplicated.",
+          "show": [
+            "tree",
+            "blob",
+            "c1",
+            "main",
+            "head",
+            "c2",
+            "feature",
+            "c3"
+          ],
+          "edges": [
+            {
+              "from": "c2",
+              "to": "c1",
+              "flow": "forward"
+            },
+            {
+              "from": "c3",
+              "to": "c2",
+              "flow": "forward"
+            },
+            {
+              "from": "main",
+              "to": "c2",
+              "flow": "forward"
+            },
+            {
+              "from": "feature",
+              "to": "c3",
+              "flow": "forward"
+            },
+            {
+              "from": "head",
+              "to": "main",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "head": "hot",
+            "main": "hot",
+            "tree": "dim",
+            "blob": "dim",
+            "c1": "dim"
+          },
+          "tags": {
+            "head": "points at main"
+          }
+        }
+      ]
     },
     {
       "type": "explanation",
-      "title": "The Commit DAG: History as a Graph",
-      "content": "A **Directed Acyclic Graph (DAG)** is a structure where each node points to one or more other nodes, the edges have direction, and you cannot follow a path that loops back to its starting point. Git's commit history is precisely such a structure: each commit points to its parent commit(s), so edges run from child back to parent. There are no cycles because a commit's hash covers its parents' hashes: to make a commit its own ancestor you would need to know its hash before creating it.\n\nMost commits have exactly one parent — the previous commit on a linear development line. The **initial commit** has no parent (it is the root of the DAG). A **merge commit** has two or more parents — one for each branch being merged. This is what makes the DAG non-linear at merge points: the graph branches out (when development diverges) and converges again (when branches merge).\n\nThe DAG structure has profound consequences. First, **history is immutable**: because a commit's SHA-1 encodes its parent's SHA-1, changing any ancestor commit would change all descendant SHA-1s as well. The entire chain must change. This means `git rebase` and `git commit --amend` do not edit history — they create new commits alongside the old ones. The old commits remain in the object store, accessible via `git reflog`, until garbage collection removes them.\n\nSecond, **branching is free**: creating a branch is just writing one ref containing a SHA-1 (a file in `.git/refs/heads/`, a line in `.git/packed-refs`, or an entry in the newer *reftable* format). No data is copied. No objects are created. A thousand branches cost kilobytes of storage.\n\nThird, **common history is shared**: if two branches share the first hundred commits, both branches reference exactly the same hundred commit objects, blob objects, and tree objects. No duplication occurs. Storage scales with the number of unique objects, not with the number of branches."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart LR\n    A[\"commit A\\ninitial\"]\n    B[\"commit B\\nmain work\"]\n    C[\"commit C\\nfeature work\"]\n    M[\"merge commit M\\nparents: B and C\"]\n    R[\"commit C-prime\\nrebased onto B\"]\n    A --> B\n    A --> C\n    B --> M\n    C --> M\n    B --> R",
-      "caption": "Merge (left path) creates a two-parent merge commit M preserving full non-linear history. Rebase (right path) replays C as C-prime on top of B — linear history but a new SHA-1, even if the diff is identical."
-    },
-    {
-      "type": "explanation",
-      "title": "Refs and HEAD: The Pointer System",
-      "content": "With thousands of commit SHA-1 hashes in a repository, humans need named entry points into the graph. That is what refs provide.\n\n**Branches** live in `.git/refs/heads/` as plain text files containing a single SHA-1 hash. (Git also packs many refs into `.git/packed-refs`, and Git 2.45+ offers the binary **reftable** backend for repos with huge numbers of refs — same concept, different storage.) The file `.git/refs/heads/main` might contain `a3f8e291...`. When you run `git commit`, Git writes a new commit object, then overwrites that file with the new commit's SHA-1. Branches are therefore **mutable pointers** that automatically advance as you commit. Creating a branch is just writing a new file; deleting a branch is just deleting that file. The commits the branch pointed to are unchanged.\n\n**Remote-tracking refs** live in `.git/refs/remotes/` and represent the last-known state of branches on a remote. `origin/main` tells you where `main` was on the remote last time you fetched. These refs are read-only — Git updates them during `git fetch`/`git pull`, but you do not commit directly to them.\n\n**HEAD** is the special pointer in `.git/HEAD` that tells Git which branch (or commit) you are currently on. Normally it contains an indirect reference like `ref: refs/heads/main` — this is called a **symbolic ref**. Git follows the indirection: HEAD -> main -> SHA-1. When you `git checkout main`, Git updates HEAD to point at main. When you commit, Git advances main, and HEAD follows automatically.\n\n**Detached HEAD** occurs when HEAD contains a raw SHA-1 rather than a branch reference — typically after `git checkout <sha>`, `git switch --detach <sha>`, or checking out any tag (`git checkout v1.0`), or mid-rebase/bisect. In this state, commits you make do not advance any branch. If you switch away without creating a branch, those commits become unreachable and will eventually be garbage-collected. Git warns you explicitly about this state, which is why the message can seem alarming — but the solution is simple: `git switch -c new-branch` (or `git checkout -b new-branch`) to anchor your work to a new branch pointer.\n\n**Tags** live in `.git/refs/tags/`. Unlike branches, tags do not move when you commit — they are meant as **fixed pointers** marking moments like releases. (They *can* be force-moved with `git tag -f`, which is why re-tagging a published release is considered bad form.)"
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart LR\n    HEAD[\"HEAD\\nref: refs/heads/main\"]\n    MAIN[\"refs/heads/main\\nSHA: a3f8e29\"]\n    FEAT[\"refs/heads/feature\\nSHA: 91bc204\"]\n    CMT1[\"commit a3f8e29\\nlatest main\"]\n    CMT2[\"commit 91bc204\\nlatest feature\"]\n    CMT0[\"commit 5d12ab7\\nshared ancestor\"]\n    HEAD --> MAIN\n    MAIN --> CMT1\n    FEAT --> CMT2\n    CMT1 --> CMT0\n    CMT2 --> CMT0",
-      "caption": "HEAD points to a branch ref, which points to a commit SHA. Both branches share the ancestor commit — no data duplication."
-    },
-    {
-      "type": "explanation",
-      "title": "The Staging Area (Index): Your Draft Snapshot",
-      "content": "The **staging area** — also called the **index** — is one of Git's most misunderstood features, yet it is key to how Git achieves precise, well-crafted commits.\n\nThe index lives in the file `.git/index`. It is a binary file that represents a flat listing of every tracked file: the mode, blob hash, and path for each file in the snapshot being prepared, plus cached file-system stat data (size, mtime) so `git status` can skip re-hashing unchanged files, and — during a conflicted merge — up to three *stage* entries per path (base, ours, theirs). It always contains a complete view of the working tree as you intend to commit it — not just the changed files, but all tracked files.\n\nWhen you run `git add file.txt`, Git does two things: it **hashes the current content** of `file.txt` and writes a blob object into `.git/objects/`, then **updates the index** to point to that new blob SHA-1 for `file.txt`. The working directory copy of `file.txt` is unaffected.\n\nWhen you subsequently edit `file.txt` again (without another `git add`), the index still points to the blob from the first `git add`. The working directory has moved on, but the staging area has not. This is why `git diff` shows the difference between working directory and index, while `git diff --cached` shows the difference between index and last commit — two separate gaps.\n\nWhen you run `git commit`, Git reads the entire index, builds a tree object (and any necessary sub-tree objects) from the index entries, writes a commit object pointing to that tree and to the current HEAD commit as parent, then advances the current branch ref to the new commit SHA-1. At no point does `git commit` look at the working directory files directly.\n\nThis design enables powerful workflows: you can make multiple changes in your working directory but stage them selectively with `git add -p` (interactive patch mode), building separate focused commits from a messy work session. You can also use `git stash` to save and restore the working directory and index state as ordinary commit objects referenced by `refs/stash`, letting you switch context without losing uncommitted work."
+      "title": "The whole run in one table",
+      "content": "| Step | Command | New objects | Refs after the step |\n|---|---|---|---|\n| 1 | `git add hello.txt` | blob `8d0e412` | none (the index records the blob) |\n| 2 | `git commit -m \"first\"` | tree `07ed5a7`, commit `be77569` | `main` → `be77569`; HEAD → `main` |\n| 3 | edit, `git commit -am \"second\"` | blob, tree, commit `e11812a` | `main` → `e11812a` |\n| 4 | `git switch -c feature` | none | `feature` → `e11812a`; HEAD → `feature` |\n| 5 | add `feature.txt`, commit | blob, tree, commit `b7abb93` | `feature` → `b7abb93` |\n| 6 | `git switch main` | none | HEAD → `main` |\n\nTwo lessons from the table:\n\n1. **Commands that \"change history\" only add objects and move refs.** Nothing in the object store is ever edited.\n2. **A commit stores a full snapshot (a tree), not a diff.** When you ask for a diff, Git compares two trees on the spot."
     },
     {
       "type": "code_example",
       "language": "bash",
-      "label": "Example",
-      "code": "# ── Bootstrap a fresh repo and inspect every layer ──────────────\ngit init -b main demo && cd demo   # -b main: default branch name varies by config\necho 'hello git' > hello.txt\ngit add hello.txt\n\n# git add hashed hello.txt and stored it as a blob\ngit ls-files --stage\n# 100644 8d0e41234f24b6da002d962a26c2495ea16a425f 0  hello.txt\n#        ^ this is the blob SHA stored in the index\n\n# Inspect the blob directly\ngit cat-file -t 8d0e41   # => blob\ngit cat-file -p 8d0e41   # => hello git\n\ngit commit -m \"initial commit\"\n\n# Inspect the commit object\ngit cat-file -p HEAD\n# tree  <tree-sha>\n# author Ada Lovelace <ada@example.com> 1704067200 +0000\n# committer Ada Lovelace <ada@example.com> 1704067200 +0000\n#\n# initial commit\n\n# Inspect the tree the commit points to\ngit cat-file -p HEAD^{tree}\n# 100644 blob 8d0e41...  hello.txt\n\n# ── See what refs actually are on disk ─────────────────────────\ncat .git/HEAD                  # ref: refs/heads/main\ncat .git/refs/heads/main       # a3f8e291... (the commit SHA)\n\n# ── The three-way diff: working dir vs index vs last commit ────\necho 'line 1' > file.txt\necho 'line 2' >> file.txt\ngit add file.txt               # stage both lines\necho 'line 3' >> file.txt      # add third line WITHOUT staging\n\ngit diff                       # working-dir vs index: shows line 3\ngit diff --cached              # index vs HEAD: shows lines 1-2\ngit commit -m \"staged snapshot, not working dir\"\n# line 3 is NOT in the commit — the index was captured, not the file\n\n# ── Detached HEAD walkthrough ──────────────────────────────────\ngit log --oneline              # abc1234 staged snapshot...\ngit checkout abc1234           # detached HEAD at abc1234\ncat .git/HEAD                  # abc1234...  (raw SHA, not a branch!)\ngit checkout -b rescue-branch  # anchor work to a new branch",
-      "explanation": "`git cat-file -p` is your X-ray into the object store — it pretty-prints any blob, tree, commit, or tag by SHA-1 prefix. The three diff commands reveal the two gaps: working-dir-vs-index and index-vs-HEAD. Detached HEAD is visible by reading `.git/HEAD` directly — when it contains a raw SHA instead of `ref: refs/heads/...`, you are detached."
+      "label": "Steps 1 and 2, inspected",
+      "code": "# Same name and clock for every commit, so these SHAs come out the same on any machine\nexport GIT_AUTHOR_NAME=Ada GIT_AUTHOR_EMAIL=ada@example.com GIT_COMMITTER_NAME=Ada GIT_COMMITTER_EMAIL=ada@example.com\nexport GIT_AUTHOR_DATE='2026-01-01T09:00:00Z' GIT_COMMITTER_DATE='2026-01-01T09:00:00Z'\n\ngit init -q -b main demo && cd demo\n\n# Step 1: git add stores the content as a blob and records it in the index\necho 'hello git' > hello.txt\ngit add hello.txt\ngit ls-files --stage\ngit cat-file -t 8d0e412\ngit cat-file -p 8d0e412\n\n# Step 2: git commit builds a tree from the index, then a commit\ngit commit -q -m \"first\"\ngit cat-file -p HEAD\ngit cat-file -p 'HEAD^{tree}'\ncat .git/HEAD\ncat .git/refs/heads/main",
+      "explanation": "`git cat-file -t` prints an object's type and `git cat-file -p` prints its content. Real output (the fixed name and date make these hashes identical on any machine):\n\n```text\n100644 8d0e41234f24b6da002d962a26c2495ea16a425f 0\thello.txt\nblob\nhello git\ntree 07ed5a7aebb914e3a02edf6d622b82d364037e3c\nauthor Ada <ada@example.com> 1767258000 +0000\ncommitter Ada <ada@example.com> 1767258000 +0000\n\nfirst\n100644 blob 8d0e41234f24b6da002d962a26c2495ea16a425f\thello.txt\nref: refs/heads/main\nbe775697f5080b6f4d3e485a32e2e79f62398a7d\n```\n\n- `git ls-files --stage` shows the index: mode `100644`, the blob hash, and the path.\n- The commit names its tree and author, but has no `parent` line, because it is the first commit.\n- `.git/HEAD` holds `ref: refs/heads/main`, and that file holds the commit hash. HEAD → `main` → `be77569`."
     },
     {
       "type": "explanation",
-      "title": "Merge vs Rebase: Two Ways to Integrate Changes",
-      "content": "Both `git merge` and `git rebase` integrate changes from one branch into another. When conflicts are resolved the same way, they produce the same final file content — but they create fundamentally different graph structures, with different implications for SHA-1 stability, readability, and collaboration safety.\n\n**How merge works:** `git merge feature` finds the **merge base** — the most recent common ancestor commit of the current branch and the feature branch. It then performs a three-way merge (the default strategy since Git 2.34 is `ort`): comparing the merge base state with the tip of each branch. If changes do not conflict (they touch different lines or different files), Git combines them automatically. The result is a new **merge commit** with two parent pointers. This merge commit appears in history, and the full non-linear shape of the graph is preserved. `git log --graph` will show the two branches diverging and converging.\n\n**How rebase works:** `git rebase main` does something more surgical. Git identifies the commits on your current branch that are not in main (the commits after the merge base). It then replays each of those commits, one by one, on top of the tip of main. For each commit, Git computes the diff from its parent, applies that diff to the new base, and creates a **new commit object** with the new parent SHA, the new tree, and (by default) the original author/message. The original commits still exist in the object store but are no longer reachable from any branch (only from the reflog and `ORIG_HEAD`) — after the reflog entries expire, `git gc` prunes them. If the replay hits a conflict, Git stops: fix the files, `git add`, then `git rebase --continue` (or `--abort` to go back).\n\n**The key trade-off:** Merge is safe to do on shared remote branches because it does not rewrite existing SHA-1s — other developers' local copies stay valid. Rebase rewrites SHA-1s, so if you rebase commits that a colleague has already based work on, their history diverges from yours and `git pull` will create a mess. This is the origin of the **golden rule of rebasing**: only rebase commits that exist exclusively in your local branch, never commits you have already pushed to a shared remote.\n\n**When to use each:** Many teams use rebase to keep feature branches up to date with main (keeping the branch's history linear and easy to read), then merge with `--no-ff` when the feature is complete (to create a visible merge commit that marks the integration point). Other teams use squash merges, which flatten a branch's history into one new commit on main (with a single parent — Git does not record it as a merge). Use `git pull --rebase` to keep your local commits on top of upstream instead of creating needless merge commits, and enable `rerere` if you repeatedly resolve the same conflicts. The 'right' approach depends on team conventions, but knowing the mechanics lets you reason about any approach.\n\n**Fast-forward merges** are a special case: if the current branch is a direct ancestor of the branch being merged (no divergence has occurred), Git can simply move the current branch pointer forward to the target commit — no merge commit is needed. This is what Git does by default when it can. `git merge --no-ff` forces a merge commit even in this case, preserving the record that a merge happened."
+      "title": "Naming it: the four object types",
+      "content": "Every object is stored under the SHA-1 of its type, size and content. Git hashes the string `blob <size>\\0<content>` for a blob, so `hello git` plus a newline always becomes `8d0e412`.\n\n**Blob** (binary large object): raw file content. **No filename, no path, no permissions.** Two files with identical content anywhere in the project share one blob. Deduplication is free, a direct result of content addressing.\n\n**Tree:** one directory listing. Each line has a **mode** (`100644` normal file, `100755` executable, `120000` symlink, `040000` subdirectory, `160000` submodule), a **name**, and the hash of a blob (file) or another tree (subdirectory). Git tracks only the executable bit, not full Unix permissions. An unchanged subdirectory keeps the same tree hash, so a new commit only writes trees for folders that changed.\n\n**Commit:** a snapshot plus metadata:\n\n- the hash of the **root tree** (the top-level folder);\n- **zero, one or more parent** hashes: zero for the first commit, one normally, two or more for a merge commit;\n- **author** (who wrote the change) and **committer** (who made this commit object; different after a rebase or cherry-pick), each with a timestamp;\n- the **message**.\n\nThe commit's own hash covers all of this. Change anything, even one character of the message or the timestamp, and you get a different commit. That is why `git commit --amend` and `git rebase` always produce new hashes.\n\n**Tag** (annotated): a `tag` object holding the target's hash and type, the tag name, the tagger, a date and a message. Annotated tags and commits can be signed (GPG, SSH or X.509 keys), which makes them verifiable release markers. A **lightweight** tag is not an object at all, only a ref (next sections). Use annotated tags for releases."
     },
     {
       "type": "diagram",
-      "mermaid": "sequenceDiagram\n    participant M as main\n    participant F as feature\n    participant G as git\n    M->>G: tip commit B\n    F->>G: tip commit C\n    G->>G: find merge base A\n    G->>G: three-way merge B + C vs A\n    G->>M: write merge commit M with parents B and C",
-      "caption": "A three-way merge: Git finds the common ancestor A, compares each branch tip against A, and combines non-conflicting changes into merge commit M."
+      "mermaid": "flowchart TD\n    C[\"commit be775697\\ntree 07ed5a7\\nno parent\\nauthor Ada\\nmessage: first\"]\n    T[\"tree 07ed5a7\\n100644 blob 8d0e412 hello.txt\"]\n    B[\"blob 8d0e412\\nhello git\"]\n    C --> T\n    T --> B",
+      "caption": "The objects from step 2: the commit points to the root tree, the tree points to the blob. The commit has no parent because it is the first."
+    },
+    {
+      "type": "explanation",
+      "title": "The commit DAG: history as a graph",
+      "content": "A **DAG** (directed acyclic graph) is a graph whose edges have a direction and contain no loops: following arrows never brings you back where you started.\n\nGit's history is a DAG of commits. **Each edge goes from a child commit back to its parent**, because the parent's hash is stored inside the child. In the walkthrough, `b7abb93` → `e11812a` → `be77569`. Loops are impossible: to make a commit its own ancestor, you would need its hash before creating it.\n\nThree consequences:\n\n1. **History is never edited.** A child stores its parent's hash, so changing an old commit would change every descendant's hash too. `git rebase` and `git commit --amend` therefore create *new* commits next to the old ones. The old ones stay in the object store until garbage collection removes them (and the reflog, later in this chapter, can find them).\n2. **Branching is free.** A branch is a ref holding one hash. No data is copied, so a thousand branches cost a few kilobytes.\n3. **Shared history is shared storage.** Two branches with the same first hundred commits point at the very same hundred commit objects.\n\nA **merge commit** (two or more parents) is where two lines of history join again, which is what makes the graph branch and converge."
+    },
+    {
+      "type": "explanation",
+      "title": "Refs and HEAD: the pointer system",
+      "content": "**Branches** are files in `.git/refs/heads/` containing one commit hash (40 hex characters plus a newline: 41 bytes). `git commit` writes the new commit, then overwrites the current branch's file with its hash. So a branch is a **movable pointer** that advances as you commit. Deleting a branch deletes the file; the commits remain.\n\n**Remote-tracking refs** such as `origin/main` live in `.git/refs/remotes/`. They record where the remote's branches were at your last `git fetch`. Git updates them; you never commit onto them directly.\n\n**HEAD** (`.git/HEAD`) says what you are on. Normally it holds `ref: refs/heads/main`, a **symbolic ref** (a pointer to a pointer): HEAD → `main` → commit. When you commit, `main` moves and HEAD follows automatically.\n\n**Detached HEAD** means `.git/HEAD` holds a raw commit hash instead of a branch name. It happens after `git switch --detach <sha>`, `git checkout <sha>`, checking out a tag, or in the middle of a rebase or bisect. It is not broken; it is fine for looking around. The only risk: commits made there advance no branch. If you switch away, nothing points at them, and they are eventually garbage-collected. Fix it with `git switch -c new-branch` before switching away.\n\n**Tags** live in `.git/refs/tags/`. Unlike branches they do not move when you commit; they mark fixed points such as releases. They *can* be force-moved with `git tag -f`, which is why moving a published release tag is bad manners."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart LR\n    HEAD[\"HEAD\\nref: refs/heads/main\"]\n    MAIN[\"refs/heads/main\\n282ee10\"]\n    FEAT[\"refs/heads/feature\\nb7abb93\"]\n    C4[\"commit 282ee10\\nmain fix\"]\n    C3[\"commit b7abb93\\nfeature\"]\n    C2[\"commit e11812a\\nsecond - shared\"]\n    HEAD --> MAIN\n    MAIN --> C4\n    FEAT --> C3\n    C4 -->|\"parent\"| C2\n    C3 -->|\"parent\"| C2",
+      "caption": "Refs after step 7 (one more commit on main, shown in the merge section): HEAD points to main, each branch points to its newest commit, and both commits point to the shared parent e11812a."
+    },
+    {
+      "type": "explanation",
+      "title": "The staging area (index): your draft snapshot",
+      "content": "The **index** is the file `.git/index`. It lists **every tracked file** (not only changed ones): mode, blob hash and path, plus cached file size and modification time so `git status` does not re-hash unchanged files. During a merge conflict it holds up to three versions of a conflicted path (base, ours, theirs).\n\nWhat the commands do:\n\n- `git add file` hashes the file's **current** content into a blob and points the index entry at it. The file on disk is not changed.\n- `git commit` builds trees **from the index only**, writes the commit with the current commit as parent, and moves the branch. It never reads your working files.\n\nSo there are **two gaps** you can look at:\n\n| Command | Compares | Shows |\n|---|---|---|\n| `git diff` | working folder vs index | changes you have not staged |\n| `git diff --cached` | index vs last commit | what the next commit will contain |\n\nThis design lets you stage part of a messy session (`git add -p` picks individual chunks) and build small, focused commits. `git stash` saves your working changes and index as ordinary commit objects under the ref `refs/stash`, so you can switch tasks and come back."
     },
     {
       "type": "code_example",
       "language": "bash",
-      "label": "Example",
-      "code": "# ── Merge: preserves full history with a merge commit ──────────\ngit checkout -b feature main\necho 'feature work' > feature.txt\ngit add feature.txt && git commit -m \"add feature work\"\n\ngit checkout main\ngit merge --no-ff feature    # main hasn't moved, so plain merge would fast-forward;\n                             # --no-ff forces a merge commit\ngit log --oneline --graph\n# *   abc1234 Merge branch 'feature'\n# |\\  \n# | * 91bc204 add feature work\n# |/  \n# *   5d12ab7 previous main work\n\n# ── Rebase: replays commits for a linear history ───────────────\n# Imagine feature has diverged from main after main got new commits\ngit checkout feature\ngit rebase main              # replays feature commits onto main tip\ngit log --oneline --graph\n# * f9e8d7c add feature work   <- NEW SHA-1, same diff as before\n# * 3a1b2c3 new main commit\n# * 5d12ab7 previous main work\n\n# ── Interactive rebase: rewrite history deliberately ───────────\n# Squash last 3 commits into one clean commit:\ngit rebase -i HEAD~3\n# Editor opens with:\n# pick abc1234 wip\n# pick def5678 more wip\n# pick ghi9012 actually done\n# Change to:\n# pick abc1234 wip\n# squash def5678 more wip\n# squash ghi9012 actually done\n# Git squashes all three into one commit with a combined message\n\n# ── GOLDEN RULE: never rebase shared history ───────────────────\n# After: git push origin feature\n# Do NOT run: git rebase main && git push --force origin feature\n# Other developers who fetched 'feature' now have a diverged history\n# The safe workflow: merge main into feature, or accept the non-linear log\n# If you must rewrite your OWN pushed branch (e.g. a PR only you work on):\ngit push --force-with-lease origin feature  # refuses if someone else pushed meanwhile",
-      "explanation": "The `--graph` flag on `git log` visually shows the DAG branching and merging. Interactive rebase (`-i`) is one of Git's most powerful tools: you can squash, reorder, edit, or drop commits to build a clean, logical history before sharing. The golden rule: once pushed to a remote others use, treat those commits as immutable."
+      "label": "Two gaps: staged lines vs unstaged lines",
+      "code": "# The index is a snapshot of its own: stage two lines, then add a third\nprintf 'line 1\\nline 2\\n' > notes.txt\ngit add notes.txt\necho 'line 3' >> notes.txt\ngit diff --stat              # working dir vs index: the unstaged line 3\ngit diff --cached --stat     # index vs last commit: the staged lines 1-2\ngit commit -q -m \"notes\"\ngit show HEAD:notes.txt      # what the commit holds\ngit status --short           # line 3 is still only on disk\ngit checkout -- notes.txt    # throw the unstaged line away for the next demo",
+      "explanation": "Continuing in the same repository. Real output:\n\n```text\n$ git diff --stat\n notes.txt | 1 +\n$ git diff --cached --stat\n notes.txt | 2 ++\n$ git show HEAD:notes.txt\nline 1\nline 2\n$ git status --short\n M notes.txt\n```\n\n`git diff` sees only line 3 (not staged). `git diff --cached` sees lines 1 and 2 (staged). The commit contains exactly the staged lines; line 3 stays modified on disk (` M`). The last command, `git checkout -- notes.txt`, throws that unstaged line away for good. It is one of several ways to lose uncommitted work (see the tips below)."
     },
     {
       "type": "explanation",
-      "title": "Reflog: The Time Machine Inside Git",
-      "content": "The **reflog** (reference log) is one of Git's best-kept secrets and the reason 'I lost my commits' is almost always recoverable. Every time HEAD moves — from a checkout, a commit, a merge, a rebase, a reset — Git appends an entry to `.git/logs/HEAD` recording where HEAD was and where it moved to.\n\nReflog entries look like `HEAD@{0}`, `HEAD@{1}`, `HEAD@{2}` where `{0}` is the most recent state. You can also access branch-specific reflogs: `git reflog show main` shows every time main moved.\n\nThe classic recovery scenario: you run `git reset --hard HEAD~5` to undo five commits, then realise you needed those commits. Because the commits still exist in the object store (they are not immediately deleted), reflog lets you find their SHA-1s and recover them:\n\n```bash\ngit reflog              # find the SHA before the reset\ngit checkout -b recovery-branch <sha>   # branch off that SHA\n```\n\nReflog is **local only** — it is not shared when you push. Each developer has their own reflog for their own HEAD movements. Remote repositories typically have reflogs for their refs too, but you cannot access them directly with `git reflog`.\n\nReflog entries for commits still reachable from a branch expire after 90 days (`gc.reflogExpire`), but entries for commits that are **no longer reachable** — exactly the ones you lose with a hard reset or a deleted branch — expire after just **30 days** (`gc.reflogExpireUnreachable`). After that, `git gc` prunes the unreferenced objects (once they are older than `gc.pruneExpire`, 2 weeks by default). Before that window closes, `git reflog` is your safety net for almost any accidental destructive operation: hard resets, deleted branches, bad rebases."
+      "title": "Merge vs. rebase: two ways to join branches",
+      "content": "Back to the repository after step 6. **Step 7:** on `main`, commit `282ee10` \"main fix\". Now the branches have **diverged**: each has a commit the other lacks, and both share the parent `e11812a`. There are two ways to bring `feature` into `main`. The code below runs both on this exact state: first a merge, then a `git reset` back to step 7, then a rebase.\n\n**Option A: `git merge feature`.**\n\n1. Find the **merge base**, the newest commit both branches share: `e11812a`.\n2. Do a **three-way merge**: compare the base with each tip. A change made on only one side is taken; changes to the same lines on both sides are a **conflict** you resolve by hand. (Git's default merge strategy is called `ort`.)\n3. Write a **merge commit** `c4997fb` with **two parents**, `282ee10` and `b7abb93`, and move `main` to it.\n\nThe full shape of history is kept: `git log --graph` shows the split and the join.\n\n**Option B: `git rebase main` (run while on `feature`).**\n\n1. Take the commits on `feature` that are not on `main`: just `b7abb93`.\n2. **Replay** each one on top of `main`'s tip: compute its change, apply it to `282ee10`, and write a **new commit** `c2c7a72` with the same message and author but parent `282ee10`.\n3. Move `feature` to the new commit. `main` can then **fast-forward**: simply move its pointer to `c2c7a72`.\n\nHistory becomes a straight line. The old `b7abb93` still exists but no branch points to it.\n\n**Same files, different graph.** The merge commit and the rebased commit point at the **same tree**, `2e27326`: both end with identical files. Only the shape of history and the hashes differ. If a replayed commit conflicts, rebase stops: fix the files, `git add`, then `git rebase --continue` (or `--abort` to go back).\n\n**The golden rule of rebasing:** rebase only commits that exist only on your machine. Rebasing commits others have already pulled gives them different hashes for \"the same\" work, and their next pull becomes a tangle. If you must rewrite your own pushed branch (a pull request only you work on), push with `git push --force-with-lease`, which refuses if someone else pushed in the meantime.\n\n**Fast-forward and `--no-ff`:** if the current branch has not moved since the other branch split off, Git merges by just moving the pointer forward; no merge commit is needed. `git merge --no-ff` forces a merge commit anyway, to record that a branch was integrated.\n\n**Common team setups:** rebase a feature branch onto `main` to keep it current, then merge with `--no-ff`; or **squash merge** (combine a branch's commits into one new ordinary commit on `main`, with a single parent). `git pull --rebase` keeps your local commits on top of the remote ones instead of creating needless merge commits. `rerere` (\"reuse recorded resolution\") makes Git remember how you resolved a conflict and reapply it next time."
     },
     {
-      "type": "explanation",
-      "title": "Packfiles and Storage Efficiency",
-      "content": "When you first add a file to Git, it stores a loose object — a zlib-compressed file at a path derived from its SHA-1 (e.g., `.git/objects/ab/cdef1234...`). For small repositories with few commits, this is fine. But a repository with thousands of commits and many versions of large files would accumulate enormous numbers of loose objects, each storing a complete file snapshot.\n\nGit's solution is **packfiles**. When Git runs garbage collection (`git gc`), or during `git fetch`/`git push` operations with many objects, Git groups loose objects into binary packfiles stored in `.git/objects/pack/`. Crucially, packfiles use **delta compression**: rather than storing every version of a file in full, the packfile stores some objects in full and others as binary deltas against a similar object. Git picks delta bases heuristically (same type, similar path and size) — not necessarily the previous version of the same file — and usually keeps the *newest* version whole, with older versions as deltas, because recent history is read most often. Successive versions of a source file end up in short delta chains (depth is capped, 50 by default), making storage highly efficient.\n\nThis is why Git repositories are often surprisingly compact relative to the number of commits they contain: a file edited a thousand times does not require a thousand full copies — mostly small deltas against a few full versions.\n\nPackfiles come with index files (`.idx`) that provide fast random access: given a SHA-1, the index lets Git locate the object in the packfile without scanning the entire pack. Multiple packfiles can exist simultaneously; `git gc` (or the scheduled `git maintenance` tasks) consolidates them periodically, and large repos add a **multi-pack-index** and a **commit-graph** file so lookups and history walks stay fast.\n\nOne important implication: binary files (images, compiled artifacts, PDFs) do not delta-compress well, because binary formats change in ways that do not produce small deltas. This is why storing large binary files in Git is discouraged — it creates large packfiles without the compression benefit. Tools like Git LFS (Large File Storage) address this by storing large binaries externally and keeping only small pointer files in the Git object store."
+      "type": "diagram",
+      "mermaid": "flowchart RL\n    M[\"Option A: merge commit c4997fb\\nparents 282ee10 and b7abb93\"]\n    R[\"Option B: rebased c2c7a72\\nsame change as b7abb93\\nnew parent 282ee10\"]\n    F[\"b7abb93\\nfeature\"]\n    X[\"282ee10\\nmain fix\"]\n    S[\"e11812a\\nsecond - merge base\"]\n    M --> X\n    M --> F\n    R --> X\n    F --> S\n    X --> S",
+      "caption": "The two outcomes of step 7, drawn like Git stores them: every arrow goes from a child to its parent. Option A adds a merge commit with two parents. Option B writes a new commit with the same change on a new parent; b7abb93 is left without a branch."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n    participant M as main\n    participant F as feature\n    participant G as git\n    M->>G: tip 282ee10\n    F->>G: tip b7abb93\n    G->>G: find merge base e11812a\n    G->>G: three-way merge of both tips against the base\n    G->>M: write merge commit c4997fb with two parents",
+      "caption": "The three-way merge of option A: Git finds the merge base e11812a, compares both tips with it, and writes a merge commit with two parents."
     },
     {
       "type": "code_example",
       "language": "bash",
-      "label": "Example",
-      "code": "# ── Reflog: recover anything ─────────────────────────────────────\ngit reflog\n# HEAD@{0}: reset: moving to HEAD~3\n# HEAD@{1}: commit: add important feature\n# HEAD@{2}: commit: fix critical bug  \n# HEAD@{3}: commit: initial work\n\n# Recover commits lost in a bad reset\ngit reset --hard HEAD@{1}       # undo the reset, back to the good commit\n# OR create a recovery branch:\ngit checkout -b recovery HEAD@{1}\n\n# ── Packfiles: inspect storage ───────────────────────────────────\n# Count loose objects before gc\nfind .git/objects -type f | grep -v pack | wc -l\n\ngit gc                           # pack loose objects, prune reflog\nls .git/objects/pack/\n# pack-abc123.idx\n# pack-abc123.pack\n\n# Verify pack contents\ngit verify-pack -v .git/objects/pack/pack-abc123.pack | head -20\n# Shows each object: SHA type size compressed-size\n# Delta entries show: SHA type size size-in-packfile offset depth base-SHA\n\n# ── Annotated vs lightweight tags ────────────────────────────────\ngit tag v1.0-lightweight          # just a ref file, no object\ngit tag -a v1.0 -m \"Release 1.0\" # creates a tag object\n\ngit cat-file -t v1.0-lightweight  # commit  (points directly to commit)\ngit cat-file -t v1.0              # tag     (tag object with metadata)\ngit cat-file -p v1.0\n# object 91bc204...\n# type commit\n# tag v1.0\n# tagger Ada Lovelace <ada@example.com> 1704067200 +0000\n#\n# Release 1.0\n\n# ── git stash internals ───────────────────────────────────────────\ngit stash                         # saves work as a hidden commit tree\ngit stash list\n# stash@{0}: WIP on main: 5d12ab7 previous main work\ncat .git/refs/stash               # a commit SHA — stash is just a commit!",
-      "explanation": "Reflog is a pure recovery tool — always try it before panicking about lost commits. `git verify-pack -v` lets you see the delta chains inside a packfile. The `git stash` internals reveal that stash is just commits stored off a special ref, not a separate storage mechanism — which means stashed work is also recoverable via reflog if you accidentally drop a stash."
+      "label": "Steps 3 to 7, then merge and rebase on the same state",
+      "code": "# (continues in the same demo repo, with the same name and clock)\n# Step 3: a second commit on main; its parent is the first commit\necho 'hello again' >> hello.txt\ngit commit -q -am \"second\"\ngit cat-file -p HEAD | head -2\n\n# Step 4: a branch is a new 41-byte file; no objects are created\ngit switch -q -c feature\ncat .git/refs/heads/feature\n\n# Step 5: a commit on feature\necho 'feature work' > feature.txt\ngit add feature.txt && git commit -q -m \"feature\"\n\n# Step 6: back to main\ngit switch -q main\n\n# Step 7: main moves on too, so the two branches diverge\necho 'fix' > fix.txt\ngit add fix.txt && git commit -q -m \"main fix\"\ngit log --oneline --graph --all\n\n# Option A: merge feature into main\ngit merge -q --no-edit feature\ngit log --oneline --graph\ngit cat-file -p HEAD | head -3\n\n# Undo it to try option B on the same starting point\ngit reset -q --hard HEAD~1\n\n# Option B: rebase feature onto main, then fast-forward main\ngit switch -q feature\ngit rebase -q main\ngit log --oneline --graph\ngit switch -q main\ngit merge --ff-only feature | head -1",
+      "explanation": "Real output, trimmed to the interesting lines:\n\n```text\n$ git log --oneline --graph --all        (after step 7)\n* b7abb93 feature\n| * 282ee10 main fix\n|/\n* e11812a second\n* be77569 first\n\n$ git log --oneline --graph              (option A: after the merge)\n*   c4997fb Merge branch 'feature'\n|\\\n| * b7abb93 feature\n* | 282ee10 main fix\n|/\n* e11812a second\n* be77569 first\n$ git cat-file -p HEAD | head -3\ntree 2e273269f6d07f11d5cd5af5f650adb289d0f5d3\nparent 282ee108dfaf472ea0eb8049fc71626f34afb326\nparent b7abb93e753287acf68dddebbae0769bf445a576\n\n$ git log --oneline --graph              (option B: after the rebase)\n* c2c7a72 feature\n* 282ee10 main fix\n* e11812a second\n* be77569 first\n$ git merge --ff-only feature\nUpdating 282ee10..c2c7a72\n```\n\nCheck the claims in the output: the merge commit has two `parent` lines. The rebased commit has a new hash (`c2c7a72`, not `b7abb93`) even though its change is the same, because its parent changed. `git merge --ff-only` succeeded, because `main` was an ancestor of `feature` after the rebase."
     },
     {
-      "type": "callout",
-      "variant": "info",
-      "content": "**SHA-1 and SHA-256:** SHA-1 is broken for collision resistance (SHAttered, 2017; a practical chosen-prefix collision in 2020), which matters because signed tags and commits sign a hash. Git responded by switching to **SHA-1DC**, a hardened SHA-1 that detects known collision attacks, and by adding a **SHA-256 object format** (`git init --object-format=sha256`): the same objects with 64-hex IDs instead of 40. Interoperability between the two formats and hosting support are still limited, so most repositories remain on SHA-1; SHA-256 is planned as the default in Git 3.0."
+      "type": "explanation",
+      "title": "Reflog: Git's undo history",
+      "content": "The **reflog** (reference log) records every time HEAD or a branch moves: commit, checkout, merge, rebase, reset. It is why \"I lost my commits\" is almost always fixable. Entries are named `HEAD@{0}` (now), `HEAD@{1}` (one move ago), and so on; `git reflog show main` lists the moves of one branch.\n\nThe classic rescue: you run `git reset --hard HEAD~2` and realise you needed those two commits. They are still in the object store; only the branch moved. The reflog shows their hash:\n\n```bash\ngit reflog                               # find the SHA from before the mistake\ngit switch -c recovery <sha>             # put a branch on it\n```\n\n**What `git reset` does,** in its three modes (all three move the current branch to the target commit):\n\n| Mode | Index | Working folder |\n|---|---|---|\n| `--soft` | unchanged | unchanged |\n| `--mixed` (default) | reset to the target | unchanged |\n| `--hard` | reset to the target | **overwritten** to match the target |\n\nOf the three, only `--hard` overwrites your working folder, so only it can destroy uncommitted changes. It is not the only command that can: `git checkout -- <file>`, `git restore <file>`, `git clean` and `git stash drop` also discard work. **The reflog can only bring back what was committed** (or stashed).\n\n**Limits:** the reflog is **local** (it is never pushed). Entries for commits still reachable from a branch expire after 90 days (`gc.reflogExpire`); entries for **unreachable** commits, exactly the ones lost by a reset or a deleted branch, after **30 days** (`gc.reflogExpireUnreachable`). After that, `git gc` (garbage collection) may delete the objects (once they are older than `gc.pruneExpire`, two weeks by default)."
+    },
+    {
+      "type": "code_example",
+      "language": "bash",
+      "label": "Lose two commits, get them back; detached HEAD; tags",
+      "code": "# \"Lose\" two commits with a hard reset, then get them back from the reflog\ngit log --oneline -1\ngit reset -q --hard HEAD~2\ngit log --oneline -1\ngit reflog -3\ngit reset -q --hard 'HEAD@{1}'\ngit log --oneline -1\n\n# Detached HEAD: HEAD holds a raw SHA instead of a branch name\ngit switch -q --detach e11812a\ncat .git/HEAD\ngit switch -q main\ncat .git/HEAD\n\n# Lightweight vs annotated tag\ngit tag v1-light\ngit tag -a v1 -m \"Release 1\"\ngit cat-file -t v1-light\ngit cat-file -t v1\ngit cat-file -p v1",
+      "explanation": "Real output:\n\n```text\n$ git log --oneline -1\n9e97033 notes\n$ git reset -q --hard HEAD~2\n$ git log --oneline -1\n282ee10 main fix\n$ git reflog -3\n282ee10 HEAD@{0}: reset: moving to HEAD~2\n9e97033 HEAD@{1}: commit: notes\nc2c7a72 HEAD@{2}: merge feature: Fast-forward\n$ git reset -q --hard 'HEAD@{1}'\n$ git log --oneline -1\n9e97033 notes\n$ cat .git/HEAD                (after git switch --detach e11812a)\ne11812a6dc4d88961ba3b27389de778fcba87c8f\n$ cat .git/HEAD                (after git switch main)\nref: refs/heads/main\n$ git cat-file -t v1-light\ncommit\n$ git cat-file -t v1\ntag\n$ git cat-file -p v1\nobject 9e9703395531617267afe2c0764c26c496bc0b07\ntype commit\ntag v1\ntagger Ada <ada@example.com> 1767258000 +0000\n\nRelease 1\n```\n\n- After the hard reset, `main` is back at `282ee10`. The reflog still lists `9e97033` as `HEAD@{1}`, and resetting to it restores the branch.\n- In detached HEAD, `.git/HEAD` holds a bare hash. On a branch, it holds `ref: refs/heads/main`.\n- The lightweight tag `v1-light` resolves directly to a commit. The annotated tag `v1` is its own `tag` object that names its target, the tagger and a message."
     },
     {
       "type": "callout",
       "variant": "tip",
-      "content": "**Common mistakes and interview insights:**\n\n- **'Branches are cheap because...'** — the correct answer is that a branch is just a 41-byte text file (40-char SHA + newline). No objects are copied.\n- **Rebase changes SHA-1 even with identical diffs** because the parent SHA is part of the commit object's content, and the hash is derived from the entire object. This is a favourite interview question.\n- **`git commit --amend` replaces, it does not edit** — it creates a new commit with the updated message/tree and the *same parent(s) as the old HEAD commit*, then moves the branch to it. The old commit still exists (reachable via the reflog) until garbage collection.\n- **Detached HEAD is not broken** — it is a legitimate state for browsing history. The danger is only if you make commits you want to keep without first creating a branch.\n- **`git reset --soft` vs `--mixed` vs `--hard`**: soft moves HEAD only (staged and working dir unchanged); mixed moves HEAD and resets the index (working dir unchanged); hard moves HEAD, resets the index, and overwrites the working directory — the only one that can lose work.\n- **`git bisect` is binary search over the DAG** — mark one good and one bad commit and Git checks out the midpoint each round; `git bisect run <test-script>` automates it (exit 0 = good, 1–127 except 125 = bad, 125 = skip). See the Debugging Strategies topic.\n- **`git fetch` never changes your working directory** — it only updates remote-tracking refs. `git pull` is `git fetch` followed by `git merge` (or `git rebase` if configured)."
+      "title": "What this means in interviews and daily work",
+      "content": "- **\"Why are branches cheap?\"** A branch is a 41-byte file (40-character hash + newline). Creating one copies no objects.\n- **\"Why does rebase change the hash if the diff is identical?\"** The parent hash is part of the commit's content, and the commit's hash is computed from all of its content.\n- **`git commit --amend` replaces, it does not edit.** It writes a new commit with the same parent(s) as the old one and moves the branch. The old commit stays reachable through the reflog until garbage collection.\n- **Detached HEAD is a normal state** for looking at old commits. Create a branch before switching away if you made commits you want to keep.\n- **`git reset` modes:** soft moves only the branch; mixed also resets the index; hard also overwrites the working folder. Among the three, only `--hard` can lose uncommitted work.\n- **`git bisect` is binary search over history:** mark one good and one bad commit, and Git checks out the midpoint each round. `git bisect run <script>` automates it (exit code 0 = good, 125 = skip, 1–127 otherwise = bad). See [Debugging Strategies](/phase/phase10/debugging-strategies).\n- **`git fetch` never touches your working folder;** it only updates remote-tracking refs. `git pull` is `git fetch` followed by `git merge` (or `git rebase` if configured)."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: packfiles and how Git stays small",
+      "content": "A new object is first written as a **loose object**: one zlib-compressed file at `.git/objects/<first 2 hex>/<remaining 38>`. A repository with thousands of commits would pile up huge numbers of these, each holding a full copy of some file version.\n\n**Packfiles** fix this. `git gc` (and `git fetch`/`git push` with many objects) bundles loose objects into files in `.git/objects/pack/` and applies **delta compression**: some objects are stored whole, others as a binary difference (**delta**) against a similar object. Git picks delta bases by heuristics (same type, similar name and size), not necessarily the previous version of the same file. It usually keeps the **newest** version whole and stores older versions as deltas, since recent history is read most. Delta chains are capped (depth 50 by default).\n\nIn the demo repository (real output):\n\n```bash\n$ git count-objects -v | head -2      # before: everything is loose\ncount: 19\nsize: 76\n$ git gc -q\n$ git count-objects -v | grep -E '^(count|in-pack)'\ncount: 0\nin-pack: 19\n```\n\nEach pack has an `.idx` index file, so Git can find any object by hash without scanning the pack: objects stay fully addressable by hash. Large repositories also keep a **multi-pack-index** and a **commit-graph** file so lookups and history walks stay fast; `git maintenance` can run these jobs on a schedule.\n\nBinary files (images, PDFs, build outputs) delta-compress badly: a small edit changes bytes all over the file. That is why large binaries are kept out of Git or moved to **Git LFS** (Large File Storage), which stores them elsewhere and keeps only small pointer files in the repository."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: SHA-1, SHA-256 and ref storage",
+      "content": "**SHA-1 is broken for collisions.** Researchers produced two different files with the same SHA-1 in 2017 (SHAttered) and a more practical chosen-prefix collision in 2020. That matters because signed commits and tags sign a hash. Git responded in two ways:\n\n- It uses **SHA-1DC**, a hardened SHA-1 that detects the known collision attacks.\n- It supports a **SHA-256 object format** (`git init --object-format=sha256`): the same objects with 64-hex-character names.\n\nInteroperability between the two formats and hosting support are still limited, so most repositories remain on SHA-1. SHA-256 is planned as the default for Git 3.0; check the Git release notes for the current status.\n\n**Where refs are stored:** the simple model is one file per ref in `.git/refs/`. Git also packs many refs into one file, `.git/packed-refs`, and since Git 2.45 offers a binary **reftable** backend for repositories with huge numbers of refs. The idea, a name pointing to a hash, is the same in all three."
     },
     {
       "type": "key_takeaways",
       "items": [
-        "**Git is a content-addressable object store**: blobs (file content), trees (directories), commits (snapshots + metadata), and annotated tags are stored by the hash of their content (SHA-1 today, SHA-256 in new-format repos) — identical content is stored once.",
-        "**Commits form an immutable DAG**: each commit encodes its parent's SHA-1, so any history rewrite (amend, rebase, cherry-pick) produces entirely new SHA-1 hashes — original commits remain in the object store until garbage collected.",
-        "**Branches and tags are lightweight ref files**: a branch is a text file in `.git/refs/heads/` containing a SHA-1; creating or deleting a branch touches no commit objects. HEAD points to a branch (normal) or directly to a commit (detached HEAD).",
-        "**The staging area (index) is your draft snapshot**: `git add` hashes content into the object store and updates the index; `git commit` reads the index to build a tree — the working directory is never read by commit directly.",
-        "**Merge preserves the full non-linear DAG** with a two-parent merge commit; **rebase replays commits linearly** with new SHA-1s — both integrate the same changes but produce different graph shapes. Never rebase shared remote history.",
-        "**Reflog is your safety net**: every HEAD/branch movement is logged locally — reachable entries for 90 days, unreachable ones (lost by reset or branch deletion) for 30 — so almost every 'lost commit' is recoverable with `git reflog` and `git switch -c recovery <sha>`.",
-        "**Packfiles use delta compression** — objects are stored whole or as deltas against similar objects (usually newest version whole), so text-heavy repositories stay small even with long histories; binaries don't delta well, hence Git LFS.",
-        "**Hashing:** SHA-1 is collision-broken, so Git uses collision-detecting SHA-1DC and supports a SHA-256 object format (64-hex IDs); interoperability is still the blocker, with SHA-256 planned as the default in Git 3.0."
+        "**Git is a content-addressed object store**: blobs (file content), trees (directory listings), commits (snapshot + metadata) and annotated tags, each named by the hash of its content. Identical content is stored once.",
+        "**Commits form an immutable DAG**: each commit stores its parent hashes (zero for the first commit, one normally, two or more for a merge). Amend, rebase and cherry-pick create new commits with new hashes; the old ones remain until garbage collection.",
+        "**Branches and tags are refs**: a branch is a 41-byte file holding a commit hash that moves as you commit. HEAD normally points to a branch; in detached HEAD it holds a commit hash directly.",
+        "**The index is your draft snapshot**: `git add` stores content as a blob and updates the index; `git commit` builds the tree from the index only. `git diff` shows unstaged changes, `git diff --cached` shows staged ones.",
+        "**Merge vs. rebase**: merge keeps history's shape with a two-parent merge commit; rebase replays commits as new commits on a new parent for a straight line. In the demo both ended with the same tree `2e27326`. Never rebase commits others already have.",
+        "**The reflog is your safety net**: every move of HEAD and branches is logged locally (90 days for reachable entries, 30 for unreachable), so committed work lost by a reset, rebase or deleted branch is recoverable. Uncommitted work discarded by `reset --hard`, `checkout --`, `restore` or `clean` is not.",
+        "**Packfiles** store objects whole or as deltas against similar objects, so text-heavy histories stay small; binaries compress badly, hence Git LFS. **SHA-1** is collision-broken, so Git uses SHA-1DC and supports SHA-256."
       ]
     }
   ],
@@ -137,7 +467,7 @@
         "Metadata about the author and timestamp of a change"
       ],
       "correct": 0,
-      "explanation": "A blob stores only raw file bytes — no filename, no path, no permissions. The SHA-1 is derived from the content, so two files with identical content share one blob object regardless of where they live in the directory tree."
+      "explanation": "A blob stores only the file's bytes: no filename, no path, no permissions. Its hash comes from the content (with a small `blob <size>` header), so two files with identical content share one blob, wherever they live. In the walkthrough, `hello git` became blob `8d0e412`."
     },
     {
       "id": "q2",
@@ -150,7 +480,7 @@
         "A pointer to the root tree, parent commit SHA(s), author/committer info, and message"
       ],
       "correct": 3,
-      "explanation": "A commit contains: root tree SHA, zero or more parent commit SHAs, author identity and timestamp, committer identity and timestamp, and message. Git computes diffs on demand by comparing trees — diffs are not stored."
+      "explanation": "A commit holds the root tree hash, zero or more parent hashes (zero for the first commit, two or more for a merge), the author and committer with timestamps, and the message. Diffs are not stored; Git computes them on demand by comparing trees."
     },
     {
       "id": "q3",
@@ -163,7 +493,7 @@
         "A merge of the staged version and the current on-disk version"
       ],
       "correct": 2,
-      "explanation": "`git commit` reads the index (staging area), not the working directory. The second edit is visible in `git diff` (working-dir vs index) but absent from `git diff --cached` (index vs HEAD), so only the first staged version is committed."
+      "explanation": "`git commit` builds the snapshot from the index, not from the working folder. The second edit shows in `git diff` (working folder vs index) but not in `git diff --cached` (index vs last commit), so only the staged version is committed, as with `notes.txt` in the example."
     },
     {
       "id": "q4",
@@ -176,7 +506,7 @@
         "Rebase compresses blobs differently from regular commits"
       ],
       "correct": 1,
-      "explanation": "A commit's SHA-1 is derived from all of its content: tree SHA, parent SHA(s), author, committer, timestamp, and message. Rebase places commits on a new parent, changing the parent SHA field, which changes the entire commit hash — even if the tree (file contents) is identical."
+      "explanation": "A commit's hash is computed from all its content: tree, parent(s), author, committer and message. Rebase puts the commit on a new parent, so the parent field changes and so does the hash. In the demo, `b7abb93` became `c2c7a72` with the same change."
     },
     {
       "id": "q5",
@@ -189,7 +519,7 @@
         "A plain text file in `.git/refs/heads/` containing a single commit SHA-1"
       ],
       "correct": 3,
-      "explanation": "A branch is simply a file in `.git/refs/heads/` containing a 40-character SHA-1 hash (plus newline). No objects are copied. Creating a branch writes ~41 bytes; deleting one removes that file. This is why branches in Git are 'cheap'."
+      "explanation": "A branch is a file in `.git/refs/heads/` holding one 40-character hash plus a newline. Creating a branch writes about 41 bytes and copies no objects; deleting it removes the file. (Git may also pack refs into `.git/packed-refs` or a reftable, but the idea is the same.)"
     },
     {
       "id": "q6",
@@ -202,7 +532,7 @@
         "A merge commit can only be created with the `--squash` flag"
       ],
       "correct": 0,
-      "explanation": "A merge commit is an ordinary commit object in every way except that it contains two or more parent SHA-1 pointers — one for each branch being merged. This is what makes the commit DAG non-linear at the merge point."
+      "explanation": "A merge commit is an ordinary commit except that it has two or more parent hashes, one per branch joined. `c4997fb` in the demo lists `282ee10` and `b7abb93`. A squash merge, by contrast, creates a commit with a single parent."
     },
     {
       "id": "q7",
@@ -215,7 +545,7 @@
         "A state that occurs when two branches point to the same commit"
       ],
       "correct": 2,
-      "explanation": "Detached HEAD means `.git/HEAD` contains a raw commit SHA-1 instead of a symbolic ref like `ref: refs/heads/main`. Commits made in this state are not attached to any branch, and if you switch away without creating a branch, those commits become unreachable."
+      "explanation": "Detached HEAD means `.git/HEAD` holds a commit hash instead of a symbolic ref like `ref: refs/heads/main`. Commits made there advance no branch; if you switch away without creating one, nothing points at them and they are eventually garbage-collected."
     },
     {
       "id": "q8",
@@ -228,7 +558,7 @@
         "Listing all annotated tags and their signed checksums"
       ],
       "correct": 1,
-      "explanation": "Reflog records every HEAD movement locally with timestamps and descriptions. If you `reset --hard` too far, delete a branch, or make commits in detached HEAD then switch away, reflog shows the SHA-1 you were on before, letting you recover the work."
+      "explanation": "The reflog records every move of HEAD and branches on your machine. After a `reset --hard` too far, a bad rebase or a deleted branch, it shows the hash you were on, so you can point a branch at it again, as the demo did with `9e97033`."
     },
     {
       "id": "q9",
@@ -241,7 +571,7 @@
         "Is stored as its own tag object containing tagger name, date, and message"
       ],
       "correct": 3,
-      "explanation": "An annotated tag (`git tag -a`) creates an actual `tag` object in the object store with its own SHA-1, containing the target object SHA, tagger identity, timestamp, and message. A lightweight tag is just a ref file pointing directly to a commit — no tag object is created."
+      "explanation": "`git tag -a` creates a real `tag` object with its own hash, holding the target's hash and type, the tagger, a date and a message (in the demo, `git cat-file -t v1` printed `tag`). A lightweight tag is only a ref pointing straight at a commit (`git cat-file -t v1-light` printed `commit`)."
     },
     {
       "id": "q10",
@@ -254,7 +584,7 @@
         "Packfiles disable `git cat-file` because objects are no longer individually addressable by SHA-1"
       ],
       "correct": 0,
-      "explanation": "Packfiles use delta compression: similar blobs (like successive versions of the same file) are stored as one base object plus a chain of binary diffs. Packfiles are created by `git gc` or during network fetch/push operations — not on every commit. Objects remain fully addressable by SHA-1 via the packfile's `.idx` index."
+      "explanation": "Packfiles store some objects whole and others as deltas against similar objects, so many versions of a file cost little. They are created by `git gc` or during fetch and push, not on every commit, and every object stays addressable by hash through the pack's `.idx` index."
     }
   ]
 }

@@ -4,124 +4,441 @@
   "phase": 10,
   "week": 36,
   "icon": "gear",
-  "tagline": "Apply the scientific method to bugs: reproduce, hypothesise, isolate, fix — using breakpoints, logging, bisection, and rubber duck debugging.",
-  "readTime": "~20 min",
+  "tagline": "Find bugs with a repeatable loop: reproduce, test one falsifiable guess at a time, fix the root cause, and lock it in with a regression test.",
+  "readTime": "~18 min",
   "sections": [
     {
       "type": "intro",
-      "content": "Every programmer debugs. The difference between a junior and a senior developer is not that seniors write bug-free code — it is that seniors have **systematic strategies** that find and fix bugs faster, regardless of language, domain, or codebase size. Senior engineers have internalized a mental toolkit: a set of reliable moves they reach for automatically when something goes wrong.\n\nDebugging is the **scientific method applied to code**: observe a symptom, form a falsifiable hypothesis, run an experiment that could disprove it, and update your model. Its cardinal rule is **reproduce the bug first**; after that, every technique is a more or less efficient way of **narrowing the search space**."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart TD\n    OBS[\"Observe Symptom\\n(wrong output / crash / silence)\"]\n    REPR[\"Reproduce Reliably\\n(minimal failing case)\"]\n    HYP[\"Form Hypothesis\\n(specific suspected cause)\"]\n    EXP[\"Design Experiment\\n(breakpoint / log / test / bisect)\"]\n    RUN[\"Run Experiment\"]\n    CONF[\"Hypothesis Confirmed?\"]\n    FIX[\"Apply Fix\"]\n    VER[\"Verify Fix + Write Regression Test\"]\n    NEW[\"Refine / New Hypothesis\"]\n    OBS --> REPR\n    REPR --> HYP\n    HYP --> EXP\n    EXP --> RUN\n    RUN --> CONF\n    CONF -->|\"yes\"| FIX\n    CONF -->|\"no\"| NEW\n    NEW --> HYP\n    FIX --> VER",
-      "caption": "The scientific debugging loop. Each iteration narrows the search space. The loop always ends in a regression test — not just a fix — so the bug cannot silently resurface."
+      "content": "A shopping cart shows an item at $9.99 with quantity 2. You click **+**. The total should become 29.97. It shows **209.79**.\n\nWhat do you do first? Most beginners open the biggest file and start reading. This chapter teaches a calmer method that works in any language: **reproduce the bug, guess one cause, test the guess, fix the real cause, and lock the fix in with a test.** You will follow this one cart bug from symptom to fix, then learn the tools that make each step faster: `git bisect`, the rubber duck, breakpoints, logs and guard clauses.\n\nIt uses binary search from [Binary Search](/phase/phase4/binary-search), tests from [Testing & CI/CD](/phase/phase10/testing-cicd) and commits from [Git Internals](/phase/phase10/git-internals)."
     },
     {
       "type": "analogy",
-      "title": "The Doctor's Differential Diagnosis",
-      "content": "A good physician does not prescribe at random for a headache. They take a history, examine the patient, form a **differential diagnosis** (candidate causes ranked by probability), order **targeted tests** that rule candidates out, and update the diagnosis after each result.\n\nDebugging maps step for step: **reproducing** is taking the temperature; the differential is your ranked hypothesis list ('null user first, async race second'); **bisection** is a lab panel that rules out whole organ systems at once; the **step debugger** is the stethoscope. Under pressure, changing things at random is the panicking doctor giving every drug in the cabinet: the scientific loop is slower for five minutes and much faster after."
+      "title": "A doctor working out a diagnosis",
+      "content": "A good doctor does not prescribe at random for a headache. They first confirm the symptom (take the temperature). Then they list candidate causes, most likely first. This list is called a **differential diagnosis**. They order one test that can **rule a candidate out**, read the result, and update the list.\n\nDebugging maps step for step. Confirming the symptom is **reproducing** the bug. The candidate list is your list of **hypotheses**. Each lab test is an **experiment**. Changing code at random is the panicking doctor who gives every drug in the cabinet: you might feel better, but you will never know which drug worked."
     },
     {
       "type": "explanation",
-      "title": "Reproduce First: Building the Minimal Failing Case",
-      "content": "The most common debugging mistake is attempting to fix a bug before you can reliably trigger it. Without a consistent reproduction you have no way to know whether your fix actually worked, or whether the bug just did not happen to manifest on that particular run.\n\n**The goal is the minimal failing case**: the smallest, most isolated input or sequence of steps that reliably triggers the wrong behavior. Strip out unrelated code. Replace network calls with hardcoded responses. Use the simplest possible data. The process of building the minimal case frequently reveals the bug on its own — you discover that the bug disappears when you remove feature X, which tells you the bug is in feature X.\n\nA minimal reproduction also has a second major benefit: it is easy to share. If you need to ask a colleague for help, or file a bug report on an open-source dependency, a twelve-line script that always reproduces the problem is infinitely more useful than 'it breaks when I do some stuff in the app under certain conditions'.\n\n**What counts as reproduced?** Ideally, the bug fires on every single run. If it is intermittent — a race condition, a flaky network response, a timing-dependent crash — you need a slightly different strategy: identify under what conditions it fires more or less frequently, then construct a test harness that increases frequency (running the scenario in a tight loop, injecting artificial latency, using a mock clock). An intermittent bug that fires 10% of the time can be made to fire 10 times per second with the right harness, which is effectively deterministic.\n\n**Isolate the environment.** A bug that only appears on one developer's machine might be a version mismatch, a different OS path separator, a different locale, or a different time zone. Compare environment variables, dependency versions (run `node --version`, `python --version`, check `package-lock.json` or `requirements.txt`), and OS settings. Docker is invaluable here — packaging the exact environment makes 'works on my machine' an eliminable variable."
+      "title": "Five words you need first",
+      "content": "- **Symptom**: what you can see going wrong. Here: the total shows 209.79.\n- **Root cause**: the first wrong thing in the chain that produced the symptom. Fixing it makes the symptom impossible, not just hidden.\n- **Reproduction**: a way to make the bug happen on demand. The best one is a **minimal failing case**: the smallest input or script that still shows the bug every time.\n- **Hypothesis**: a specific guess about the cause that an experiment could **prove wrong**. A guess that can be proven wrong is called **falsifiable**.\n- **Regression test**: an automated test that recreates the bug's conditions and checks the right answer. A **regression** is something that used to work and broke again; this test stops that from happening silently.\n\nHere is the cart code. `calcCartTotal` multiplies price by quantity; `incrementQty` runs when you click **+**:\n\n| Function | What it does |\n|---|---|\n| `calcCartTotal(items)` | sum of `item.price * item.qty` |\n| `incrementQty(item)` | returns a copy with `qty: item.qty + 1` |"
     },
     {
-      "type": "diagram",
-      "mermaid": "flowchart LR\n    FULL[\"Full application\\n(800+ files)\"]\n    MOD[\"Suspicious module\\n(one file)\"]\n    FUNC[\"Suspicious function\\n(one function)\"]\n    CASE[\"Minimal input\\n(3 lines)\"]\n    FULL -->|\"remove unrelated code\"| MOD\n    MOD -->|\"remove unrelated functions\"| FUNC\n    FUNC -->|\"hardcode minimal input\"| CASE",
-      "caption": "Shrink the reproduction surface until only the essential behavior remains. Each reduction step makes the root cause more visible."
+      "type": "walkthrough",
+      "title": "Debugging the cart bug, step by step",
+      "caption": "Follow one bug through the whole loop. Note that experiment 1 checks only the first half of the hypothesis.",
+      "nodes": [
+        {
+          "id": "sym",
+          "label": "Symptom",
+          "sub": "wrong total",
+          "x": 60,
+          "y": 40
+        },
+        {
+          "id": "rep",
+          "label": "Reproduce",
+          "sub": "tiny script",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "hyp",
+          "label": "Hypothesis",
+          "sub": "a guess",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "exp",
+          "label": "Experiment",
+          "sub": "a test run",
+          "x": 340,
+          "y": 130
+        },
+        {
+          "id": "fix",
+          "label": "Fix",
+          "sub": "root cause",
+          "x": 200,
+          "y": 200
+        },
+        {
+          "id": "test",
+          "label": "Regression",
+          "sub": "test",
+          "x": 60,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "The symptom",
+          "content": "A user reports: item $9.99, qty 2, click **+**, total shows **209.79** instead of 29.97. Do not touch the code yet. First, make the bug happen on demand.",
+          "show": [
+            "sym",
+            "rep",
+            "hyp",
+            "exp",
+            "fix",
+            "test"
+          ],
+          "state": {
+            "rep": "dim",
+            "hyp": "dim",
+            "exp": "dim",
+            "fix": "dim",
+            "test": "dim",
+            "sym": "hot"
+          },
+          "tags": {
+            "sym": "209.79, not 29.97"
+          }
+        },
+        {
+          "title": "Reproduce it in a tiny script",
+          "content": "Copy the real API response, `{ price: 9.99, qty: '2' }`, into a three-line script that calls `incrementQty` then `calcCartTotal`. It prints 209.79 on every run. Now you have a minimal failing case: no UI, no network.",
+          "show": [
+            "sym",
+            "rep",
+            "hyp",
+            "exp",
+            "fix",
+            "test"
+          ],
+          "edges": [
+            {
+              "from": "sym",
+              "to": "rep",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "hyp": "dim",
+            "exp": "dim",
+            "fix": "dim",
+            "test": "dim",
+            "rep": "hot"
+          },
+          "tags": {
+            "rep": "209.79 every run"
+          }
+        },
+        {
+          "title": "Write a two-part hypothesis",
+          "content": "Notice the quotes around `'2'`. Hypothesis: **(1)** `qty` arrives as a string, **and (2)** some code uses `+` on it, which joins text instead of adding. Each part needs its own experiment.",
+          "show": [
+            "sym",
+            "rep",
+            "hyp",
+            "exp",
+            "fix",
+            "test"
+          ],
+          "edges": [
+            {
+              "from": "rep",
+              "to": "hyp",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "sym": "dim",
+            "exp": "dim",
+            "fix": "dim",
+            "test": "dim",
+            "hyp": "hot"
+          },
+          "tags": {
+            "hyp": "string AND +"
+          }
+        },
+        {
+          "title": "Experiment 1 tests part 1 only",
+          "content": "`typeof fromApi.qty` prints `string`. Part 1 is true. But this proves only the **premise** (the starting fact). It does not prove that the string **causes** the wrong total. Do not stop here.",
+          "show": [
+            "sym",
+            "rep",
+            "hyp",
+            "exp",
+            "fix",
+            "test"
+          ],
+          "edges": [
+            {
+              "from": "hyp",
+              "to": "exp",
+              "flow": "forward",
+              "label": "exp 1"
+            }
+          ],
+          "state": {
+            "sym": "dim",
+            "rep": "dim",
+            "fix": "dim",
+            "test": "dim",
+            "exp": "hot"
+          },
+          "tags": {
+            "exp": "typeof: 'string'"
+          }
+        },
+        {
+          "title": "Experiment 2 clears calcCartTotal",
+          "content": "Call `calcCartTotal` on the item without clicking **+**. It prints 19.98, which is correct: `*` turns `'2'` into the number 2. So the multiply is innocent. One suspect eliminated.",
+          "show": [
+            "sym",
+            "rep",
+            "hyp",
+            "exp",
+            "fix",
+            "test"
+          ],
+          "edges": [
+            {
+              "from": "hyp",
+              "to": "exp",
+              "flow": "both",
+              "label": "exp 2"
+            }
+          ],
+          "state": {
+            "sym": "dim",
+            "rep": "dim",
+            "fix": "dim",
+            "test": "dim",
+            "exp": "hot"
+          },
+          "tags": {
+            "exp": "no click: 19.98"
+          }
+        },
+        {
+          "title": "Experiment 3 tests part 2",
+          "content": "`incrementQty(fromApi).qty` is `\"21\"`. In JavaScript, `'2' + 1` joins text. Then 9.99 × 21 = 209.79, exactly the symptom. Both parts confirmed: this is the cause.",
+          "show": [
+            "sym",
+            "rep",
+            "hyp",
+            "exp",
+            "fix",
+            "test"
+          ],
+          "edges": [
+            {
+              "from": "hyp",
+              "to": "exp",
+              "flow": "forward",
+              "label": "exp 3"
+            }
+          ],
+          "state": {
+            "sym": "dim",
+            "rep": "dim",
+            "fix": "dim",
+            "test": "dim",
+            "exp": "hot"
+          },
+          "tags": {
+            "exp": "'2' + 1 → '21'"
+          }
+        },
+        {
+          "title": "Fix the root cause",
+          "content": "The root cause is not `incrementQty`. It is that the text from the API is never converted. Add `parseCartItem` where data enters the app, so every function gets numbers. Total: 29.97.",
+          "show": [
+            "sym",
+            "rep",
+            "hyp",
+            "exp",
+            "fix",
+            "test"
+          ],
+          "edges": [
+            {
+              "from": "exp",
+              "to": "fix",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "sym": "dim",
+            "rep": "dim",
+            "hyp": "dim",
+            "test": "dim",
+            "fix": "hot"
+          },
+          "tags": {
+            "fix": "total 29.97"
+          }
+        },
+        {
+          "title": "Lock it in with a regression test",
+          "content": "Turn the reproduction into checks that run on every commit: string qty becomes a number, `+1` adds, total is 29.97, garbage qty is rejected. All four pass. If anyone removes the conversion later, a test fails.",
+          "show": [
+            "sym",
+            "rep",
+            "hyp",
+            "exp",
+            "fix",
+            "test"
+          ],
+          "edges": [
+            {
+              "from": "fix",
+              "to": "test",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "sym": "dim",
+            "rep": "dim",
+            "hyp": "dim",
+            "exp": "dim",
+            "test": "hot"
+          },
+          "tags": {
+            "test": "4 checks PASS"
+          }
+        }
+      ]
     },
     {
       "type": "explanation",
-      "title": "The Scientific Method: Falsifiable Hypotheses and Controlled Experiments",
-      "content": "Once you can reproduce the bug, form a **specific, falsifiable hypothesis**. 'Something is wrong with the payment flow' is not a hypothesis — it is a restatement of the symptom. A real hypothesis looks like: 'The cart total is wrong because `qty` arrives as a string from the API, and somewhere we *add* to it — in JavaScript `'2' + 1` is the string `'21'`, while `*` would have coerced it to a number.'\n\nA falsifiable hypothesis is one you can *prove wrong*. If your experiment can only confirm the hypothesis but never refute it, the experiment is not useful. The best experiments are the ones where you can predict exactly what will happen under both the 'hypothesis is correct' and 'hypothesis is incorrect' cases:\n\n- If `qty` is a string, then `console.log(typeof item.qty)` will print `'string'`.\n- If `qty` is a number, it will print `'number'`.\n\nRun the experiment. If the output is `'string'`, your hypothesis survives and you know where to look next (any `+` on that value) and the fix (parse to a number at the API boundary). If it is `'number'`, your hypothesis is wrong, you have eliminated one cause, and you form a new hypothesis.\n\n**The golden rule of experiments: change one thing at a time.** If you change three things simultaneously and the bug disappears, you do not know which change fixed it. You might remove the wrong two changes and reintroduce the bug. Worse, two of the changes might have been harmless or even counterproductive, and you now ship unnecessary code changes. In a collaborative codebase, unnecessary changes create merge conflicts and add cognitive load for reviewers.\n\n**Maintain a debugging log.** When a bug takes more than fifteen minutes to resolve, write down what you have tried and what the results were. This prevents the frustrating experience of trying the same experiment twice an hour later because you forgot you already ruled it out. It also gives you a narrative to share with a colleague if you get stuck."
-    },
-    {
-      "type": "explanation",
-      "title": "Bisection: Binary Search Through Commits and Code",
-      "content": "**Bisection** is the most powerful technique for a specific class of bugs: regressions, where something used to work and now does not. The insight is that commit history is a sorted array — sorted by time — and you can binary-search through it to find the first commit that introduced the bug in O(log n) steps instead of O(n).\n\nWith `git bisect`, you tell Git the last known-good commit and the current known-bad commit. Git checks out the midpoint commit. You test it (run your minimal reproduction case). You mark it `good` or `bad`. Git checks out the new midpoint. Repeat. After log₂(n) rounds, Git identifies the exact commit that introduced the regression. For a project with 1000 commits between good and bad, this takes at most 10 rounds — each round costs only the time to run your test.\n\nThe workflow:\n```bash\ngit bisect start\ngit bisect bad HEAD\ngit bisect good v2.1.0\n# Git checks out a midpoint commit\n# ... run your test ...\ngit bisect good   # or: git bisect bad\n# Git checks out the new midpoint\n# ... repeat until Git prints: 'abc123 is the first bad commit'\ngit bisect reset  # return to HEAD\n```\n\nIf you have an automated test for the bug, you can fully automate bisect: `git bisect run yarn test --testNamePattern='cart total'`. Git will run the command at each midpoint and use the exit code to navigate automatically: 0 = good, 125 = skip (this commit can't be tested, e.g. it doesn't build), any other code from 1 to 127 = bad, and anything above 127 aborts the bisect. Other useful options: `git bisect skip` for untestable commits by hand, `git bisect start --first-parent` to walk only the merge commits on main, `git bisect terms --term-old=fast --term-new=slow` (or `old`/`new`) when you are hunting a *change* rather than a bug, and `git bisect log`/`replay` to save and rerun a session.\n\n**The same bisection logic applies within code.** If you have a multi-step pipeline — parse → validate → transform → render — and the output is wrong, you do not need to read all four steps. Add a log or assertion at the midpoint (after step 2). If the intermediate state is correct there, the bug is in step 3 or 4; if wrong, it is in step 1 or 2. Apply recursively until isolated to a single function or even a single line. This is dramatically faster than reading the entire pipeline top-to-bottom hoping to spot the error by eye."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "sequenceDiagram\n    participant DEV as Developer\n    participant GIT as git bisect\n    participant TEST as Test Script\n    DEV->>GIT: git bisect start\n    DEV->>GIT: git bisect bad HEAD\n    DEV->>GIT: git bisect good v1.0\n    GIT-->>DEV: Checkout commit at midpoint M1\n    DEV->>TEST: Run test\n    TEST-->>DEV: FAIL\n    DEV->>GIT: git bisect bad\n    GIT-->>DEV: Checkout earlier midpoint M2\n    DEV->>TEST: Run test\n    TEST-->>DEV: PASS\n    DEV->>GIT: git bisect good\n    GIT-->>DEV: Found first bad commit",
-      "caption": "git bisect performs binary search over commits. Each good/bad label halves the search space. 1024 commits → about 10 steps (⌈log₂ n⌉)."
-    },
-    {
-      "type": "explanation",
-      "title": "Rubber Duck Debugging: The Power of Articulation",
-      "content": "Rubber duck debugging is the practice of explaining your code, line by line, out loud to an inanimate object — a rubber duck, a potted plant, a blank document, or an imaginary colleague. The technique was popularized in the book *The Pragmatic Programmer* by Hunt and Thomas, though programmers had been practicing it informally long before.\n\nWhy does it work? When you *write* code, your brain operates in execution mode — it knows what you *intended* each line to do, and it fills in that intent automatically when you re-read the code. The intention and the implementation blur together. When you *explain* code to someone else (even an inanimate proxy), you have to translate it into language: you have to make the implicit explicit. This forces a different kind of processing — a meta-cognitive layer on top of the code.\n\nThe moment you say 'and here I assume the user object always has a `name` property,' you hear yourself say the word 'assume,' and a small alarm fires. *Do I actually know that? Have I verified it? What happens when it is null?* The contradiction between what you believe and what the code actually does surfaces in the act of articulation.\n\nRubber duck debugging is particularly effective for two categories of bugs:\n\n1. **Logic errors** — where the code does exactly what you wrote, but what you wrote is not what you meant. Explaining 'and then I add one to qty' — while remembering that qty came straight from the JSON response — immediately surfaces the type mismatch.\n\n2. **Assumption violations** — where you made an implicit assumption (this array is never empty, this callback always fires exactly once, this API returns UTC times) that turned out to be false. Stating assumptions explicitly is the first step to questioning them.\n\nA structured rubber duck checklist for when you are stuck: (1) What does this function receive — type, range, can it be null or undefined? (2) What does it return, and when? (3) What are the side effects — does it mutate shared state, write to disk, call an API? (4) What has already been verified to work? (5) What is the first line where 'correct' becomes 'incorrect'? Answering question 5 specifically reduces the problem to a single-line suspect."
-    },
-    {
-      "type": "explanation",
-      "title": "Breakpoints and the Step Debugger",
-      "content": "A **breakpoint** is an instruction to the runtime to pause execution at a specific line and transfer control to the debugger, letting you inspect the program's full state — all in-scope variables, the call stack, heap objects — at that exact moment. This is categorically more powerful than `console.log` for interactive debugging because:\n\n- You can inspect any variable without knowing in advance which ones matter.\n- You can evaluate arbitrary expressions in the debugger's console against the live program state.\n- You can see the full call stack — not just the current function, but the entire chain of calls that led here.\n- You can modify variable values in-flight and resume execution to test hypotheses without restarting.\n\n**Breakpoint types** beyond the basic line breakpoint:\n\n- **Conditional breakpoints**: pause only when a condition is true (e.g., `item.id === 42`). Essential for loops with thousands of iterations.\n- **Logpoints** (VS Code): print a message without pausing, like a non-intrusive `console.log` that you can add and remove without touching code.\n- **Exception breakpoints**: pause automatically whenever any exception is thrown, even if caught. Catches bugs that swallow errors silently.\n- **Watch expressions**: continuously evaluate an expression as you step, alerting you when it changes.\n\n**Getting a debugger attached in JavaScript:** put a `debugger;` statement in the code, or start Node with `node --inspect-brk app.js` and open Chrome DevTools (`chrome://inspect`) or use VS Code's JavaScript Debug Terminal; browsers use DevTools' Sources panel.\n\n**Stepping commands** in any debugger:\n- **Step Over (F10)**: execute the current line and pause at the next line in the same function. If the line contains a function call, the entire function runs without entering it.\n- **Step Into (F11)**: descend into the function being called on the current line.\n- **Step Out (Shift+F11)**: run the rest of the current function and pause at the caller.\n- **Continue (F5)**: run until the next breakpoint.\n\n**Strategy for using the step debugger efficiently**: do not start at line 1 and step through everything. Set a breakpoint just before the point where the output first looks wrong, confirm the inputs are what you expected, then step through the suspicious logic. Use Step Over for functions you trust, Step Into only when you need to verify a function's internal behavior."
+      "title": "The whole hunt in one table",
+      "content": "| Step | What you did | Result | What you learned |\n|---|---|---|---|\n| Reproduce | 3-line script with the real API data | 209.79 every run | the bug is in the cart functions, not the UI |\n| Exp 1 | `typeof fromApi.qty` | `string` | premise true; cause not yet shown |\n| Exp 2 | total without clicking **+** | 19.98 (correct) | `calcCartTotal` is innocent |\n| Exp 3 | `incrementQty(fromApi).qty` | `\"21\"` | `+` joins text: cause confirmed |\n| Fix | `parseCartItem` where data enters | 29.97 | root cause removed |\n| Lock in | 4 regression checks | all PASS | the bug cannot return silently |\n\nTwo lessons from this table:\n\n**1. Test the premise and the cause separately.** \"qty is a string\" was true, yet strings alone did not break the total: the multiply handled them fine. Only the experiment on `+` showed *why* the number was wrong. A true premise is not a confirmed cause.\n\n**2. Each experiment could have failed.** If experiment 3 had printed `3`, the hypothesis would be refuted and you would form a new one. That is what makes a hypothesis useful."
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Example",
-      "code": "// ── STEP 1: Reproduce with a minimal failing case ─────────────\n// Bug reported: \"cart totals are sometimes wrong after changing quantity\"\n// WRONG: open the 800-line CartPage component and start reading\n// RIGHT: extract the functions involved and test them in isolation\n\nfunction calcCartTotal(items) {\n  return items.reduce((sum, item) => sum + item.price * item.qty, 0);\n}\nfunction incrementQty(item) {\n  return { ...item, qty: item.qty + 1 };\n}\n\n// Hypothesis A: \"qty arrives as a string and breaks the total\"\nconsole.log(calcCartTotal([{ price: 9.99, qty: 2 }]));   // 19.98 ✓\nconsole.log(calcCartTotal([{ price: 9.99, qty: '2' }])); // 19.98 ✓ — `*` coerces '2' to 2\n// → Hypothesis A is FALSIFIED for calcCartTotal. Refine it:\n\n// Hypothesis B: \"a string qty breaks code that ADDS to qty\"\nconst fromApi = { price: 9.99, qty: '2' };   // the API sends qty as a string\nconst bumped = incrementQty(fromApi);\nconsole.log(bumped.qty);                      // '21' ✗ — `+` concatenates\nconsole.log(calcCartTotal([bumped]).toFixed(2)); // 209.79 ✗ BUG reproduced\n\n// Root-cause fix: normalise types once, at the API boundary\nfunction parseCartItem(raw) {\n  const price = Number(raw.price);\n  const qty = Number(raw.qty);\n  if (!Number.isFinite(price) || !Number.isInteger(qty) || qty < 0) {\n    throw new TypeError(`parseCartItem: bad item ${JSON.stringify(raw)}`);\n  }\n  return { ...raw, price, qty };\n}\nconsole.log(incrementQty(parseCartItem(fromApi)).qty); // 3 ✓\n\n// ── STEP 2: Write regression tests for the bug ───────────────\n// (plain asserts here; in Jest/Vitest these would be test() blocks)\nfunction assertEqual(actual, expected, label) {\n  const pass = Math.abs(actual - expected) < 0.001;\n  console.log((pass ? '✓' : '✗') + ' ' + label);\n  if (!pass) throw new Error(`Expected ${expected}, got ${actual}`);\n}\nconst item = parseCartItem({ price: '10', qty: '3' });\nassertEqual(item.qty, 3, 'string qty is parsed to a number');\nassertEqual(incrementQty(item).qty, 4, 'increment after parse adds, not concatenates');\nassertEqual(calcCartTotal([incrementQty(item)]), 40, 'total after increment');\nassertEqual(calcCartTotal([]), 0, 'empty cart');\ntry { parseCartItem({ price: 5, qty: 'two' }); console.log('✗ should throw'); }\ncatch (e) { console.log('✓ non-numeric qty rejected:', e.message); }",
-      "explanation": "The minimal reproduction does two jobs. First it *falsifies* the obvious hypothesis — multiplication coerces strings, so `calcCartTotal` is innocent — which is exactly why you test hypotheses instead of assuming them. The refined hypothesis (string + number concatenates) reproduces the bug in three lines. The fix goes at the root cause, the API boundary, where `parseCartItem` normalises types once and fails loudly on garbage instead of letting a string leak through the app. The regression checks encode the bug permanently: if anyone removes the parsing step, the 'increment after parse' check fails immediately."
+      "label": "The cart bug, reproduced, explained and fixed",
+      "code": "// The cart bug from this chapter, traced end to end.\n// Symptom: item costs 9.99, qty 2. User clicks \"+\". Total shows 209.79, not 29.97.\n\nfunction calcCartTotal(items) {\n  return items.reduce((sum, item) => sum + item.price * item.qty, 0);\n}\nfunction incrementQty(item) {\n  return { ...item, qty: item.qty + 1 };\n}\n\n// ── Reproduce: the minimal failing case (no UI, no network) ──\nconst fromApi = { price: 9.99, qty: '2' };          // copied from the real API response\nconsole.log('repro total:', calcCartTotal([incrementQty(fromApi)]).toFixed(2));\n\n// Hypothesis H: \"qty arrives as a string (part 1)\n//                AND some code uses + on it, which joins text (part 2)\"\n\n// Experiment 1 tests part 1 only (the premise)\nconsole.log('exp 1 typeof qty:', typeof fromApi.qty);\n\n// Experiment 2: is calcCartTotal to blame? It only multiplies.\nconsole.log('exp 2 total, no click:', calcCartTotal([fromApi]).toFixed(2));\n\n// Experiment 3 tests part 2 (the cause): what does + do?\nconsole.log('exp 3 qty after +1:', JSON.stringify(incrementQty(fromApi).qty));\n\n// ── Fix at the root cause: convert types once, where data enters ──\nfunction parseCartItem(raw) {\n  const price = Number(raw.price);\n  const qty = Number(raw.qty);\n  if (!Number.isFinite(price) || !Number.isInteger(qty) || qty < 0) {\n    throw new TypeError(`parseCartItem: bad item ${JSON.stringify(raw)}`);\n  }\n  return { ...raw, price, qty };\n}\n\n// ── Regression tests: the bug, frozen as checks ──\nfunction check(label, actual, expected) {\n  const pass = Math.abs(actual - expected) < 0.001;\n  console.log((pass ? 'PASS ' : 'FAIL ') + label);\n  if (!pass) throw new Error(`${label}: expected ${expected}, got ${actual}`);\n}\nconst item = parseCartItem(fromApi);\ncheck('string qty becomes a number', item.qty, 2);\ncheck('+1 adds, does not join', incrementQty(item).qty, 3);\ncheck('total after +1 is 29.97', calcCartTotal([incrementQty(item)]), 29.97);\ntry { parseCartItem({ price: 5, qty: 'two' }); console.log('FAIL should throw'); }\ncatch (e) { console.log('PASS bad qty rejected:', e.message); }",
+      "explanation": "This is the walkthrough as one runnable file (`node cart.js`). Each experiment prints one line, and the last four lines are the regression checks. Real output:\n\n```text\nrepro total: 209.79\nexp 1 typeof qty: string\nexp 2 total, no click: 19.98\nexp 3 qty after +1: \"21\"\nPASS string qty becomes a number\nPASS +1 adds, does not join\nPASS total after +1 is 29.97\nPASS bad qty rejected: parseCartItem: bad item {\"price\":5,\"qty\":\"two\"}\n```\n\nThe fix lives in `parseCartItem`, at the **boundary**: the place where outside data enters your program. It converts types once and throws a clear error on garbage like `'two'`. In a real project the four checks would be `test()` blocks in Jest or Vitest."
     },
     {
       "type": "explanation",
-      "title": "Structured Logging for Production Debugging",
-      "content": "When a production system is misbehaving, you typically cannot attach a debugger. The application is running on a remote server, handling real user traffic, and pausing execution for inspection is not an option. This is where **structured logging** becomes your primary debugging tool.\n\nStructured logging means emitting log entries as machine-parseable records (usually JSON or key-value pairs) rather than free-form strings, each with a timestamp, a severity level (`DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL`), the message and the context needed to understand it without reading surrounding lines. Log levels, correlation IDs, OpenTelemetry tracing and log aggregation are taught in full in [Logging & Distributed Tracing](/phase/phase19/logging-and-distributed-tracing).\n\n**What to log** for debugging: at a minimum, log at function entry with inputs (or a summary of inputs) and at function exit with the output or result status. Log every external call (HTTP, database, queue) with its duration and outcome. Log every state transition (order moved to 'processing', user account locked). Never log sensitive data — passwords, full credit card numbers, auth tokens.\n\n**Follow one request:** generate a **correlation ID** (in practice an OpenTelemetry trace ID) at the edge, propagate it through every downstream call and log it on every entry. Finding every log line of a failing request is then a single filter query in your log tool (Datadog, Grafana Loki, ELK, CloudWatch Logs Insights), and the trace waterfall shows *which* service and call is slow or failing. Learning to write effective queries in your log tool is as important as writing the logs."
+      "title": "The general loop",
+      "content": "Strip away the cart and you get the loop every debugging session follows. Its rule: **reproduce first**. After that, every technique in this chapter is a way to **narrow the search space**, meaning to cut down the set of places the bug could be hiding.\n\n1. **Observe** the symptom precisely: exact input, exact wrong output.\n2. **Reproduce** it, ideally as a minimal failing case.\n3. **Hypothesise** one specific, falsifiable cause.\n4. **Experiment**: change or inspect one thing and predict the result *before* you run it.\n5. If the result matches, **fix** the root cause. If not, refine the hypothesis and go back to 3.\n6. **Verify** the fix and write a regression test."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n    OBS[\"Observe the symptom\\ntotal shows 209.79\"]\n    REPR[\"Reproduce it\\nminimal failing case\"]\n    HYP[\"Form a falsifiable hypothesis\"]\n    EXP[\"Run one experiment\\nchange one thing\"]\n    CONF{\"Result matches\\nthe prediction?\"}\n    FIX[\"Fix the root cause\"]\n    VER[\"Verify + write a regression test\"]\n    NEW[\"Refine or replace\\nthe hypothesis\"]\n    OBS --> REPR --> HYP --> EXP --> CONF\n    CONF -->|\"yes\"| FIX --> VER\n    CONF -->|\"no\"| NEW --> HYP",
+      "caption": "The debugging loop. Each pass narrows where the bug can be. It ends with a regression test, not just a fix."
+    },
+    {
+      "type": "explanation",
+      "title": "A closer look: reproduce first",
+      "content": "The most common mistake is trying to fix a bug before you can trigger it. Without a reproduction you cannot tell whether your fix worked or whether the bug simply did not show up this time.\n\n**Shrink it.** Remove unrelated code, replace network calls with hardcoded responses, use the simplest data. Shrinking often reveals the bug on its own: if the bug disappears when you remove feature X, the bug involves feature X. A small reproduction is also easy to share with a colleague or attach to a bug report.\n\n**Intermittent bugs** happen only sometimes, for example a **race condition**, where the result depends on which of two concurrent tasks runs first (see [Concurrency & Deadlock](/phase/phase5/concurrency-deadlocks)). Find the conditions that make it more frequent, then build a harness that forces them: run the scenario in a tight loop, add artificial delays, or use a fake clock. A bug that fires 10% of the time becomes, in a loop of 100 runs, a bug you see on almost every try.\n\n**Environment differences.** A bug only on one machine may be a different runtime version, OS, locale or time zone. Compare `node --version`, the lock file (`package-lock.json`) and environment variables. A container (Docker) packs the exact environment so \"works on my machine\" stops being a variable."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart LR\n    FULL[\"Whole app\\n800-line CartPage\"]\n    MOD[\"Cart functions only\"]\n    FUNC[\"calcCartTotal +\\nincrementQty\"]\n    CASE[\"3-line script\\nqty: '2' from the API\"]\n    FULL -->|\"remove the UI\"| MOD\n    MOD -->|\"remove unrelated code\"| FUNC\n    FUNC -->|\"hardcode the input\"| CASE",
+      "caption": "Shrinking the cart bug until only the essential behaviour remains. Each cut makes the cause easier to see."
+    },
+    {
+      "type": "explanation",
+      "title": "A closer look: good hypotheses and fair experiments",
+      "content": "\"Something is wrong with the cart\" is not a hypothesis. It restates the symptom. A useful hypothesis names a mechanism and lets you **predict both outcomes** before you run anything:\n\n| If the hypothesis is… | Experiment 3 prints… |\n|---|---|\n| true (`+` joins text) | `\"21\"` |\n| false | `3` |\n\nIf you cannot name a result that would prove you wrong, the experiment is not testing anything.\n\n**Change one thing at a time.** Change three things and the bug disappears, and you do not know which change fixed it. Two of them may be useless or harmful, and now they ship too. In a shared codebase they also cause merge conflicts and slow down reviews.\n\n**Keep a debugging log.** When a bug takes more than about fifteen minutes, write down each experiment and its result. You will not repeat a test you already ran, and you have a clear story to share if you ask for help."
+    },
+    {
+      "type": "explanation",
+      "title": "Bisection: binary search through commits",
+      "content": "Some bugs are **regressions**: the feature used to work and now does not. Commits are ordered by time, so you can **binary search** them: test the middle commit, keep the half that must contain the change, repeat. That is **bisection**. It needs about log₂(n) tests instead of n.\n\n**A real run.** Nine commits, `c1` to `c9`. `c1` is known good, `c9` is known bad. The first bad commit is one of `c2`–`c9`: 8 candidates, so log₂ 8 = 3 tests.\n\n| Test | Git checks out | Test result | Candidates left |\n|---|---|---|---|\n| start | – | – | c2–c9 (8) |\n| 1 | c5 | pass → good | c6–c9 (4) |\n| 2 | c7 | fail → bad | c6–c7 (2) |\n| 3 | c6 | fail → bad | c6 (1) |\n\nGit prints `c6 is the first bad commit` (it really prints the commit's SHA). The commands:\n\n```bash\ngit bisect start          # begin a session\ngit bisect bad HEAD       # the current commit is broken\ngit bisect good v2.1.0    # this older tag worked\n# Git checks out a commit in the middle. Run your test, then:\ngit bisect good           # or: git bisect bad\n# ...repeat until Git prints \"<sha> is the first bad commit\"\ngit bisect reset          # go back to where you started\n```\n\n**Automate it.** If a script can tell good from bad, `git bisect run npm test` runs it at every step and reads its **exit code** (the number a program returns when it ends): `0` = good, `125` = skip this commit (for example, it does not build), any other code from `1` to `127` = bad. The run above used `git bisect run`."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "sequenceDiagram\n    participant DEV as Developer\n    participant GIT as git bisect\n    participant TEST as Test script\n    DEV->>GIT: git bisect start HEAD HEAD~8\n    Note over DEV,GIT: c9 is bad, c1 is good\n    GIT-->>DEV: check out c5\n    DEV->>TEST: run test on c5\n    TEST-->>DEV: PASS\n    DEV->>GIT: git bisect good\n    GIT-->>DEV: check out c7\n    DEV->>TEST: run test on c7\n    TEST-->>DEV: FAIL\n    DEV->>GIT: git bisect bad\n    GIT-->>DEV: check out c6\n    DEV->>TEST: run test on c6\n    TEST-->>DEV: FAIL\n    DEV->>GIT: git bisect bad\n    GIT-->>DEV: c6 is the first bad commit",
+      "caption": "The same run as the table: c5 passes, c7 and c6 fail, so c6 is the first bad commit. Three tests for eight candidates."
+    },
+    {
+      "type": "explanation",
+      "title": "Bisection inside your code",
+      "content": "The same halving works on code. Suppose a four-step pipeline, `parse → validate → transform → render`, gives wrong output. Do not read all four steps. Add a log or an **assertion** (a line that checks a condition and complains if it is false) after step 2:\n\n- state correct there → the bug is in step 3 or 4;\n- state wrong there → the bug is in step 1 or 2.\n\nPut the next checkpoint in the middle of the surviving half and repeat. Four steps need two checkpoints; a thousand lines need about ten. Reading the whole pipeline top to bottom and hoping to spot the bug is the slow, linear version of the same search."
+    },
+    {
+      "type": "explanation",
+      "title": "Rubber duck debugging",
+      "content": "**Rubber duck debugging** means explaining your code, line by line, out loud to an object: a rubber duck, a plant, a blank document. The name comes from the book *The Pragmatic Programmer* (Hunt and Thomas).\n\nWhy it works: when you re-read your own code, your brain fills in what you *meant*. When you explain it, you must put each step into words, so hidden assumptions become explicit. You say \"and here I add one to `qty`\", remember that `qty` came straight from the JSON, and the cart bug is obvious.\n\nIt is strongest against two kinds of bugs:\n1. **Logic errors**: the code does what you wrote, but you wrote the wrong thing.\n2. **Broken assumptions**: \"this array is never empty\", \"this callback fires once\", \"this API returns numbers\".\n\nA checklist for when you are stuck: (1) What does this function receive: type, range, can it be null? (2) What does it return, and when? (3) What side effects does it have? (4) What have I already verified? (5) What is the **first line** where the state goes from correct to wrong? Answering (5) leaves a single suspect line."
+    },
+    {
+      "type": "explanation",
+      "title": "Breakpoints and the step debugger",
+      "content": "A **breakpoint** tells the runtime to pause at a line and hand control to a **debugger**, a tool that shows the program's full state at that moment. Compared with `console.log`, you can:\n\n- inspect any variable without deciding in advance which ones matter;\n- evaluate expressions against the live state;\n- see the **call stack** (the chain of function calls that led here);\n- change a value and continue, to test a hypothesis without restarting.\n\n**Kinds of breakpoint:**\n- **Conditional**: pause only when a condition is true, e.g. `item.qty === '2'`. Essential inside loops.\n- **Logpoint**: print a message without pausing, like a `console.log` you add without editing the code.\n- **Exception breakpoint**: pause whenever an error is thrown, even if something catches it.\n- **Watch expression**: an expression re-evaluated at every step.\n\n**Attaching in JavaScript:** write `debugger;` in the code, or start Node with `node --inspect-brk app.js` and open `chrome://inspect` in Chrome (or use VS Code's JavaScript Debug Terminal). In a browser, use the DevTools Sources panel.\n\n**Stepping (VS Code keys):**\n- **Step Over (F10)**: run the current line; a function call on it runs completely without entering it.\n- **Step Into (F11)**: go inside the function called on this line.\n- **Step Out (Shift+F11)**: finish the current function and pause in the caller.\n- **Continue (F5)**: run to the next breakpoint.\n\nDo not step from line 1. Set a breakpoint just before the output first looks wrong, check the inputs, then step. Step Over functions you trust; Step Into only the suspects."
+    },
+    {
+      "type": "explanation",
+      "title": "Logs: debugging where you cannot pause",
+      "content": "On a production server you cannot pause the program: real users are waiting. Your main tool there is **logging**, and the useful kind is **structured logging**: each log entry is a machine-readable record (usually one JSON object per line), not a free-form sentence. Each entry carries:\n\n- a time and a **level**: `debug` < `info` < `warn` < `error`. A setting such as `LOG_LEVEL=info` hides everything below it;\n- a short message;\n- **context**: the IDs and values needed to understand the entry on its own.\n\n**Follow one request.** Give every incoming request a **request ID** (also called a **correlation ID**) and put it on every log line that request produces. To see everything that happened to one failing request, you filter by that one ID.\n\n**What to log:** inputs at the start of important functions, the outcome at the end, every call to another system (HTTP, database, queue) with its duration and result, and every state change (\"order moved to paid\"). **Never** log passwords, card numbers or auth tokens.\n\nThis chapter only needs these basics. Log tools, tracing across services and alerting are taught in [Logging & Distributed Tracing](/phase/phase19/logging-and-distributed-tracing)."
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Example",
-      "code": "// ── Structured logger with levels and correlation ID ──────────\nconst LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };\nconst LOG_LEVEL = process.env.LOG_LEVEL || 'info';\n\nfunction log(level, message, context = {}) {\n  if (LEVELS[level] < LEVELS[LOG_LEVEL]) return; // respect configured level\n  const entry = {\n    timestamp: new Date().toISOString(),\n    level,\n    message,\n    ...context,\n  };\n  console[level === 'debug' ? 'log' : level](JSON.stringify(entry));\n}\n\n// ── Request middleware: attach correlation ID to every request ─\nfunction withCorrelationId(handler) {\n  return function(req, res) {\n    const correlationId = req.headers['x-correlation-id'] || generateId();\n    res.setHeader('x-correlation-id', correlationId);\n    req.correlationId = correlationId;\n    return handler(req, res);\n  };\n}\n\n// ── Service function with full logging ─────────────────────────\nasync function processPayment(order, correlationId) {\n  const ctx = { correlationId, orderId: order.id, amount: order.total };\n  log('debug', 'processPayment enter', ctx);\n\n  if (!order.paymentMethod) {\n    log('error', 'processPayment: missing payment method', ctx);\n    throw new Error('Payment method required');\n  }\n\n  const startMs = Date.now();\n  try {\n    const result = await paymentGateway.charge(order);\n    log('info', 'processPayment success', {\n      ...ctx,\n      durationMs: Date.now() - startMs,\n      transactionId: result.transactionId,\n    });\n    return result;\n  } catch (err) {\n    log('error', 'processPayment gateway error', {\n      ...ctx,\n      durationMs: Date.now() - startMs,\n      error: err.message,\n    });\n    throw err;\n  }\n}\n\n// With LOG_LEVEL=debug: debug + info + error entries all appear\n// With LOG_LEVEL=info:  only info + error entries appear\n// Filter by correlationId in log tool to trace a specific request\n\nfunction generateId() {\n  return crypto.randomUUID(); // global in Node 19+ and browsers\n}",
-      "explanation": "Every log entry carries the correlationId, so filtering your log aggregation tool by a single ID shows the complete lifecycle of any request across all services. The level system lets you enable debug output temporarily in staging without changing code, by setting the LOG_LEVEL environment variable."
+      "label": "A tiny structured logger",
+      "code": "// A tiny structured logger: one JSON object per line, with a level and context.\nconst LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };\nconst LOG_LEVEL = process.env.LOG_LEVEL || 'info';\n\nfunction log(level, message, context = {}) {\n  if (LEVELS[level] < LEVELS[LOG_LEVEL]) return;   // below the configured level: skip\n  console.log(JSON.stringify({ time: new Date().toISOString(), level, message, ...context }));\n}\n\n// Pretend payment gateway: fails when the amount is not a number.\nconst gateway = {\n  async charge(order) {\n    if (typeof order.total !== 'number') throw new Error(`amount must be a number, got ${typeof order.total}`);\n    return { transactionId: 'tx_1' };\n  },\n};\n\nasync function processPayment(order, requestId) {\n  const ctx = { requestId, orderId: order.id, total: order.total };\n  log('debug', 'processPayment start', ctx);\n  const startMs = Date.now();\n  try {\n    const result = await gateway.charge(order);\n    log('info', 'payment ok', { ...ctx, ms: Date.now() - startMs, tx: result.transactionId });\n  } catch (err) {\n    log('error', 'payment failed', { ...ctx, ms: Date.now() - startMs, error: err.message });\n  }\n}\n\n(async () => {\n  await processPayment({ id: 7, total: 29.97 }, 'req-a1');\n  await processPayment({ id: 8, total: '209.79' }, 'req-b2');\n})();",
+      "explanation": "New example: a payment function, but the bug is the same kind as the cart: a total that arrives as text. Output of `node logger.js` (default level `info`, so the `debug` lines are hidden):\n\n```text\n{\"time\":\"2026-12-17T19:24:36.563Z\",\"level\":\"info\",\"message\":\"payment ok\",\"requestId\":\"req-a1\",\"orderId\":7,\"total\":29.97,\"ms\":0,\"tx\":\"tx_1\"}\n{\"time\":\"2026-12-17T19:24:36.565Z\",\"level\":\"error\",\"message\":\"payment failed\",\"requestId\":\"req-b2\",\"orderId\":8,\"total\":\"209.79\",\"ms\":0,\"error\":\"amount must be a number, got string\"}\n```\n\nRun with `LOG_LEVEL=debug` and two extra `processPayment start` lines appear, without changing any code. Filtering by `requestId` `req-b2` shows the failing request and its cause: the total was the string `\"209.79\"`."
     },
     {
       "type": "explanation",
-      "title": "Defensive Programming: Assertions and Guard Clauses",
-      "content": "Most bugs are caused by a violation of an implicit assumption: a function receives data it was not designed to handle, a variable holds a value the programmer did not expect, or a subsystem behaves differently than assumed. **Defensive programming** is the practice of making these assumptions explicit and executable, so that violations produce loud, informative errors rather than silent wrong behavior.\n\n**Guard clauses** at function entry check preconditions before any work is done. Instead of letting a null propagate through five function calls until it eventually causes a cryptic 'Cannot read property of undefined' error at line 342 of an unrelated function, a guard clause catches it immediately at the point of entry and emits an error message that names exactly what was missing and where.\n\n**`console.assert(condition, message)`** is a lightweight way to document assumptions inline. It prints the message to the console only when the condition is false. Unlike a thrown exception, it does not halt execution (in browsers and in Node since v10). When you *do* want to stop, use Node's `assert` module (`assert.ok(cond, msg)` throws an `AssertionError`). `console.assert` is appropriate for development-time sanity checks that should never fire in correct code. In production builds, you can strip them out or leave them in — they are silent when correct.\n\n**Fail fast, fail loudly.** The principle of failing fast says: when something is wrong, produce an error immediately and close to the source, rather than propagating the wrong state until it causes a confusing failure far away. This principle is why TypeScript's strict null checks are valuable: they fail at compile time rather than at runtime in production.\n\n**Design by contract** (popularized by Eiffel and later Clojure's `:pre`/`:post` conditions) formalizes this idea: every function specifies its preconditions (what must be true of the inputs), postconditions (what will be true of the output), and invariants (what must remain true of the object's state). Even without formal tooling, documenting these in comments and checking them with guards makes a codebase dramatically easier to debug.\n\n**The real value of assertions** is not catching bugs at runtime — it is narrowing the search space during debugging. When a function with explicit guards fails, the error message tells you exactly which assumption was violated and in what call context. Compare these two error messages:\n\n- Without guard: `TypeError: Cannot read properties of undefined (reading 'trim')` at line 247 of `formatUserName.js`\n- With guard: `Error: getUsername: user is required` at line 3 of `getUsername.js`\n\nThe second tells you the caller passed null or undefined, where to look, and what to fix. The first requires tracing back through the call stack to discover what was null and why."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart TD\n    CALL[\"Caller passes null user\"]\n    NOGUARD[\"No Guard Clause\"]\n    DEEP[\"Error 5 calls deep:\\nCannot read property trim\"]\n    GUARD[\"Guard Clause at Entry\"]\n    EARLY[\"Immediate Error:\\ngetUsername: user required\"]\n    CALL --> NOGUARD\n    CALL --> GUARD\n    NOGUARD --> DEEP\n    GUARD --> EARLY\n    DEEP -->|\"requires stack trace analysis\"| ROOT[\"Root: caller passed null\"]\n    EARLY -->|\"error message names the cause\"| ROOT",
-      "caption": "Without a guard clause, a null propagates through the call stack and surfaces as a cryptic error far from its origin. A guard clause catches it immediately with a descriptive message."
+      "title": "Guard clauses and assertions",
+      "content": "Most bugs are a broken assumption: a function gets data it was not built for. **Defensive programming** makes those assumptions explicit and executable, so a violation fails loudly instead of producing silent wrong state.\n\n**New example: a missing user.** A **guard clause** is a check at the top of a function that rejects bad input before any work starts. Without one, a `null` user travels into `formatName` and crashes there with a vague message. With one, the function stops at its entry and names the problem.\n\n**`console.assert(condition, message)`** prints the message only when the condition is false, and does **not** stop the program. When you do want to stop, use Node's `assert` module: `assert.ok(cond, msg)` throws an `AssertionError`.\n\n**Fail fast**: report an error as early and as close to its source as possible, instead of letting bad state travel. This is also why TypeScript's strict null checks help: they fail at compile time, before the code runs.\n\nThe real value of guards is for debugging: the error message tells you **which** assumption broke and **where**, which shrinks the search space to one call."
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Example",
-      "code": "// ── Guard clauses vs. no guard — comparison ───────────────────\n\n// WITHOUT guards: cryptic error far from the source\nfunction displayUserProfile(user) {\n  const name = formatName(user);\n  const avatar = buildAvatarUrl(user.id);\n  return { name, avatar };\n}\nfunction formatName(user) {\n  return user.name.trim().toUpperCase(); // 'Cannot read properties of null (reading name)'\n}\n// Stack trace points to formatName line 2, not to whoever called displayUserProfile with null\n\n// WITH guards: immediate, descriptive failure at the point of entry\nfunction displayUserProfileSafe(user) {\n  if (user === null || user === undefined) {\n    throw new TypeError('displayUserProfile: user is required, got ' + user);\n  }\n  if (typeof user.id !== 'number') {\n    throw new TypeError('displayUserProfile: user.id must be a number, got ' + typeof user.id);\n  }\n  if (typeof user.name !== 'string') {\n    throw new TypeError('displayUserProfile: user.name must be a string, got ' + typeof user.name);\n  }\n  const name = user.name.trim().toUpperCase();\n  const avatar = buildAvatarUrl(user.id);\n  return { name, avatar };\n}\n\n// ── console.assert: document assumptions inline ───────────────\nfunction divide(numerator, denominator) {\n  console.assert(typeof numerator === 'number', 'divide: numerator must be number, got %s', typeof numerator);\n  console.assert(typeof denominator === 'number', 'divide: denominator must be number, got %s', typeof denominator);\n  console.assert(denominator !== 0, 'divide: denominator must not be 0, numerator=%d', numerator);\n  return numerator / denominator;\n}\n\n// ── Binary search in code: add a midpoint checkpoint ─────────\nfunction pipeline(rawInput) {\n  const parsed    = parseInput(rawInput);       // Step 1\n  const validated = validateSchema(parsed);     // Step 2\n  // ---- midpoint checkpoint: is the state correct here? ----\n  console.assert(\n    Array.isArray(validated.items) && validated.items.length > 0,\n    'pipeline midpoint: validated.items should be non-empty array',\n    validated\n  );\n  const enriched  = enrichWithMetadata(validated);  // Step 3\n  const rendered  = renderOutput(enriched);          // Step 4\n  return rendered;\n}\n// If the assertion fires → bug is in Step 1 or 2\n// If it passes → bug is in Step 3 or 4\n// Add another checkpoint in the surviving half and repeat",
-      "explanation": "Guard clauses at function entry convert downstream cryptic errors into immediate, named failures. The binary search checkpoint pattern (an assertion at the midpoint of a pipeline) quickly identifies which half of the code contains the bug, cutting investigation time in half with each checkpoint."
-    },
-    {
-      "type": "explanation",
-      "title": "Common Debugging Traps and Misconceptions",
-      "content": "**The Heisenbug**: a bug that disappears when you try to observe it. Adding a `console.log` statement changes timing, which fixes a race condition. Running the test suite slowly (because the debugger is attached) eliminates a timeout bug. The observation itself alters the behavior. Heisenbugs are almost always caused by timing-dependent code — concurrent operations, timeouts, or event ordering. Fix strategy: use logging that does not alter timing (write-only side channel), use deterministic mocks for timers, or use tools specifically designed for concurrent debugging like thread sanitizers.\n\n**The Scapegoat Commit**: blaming the most recent commit because that is the last thing that changed, when the bug was actually latent for months and the recent commit merely changed the conditions that exposed it. Always let bisect identify the causal commit rather than assuming recency implies causality.\n\n**Fixing the symptom instead of the root cause**: adding a null-check around the crash without asking why the value was null in the first place. The null-check stops the crash but the upstream problem — the API returning null when it should not, or the calling code failing to handle an error — remains. Three months later it causes a different crash in a different place. Always trace symptoms back to root causes.\n\n**Tunnel vision**: spending two hours debugging one theory when a fresh pair of eyes would have spotted the real cause in two minutes. Recognise the signs — you are re-reading the same five lines repeatedly and each time you expect them to be different. When this happens, take a five-minute break, explain the bug to someone else (rubber duck if no one is available), or start fresh from the reproduction rather than from your current state of mind.\n\n**Undefined behavior and environment differences**: a bug that only appears on Linux, or only in Node 18, or only under load, or only when a specific environment variable is set. Always include environment details in bug reports. Always test fixes in the same environment where the bug appears. Container tooling (Docker) is the best solution to environment-difference bugs because it makes 'the environment' explicit and reproducible.\n\n**Silent failures**: when an error is swallowed by a bare `catch {}` block, or a Promise rejection is not handled, or a failing callback is ignored. These produce mysterious wrong state with no error message. Audit your codebase for empty catch blocks, ensure all Promise chains have `.catch()` or `try/catch`, and use Node's `process.on('unhandledRejection')` or equivalent to surface these failures."
+      "label": "The same null, with and without a guard",
+      "code": "// Same bad input, with and without a guard clause.\nfunction formatName(user) {\n  return user.name.trim().toUpperCase();\n}\nfunction showProfile(user) {                 // no guard\n  return { name: formatName(user) };\n}\nfunction showProfileSafe(user) {             // guard clause at the entry\n  if (user == null) throw new TypeError(`showProfile: user is required, got ${user}`);\n  if (typeof user.name !== 'string') throw new TypeError(`showProfile: user.name must be a string, got ${typeof user.name}`);\n  return { name: formatName(user) };\n}\n\nfor (const fn of [showProfile, showProfileSafe]) {\n  try { fn(null); } catch (e) { console.log(`${fn.name}(null) -> ${e.message}`); }\n}\n\nconsole.assert(1 + 1 === 3, 'assumption broken: 1 + 1 should be 3');\nconsole.log('still running after console.assert');",
+      "explanation": "Output of `node guard.js`:\n\n```text\nshowProfile(null) -> Cannot read properties of null (reading 'name')\nshowProfileSafe(null) -> showProfile: user is required, got null\nAssertion failed: assumption broken: 1 + 1 should be 3\nstill running after console.assert\n```\n\nThe first message points inside `formatName`, far from the real mistake. The second says the caller passed `null`. The last two lines show that `console.assert` reports and keeps running."
     },
     {
       "type": "diagram",
-      "mermaid": "flowchart LR\n    SYMPTOM[\"Symptom: crash at line 247\"]\n    IMMEDIATE[\"Immediate Cause: null user\"]\n    ROOT[\"Root Cause: API returns null on 404\"]\n    FIX_WRONG[\"Wrong Fix: add null check at line 247\"]\n    FIX_RIGHT[\"Right Fix: handle 404 at API call site\"]\n    SYMPTOM --> IMMEDIATE\n    IMMEDIATE --> ROOT\n    SYMPTOM --> FIX_WRONG\n    ROOT --> FIX_RIGHT\n    FIX_WRONG -->|\"latent bug remains\"| FUTURE[\"Future crash elsewhere\"]\n    FIX_RIGHT -->|\"root cause eliminated\"| SAFE[\"Bug cannot recur\"]",
-      "caption": "Always trace symptoms back to root causes. Fixing only the crash site leaves the underlying bad state intact, guaranteeing a future symptom in a different location."
+      "mermaid": "flowchart TD\n    CALL[\"Caller passes null\"]\n    NOGUARD[\"showProfile\\nno guard\"]\n    DEEP[\"Fails inside formatName:\\nCannot read properties of null\"]\n    GUARD[\"showProfileSafe\\nguard at entry\"]\n    EARLY[\"Fails at once:\\nuser is required, got null\"]\n    ROOT[\"Real cause:\\nthe caller passed null\"]\n    CALL --> NOGUARD --> DEEP\n    CALL --> GUARD --> EARLY\n    DEEP -->|\"you trace the stack back\"| ROOT\n    EARLY -->|\"the message names it\"| ROOT",
+      "caption": "Without a guard, the null surfaces deep inside formatName and you trace back. With a guard, the error message names the cause at once."
     },
     {
       "type": "explanation",
-      "title": "Regression Tests: Converting Bugs Into Permanent Safety Checks",
-      "content": "After you find and fix a bug, the final — and often skipped — step is writing a **regression test**: a test whose purpose is to verify that the specific bug does not recur. The test encodes the minimal reproduction case as an automated check that runs on every future commit.\n\nThe value of a regression test is not in catching the bug the first time (you already did that manually). The value is in the second, third, and fourth times — months later, after a refactoring that touches the relevant code, after a dependency upgrade that changes behavior, after a new developer adds a feature and unknowingly reintroduces the old pattern. Without the test, the bug silently reappears in production. With the test, it fails loudly and immediately in CI, costs nothing to identify, and is fixed in minutes because the test tells you exactly what broke.\n\nThe naming convention for regression tests should make the original bug traceable: `test('cart total: string qty should be coerced to number — bug #1234')`. When this test fails two years later, the developer sees immediately which bug is being recurred, can read the original ticket for context, and understands the expected fix.\n\n**Mutation testing** is a technique that validates whether your tests are actually useful: automated tools make small changes (mutations) to your source code — flipping a `>` to `>=`, changing a `+` to a `-`, deleting a guard clause — and check whether any of your tests fail. If a mutation does not fail any test, that portion of code is insufficiently tested. Mutation testing is expensive but powerful for auditing test suite quality.\n\nThe broader discipline is **test-driven debugging** (TDD for bugs): before writing any fix, write the failing test that demonstrates the bug. Confirm the test fails in the expected way (the wrong output, not just 'test error'). Then write the fix. Confirm the test passes. Then ensure no other tests regressed. This sequence proves the fix works, proves the test is meaningful, and leaves the test in place permanently."
+      "title": "Fix the root cause, not the symptom",
+      "content": "Back to the cart. A tempting quick patch is `Number(item.qty) + 1` inside `incrementQty`. The total becomes right, so it looks fixed. But every other function that reads `qty` still gets text. A sort, a comparison `qty > 10` or a \"remove one\" button will break next month, somewhere else.\n\nThe real fix is `parseCartItem` at the boundary: the text from the API is converted once, so no function ever sees a string `qty`. Ask \"why was the value wrong in the first place?\" until you reach the first wrong step. That step is the root cause."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart LR\n    SYMPTOM[\"Symptom:\\ntotal 209.79\"]\n    IMMEDIATE[\"Immediate cause:\\nqty became '21'\"]\n    ROOT[\"Root cause:\\nAPI sends qty as text,\\nnobody converts it\"]\n    FIX_WRONG[\"Patch: Number inside\\nincrementQty only\"]\n    FIX_RIGHT[\"Fix: parseCartItem\\nwhere data enters\"]\n    SYMPTOM --> IMMEDIATE --> ROOT\n    IMMEDIATE --> FIX_WRONG\n    ROOT --> FIX_RIGHT\n    FIX_WRONG -->|\"other code still gets text\"| FUTURE[\"Next bug elsewhere\"]\n    FIX_RIGHT -->|\"every caller gets numbers\"| SAFE[\"Bug cannot come back\"]",
+      "caption": "The cart bug traced to its root. Patching incrementQty hides this symptom only. Converting the data where it enters removes the cause for every caller."
+    },
+    {
+      "type": "explanation",
+      "title": "Regression tests: make the bug impossible to forget",
+      "content": "The last, often skipped, step is the **regression test**. It encodes the minimal reproduction as a check that runs on every commit (see [Testing & CI/CD](/phase/phase10/testing-cicd)).\n\nIts value is not the first catch: you already found the bug by hand. Its value is the next time: after a refactor, a dependency upgrade, or a new teammate who removes `parseCartItem` because it \"looks unnecessary\". Without the test the bug returns silently in production. With it, CI goes red within minutes and names what broke.\n\n**Name it after the bug** so it can be traced: `test('cart: string qty from API is parsed, +1 adds - bug #1234')`.\n\n**Test-driven debugging** fixes the order: write the failing test *before* the fix, check that it fails *for the right reason* (wrong total, not a typo in the test), then fix, then watch it pass and run the rest of the suite. This proves both that the fix works and that the test can catch the bug."
     },
     {
       "type": "callout",
       "variant": "tip",
-      "content": "**Interview and production war-story traps to know:**\n\n- **`git bisect` complexity** comes up frequently: 1024 commits → 10 rounds, 1 million commits → 20 rounds. The formula is ceil(log₂(n)).\n- **'I cannot reproduce it'** is the start of the investigation, not the end. Document the conditions under which it was reported, what environment it occurred in, and design experiments to increase frequency.\n- **Regression tests have ROI**: the average production bug costs hours of engineering time, stakeholder communication, incident reports, and lost user trust. A fifteen-minute regression test amortizes that cost over every future refactoring forever.\n- **AI assistants are a fast hypothesis generator, not an oracle.** Pasting a minimal reproduction and a stack trace into an assistant is a legitimate 2026 workflow and often surfaces candidate causes quickly. Treat each suggestion as a hypothesis: confirm it with an experiment, and keep the regression test as the proof — a confident-sounding fix that you cannot explain is a new bug waiting to happen."
+      "title": "What this means for your code and interviews",
+      "content": "- **\"How do you debug?\"** Answer with the loop: reproduce, falsifiable hypothesis, one-change experiments, root-cause fix, regression test. Then tell a short real story in that order.\n- **Bisect arithmetic**: the number of tests is ⌈log₂ n⌉ for n candidate commits. 8 → 3, 512 → 9, 1024 → 10, about a million → 20.\n- **\"I cannot reproduce it\"** is the start, not the end. Record the reporter's environment and conditions, then design experiments that make the bug more frequent.\n- **Separate premise from cause** when you explain your reasoning. Interviewers notice when you check that the cause actually produces the symptom.\n- **AI assistants** are a fast hypothesis generator, not an oracle. Give them the minimal reproduction and the error, then test each suggestion like any other hypothesis. A fix you cannot explain is a new bug waiting to happen."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: more git bisect options",
+      "content": "- `git bisect skip` marks the current commit as untestable by hand (same as exit code `125` in `git bisect run`).\n- An exit code above `127` (or below `0`) makes `git bisect run` abort the whole session.\n- `git bisect start --first-parent` follows only the first parent of merge commits, so you test the merges on `main` instead of every commit inside a feature branch.\n- `git bisect start --term-old=fast --term-new=slow` renames good/bad when you are hunting a *change* (for example \"when did this get slow?\") rather than a bug. `git bisect terms` shows the current names.\n- `git bisect log` saves a session; `git bisect replay <file>` reruns it.\n\nWatch out for the **scapegoat commit**: blaming the newest commit just because it is newest. Often a bug was hidden for months and a recent change only exposed it. Let bisect find the commit; then still ask *why* that commit broke things."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: contracts, mutation testing and tracing",
+      "content": "**Design by contract** (from the Eiffel language; Clojure has `:pre`/`:post` conditions) formalises guard clauses. Each function states its **preconditions** (what must be true of the inputs), **postconditions** (what will be true of the output) and **invariants** (what must stay true of an object's state). Even without tooling, writing these down and checking them with guards makes code easier to debug.\n\n**Mutation testing** checks whether your tests would catch bugs at all. A tool makes small changes to your code, called **mutations** (flip `>` to `>=`, change `+` to `-`, delete a guard), and reruns the tests. A mutation that no test notices marks code that is not really tested. It is slow, but a strong audit of a test suite.\n\n**Tracing across services.** When one request passes through several services, the request ID becomes a **trace ID**, usually generated by **OpenTelemetry** (an open standard and toolkit for logs, metrics and traces). Log tools such as Datadog, Grafana Loki, the ELK stack or CloudWatch Logs Insights then show every line for that ID, and a trace view shows which service or call was slow or failed. See [Logging & Distributed Tracing](/phase/phase19/logging-and-distributed-tracing)."
+    },
+    {
+      "type": "explanation",
+      "title": "Common traps",
+      "content": "- **The Heisenbug**: a bug that disappears when you observe it. Adding a `console.log` or attaching a debugger changes timing, which can hide a race condition. Heisenbugs are almost always timing-dependent: concurrent tasks, timeouts, the order in which async callbacks run. Use observation that does not change timing (buffered logs), fake timers, or tools built for concurrency such as thread sanitizers.\n- **Tunnel vision**: two hours on one theory, re-reading the same five lines and expecting them to change. Take a break, explain the bug to someone (or the duck), or restart from the reproduction.\n- **Silent failures**: an empty `catch {}`, a Promise rejection nobody handles, an ignored callback error. You get wrong state with no message. Search for empty catch blocks, give every Promise chain a `.catch()` or `try/catch`, and listen for `process.on('unhandledRejection')` in Node.\n- **Testing the fix somewhere else**: a bug that appears only on Linux, one Node version or under load must be retested in that same environment. Always put environment details in bug reports."
     },
     {
       "type": "key_takeaways",
       "items": [
-        "**Reproduce first** — build the smallest, most isolated case that reliably triggers the bug before touching any code; a reliable reproduction is half the fix and makes the root cause obvious.",
-        "**The scientific method**: state a specific, falsifiable hypothesis; design an experiment that could prove it wrong; change only one thing at a time; update your model based on the result.",
-        "**Bisection** — `git bisect` finds the first bad commit in ⌈log₂ n⌉ steps; `git bisect run <script>` automates it (exit 0 good, 125 skip, 1–127 bad). The same binary search applied mid-code (checkpoint at the midpoint, recurse into the failing half) isolates any pipeline bug.",
-        "**Rubber duck debugging** works because articulating code forces implicit assumptions to become explicit — the contradiction between intent and implementation surfaces in the act of explanation, often mid-sentence.",
-        "**Breakpoints and structured logging** are complementary: breakpoints (`debugger;`, `node --inspect`) for interactive local debugging with full state inspection; structured JSON logs plus correlation/trace IDs (OpenTelemetry) for production, where attaching a debugger is impossible.",
-        "**Defensive guard clauses and assertions** make assumptions executable — they convert silent wrong-state bugs ('Cannot read property of undefined') into loud, informative errors that name the violated assumption and its location.",
-        "**Every fixed bug earns a regression test** — encode the minimal reproduction as an automated check; this permanently prevents the bug from silently reappearing after future refactorings or dependency changes."
+        "**Reproduce first**: build the smallest case that triggers the bug every time, before touching code. In the cart bug, a 3-line script printed 209.79 on every run.",
+        "**Hypotheses must be falsifiable and tested in parts**: \"qty is a string\" (premise) and \"`+` joins it\" (cause) needed separate experiments; a true premise is not a confirmed cause.",
+        "**Change one thing per experiment** and predict both outcomes before you run it.",
+        "**Bisection** finds the first bad commit in ⌈log₂ n⌉ tests (8 candidates → 3); `git bisect run` automates it (exit 0 good, 125 skip, other 1–127 bad). The same halving with checkpoints isolates a bug inside a pipeline.",
+        "**Rubber duck debugging** works because explaining code out loud turns hidden assumptions into words.",
+        "**Breakpoints locally, structured logs in production**: a debugger shows full state when you can pause; JSON logs with levels and a request ID show what happened when you cannot.",
+        "**Guard clauses and assertions** turn silent wrong state into an immediate error that names the broken assumption.",
+        "**Fix the root cause** where bad data enters, not the line that crashed, and **lock every fix with a regression test**."
       ]
     }
   ],
@@ -132,33 +449,33 @@
   "quiz": [
     {
       "id": "q1",
-      "question": "What is the most important first step when encountering a bug?",
+      "question": "What is the most important first step when you meet a bug?",
       "type": "mcq",
       "options": [
         "Reproduce the bug reliably with the smallest possible failing case",
         "Open the debugger and set a breakpoint at the top of the file",
-        "Search Stack Overflow for the exact error message",
-        "Roll back the most recent commit and check if the bug disappears"
+        "Search the web for the exact error message",
+        "Roll back the most recent commit and see if the bug disappears"
       ],
       "correct": 0,
-      "explanation": "You cannot fix what you cannot reliably trigger. A minimal reproduction isolates the bug from unrelated complexity and often reveals the cause immediately — before any other tooling is needed. It also gives you a clear pass/fail criterion for verifying the fix."
+      "explanation": "You cannot fix what you cannot trigger reliably. A minimal reproduction removes unrelated complexity, often reveals the cause on its own, and gives you a clear pass/fail check for the fix."
     },
     {
       "id": "q2",
-      "question": "You form the hypothesis: 'the cart total is wrong because qty arrives as a string from the API.' What makes this a GOOD debugging hypothesis?",
+      "question": "The cart total is wrong. Which hypothesis is the most useful one to test?",
       "type": "mcq",
       "options": [
-        "It is broad enough to cover many possible causes",
-        "It was suggested by a senior engineer who has seen this before",
-        "It identifies the fix (coerce qty) rather than just the cause",
-        "It is specific and falsifiable — a single log statement can confirm or refute it"
+        "\"Something is wrong with the cart code\"",
+        "\"A senior engineer has seen this before, so it is probably the API\"",
+        "\"We should convert qty to a number everywhere\"",
+        "\"qty arrives as a string AND some code uses + on it, which joins text instead of adding\""
       ],
       "correct": 3,
-      "explanation": "A good hypothesis is specific and falsifiable: 'console.log(typeof item.qty)' will print either 'string' or 'number', immediately supporting or refuting it, and it tells you what to look for next (a `+` on that value). Broad hypotheses cannot be tested efficiently. Identifying the fix is a later step — you first need to confirm the diagnosis."
+      "explanation": "It names a specific mechanism and each part can be proven wrong. `typeof qty` checks only the premise (is it a string?). A second experiment, `incrementQty` on `qty: '2'`, checks the cause: `\"21\"` confirms it, `3` refutes it. Option 1 restates the symptom, option 2 is an appeal to authority, option 3 is a fix, not a diagnosis."
     },
     {
       "id": "q3",
-      "question": "You know a bug was introduced somewhere between commit A (working) and commit Z (broken) — 512 commits apart. What is the minimum number of test runs needed to find the first bad commit using git bisect?",
+      "question": "A bug appeared somewhere in 512 candidate commits between a good and a bad commit. What is the minimum number of test runs git bisect needs to find the first bad commit?",
       "type": "mcq",
       "options": [
         "9",
@@ -167,98 +484,98 @@
         "512"
       ],
       "correct": 0,
-      "explanation": "git bisect performs binary search: ceil(log₂(512)) = ceil(9) = 9 rounds. Each round halves the remaining search space. 512 → 256 → 128 → 64 → 32 → 16 → 8 → 4 → 2 → 1 bad commit identified."
+      "explanation": "Bisect is binary search: ⌈log₂ 512⌉ = 9. Each test halves the candidates: 512 → 256 → 128 → 64 → 32 → 16 → 8 → 4 → 2 → 1."
     },
     {
       "id": "q4",
-      "question": "Why does rubber duck debugging work even though the duck provides no feedback?",
+      "question": "Why does rubber duck debugging work even though the duck gives no feedback?",
       "type": "mcq",
       "options": [
-        "Explaining forces you to slow down and re-read every line carefully",
-        "The act of articulating code makes implicit assumptions explicit, surfacing contradictions between intent and implementation",
-        "Talking activates a different hemisphere of the brain that is better at spotting errors",
-        "The duck's presence makes the programmer more accountable and focused"
+        "Explaining forces you to type the code again",
+        "Putting code into words makes hidden assumptions explicit, so the gap between intent and implementation shows up",
+        "Talking activates a part of the brain that is better at spotting errors",
+        "The duck makes the programmer feel accountable"
       ],
       "correct": 1,
-      "explanation": "When writing code, the brain fills in intent automatically. When explaining to someone else, you must translate intent into explicit language — 'I assume this is always a string' — which forces you to question assumptions you did not know you were making. The contradiction between what you believe and what the code does surfaces in the act of articulation."
+      "explanation": "When you re-read your own code you fill in what you meant. Explaining it forces each assumption into words (\"here I add one to qty\"), and the contradiction with what the code really does becomes visible."
     },
     {
       "id": "q5",
       "question": "In a step debugger, what is the difference between Step Over and Step Into?",
       "type": "mcq",
       "options": [
-        "Step Over executes the current line without entering any called function; Step Into descends into the called function",
-        "Step Over runs the program to completion; Step Into pauses at the next line",
-        "Step Over skips the current line; Step Into executes it",
+        "Step Over runs the current line without entering any function it calls; Step Into goes inside the called function",
+        "Step Over runs the program to the end; Step Into pauses at the next line",
+        "Step Over skips the current line; Step Into runs it",
         "Step Over is for loops; Step Into is for conditionals"
       ],
       "correct": 0,
-      "explanation": "Step Over treats a function call as a single step — the called function runs fully and you pause at the next line in the current scope. Step Into descends into the called function so you can inspect its internal execution. Use Step Over for functions you trust; Step Into only when you need to verify a function's behavior."
+      "explanation": "Step Over treats a function call as one step: the function runs fully and you pause at the next line of the current function. Step Into enters the called function so you can inspect it. Step Over what you trust, Step Into the suspects."
     },
     {
       "id": "q6",
-      "question": "What is the primary purpose of a guard clause at the entry of a function?",
+      "question": "What is the main purpose of a guard clause at the start of a function?",
       "type": "mcq",
       "options": [
-        "To improve performance by short-circuiting expensive operations",
-        "To satisfy TypeScript's strict mode compiler requirements",
-        "To prevent the function from being called with too many arguments",
-        "To catch precondition violations immediately with descriptive error messages, rather than allowing bad state to propagate silently"
+        "To make the function faster by skipping expensive work",
+        "To satisfy TypeScript strict mode",
+        "To stop the function being called with too many arguments",
+        "To catch bad input immediately with a message that names the problem, instead of letting bad state travel on"
       ],
       "correct": 3,
-      "explanation": "Without guards, a null or wrong-type argument propagates through several call layers before causing a cryptic error far from its origin. A guard catches the violation immediately at the point of entry and emits a message that names the violated assumption — drastically narrowing the search space during debugging."
+      "explanation": "Without a guard, a null travels several calls deeper and crashes with a vague message far from its origin (in the chapter: inside `formatName`). A guard fails at the entry and names the broken assumption, which narrows the search to one call."
     },
     {
       "id": "q7",
-      "question": "A bug disappears when you add a console.log statement and reappears when you remove it. What is the most likely cause?",
+      "question": "A bug disappears when you add a console.log and comes back when you remove it. What is the most likely cause?",
       "type": "mcq",
       "options": [
-        "The console.log is accidentally fixing a variable assignment",
-        "The JavaScript engine optimizes the code differently when console is accessed",
-        "The bug is timing-dependent — likely a race condition or event-loop ordering issue — and the log statement changes execution timing",
-        "The bug only occurs in production builds which minify console calls away"
+        "The console.log accidentally fixes a variable assignment",
+        "The JavaScript engine optimises code differently when console is used",
+        "The bug is timing-dependent, such as a race condition or the order of async callbacks, and the log changes the timing",
+        "The bug only happens in production builds that strip console calls"
       ],
       "correct": 2,
-      "explanation": "A bug that disappears when observed is called a Heisenbug. Adding console.log is synchronous and changes the timing between asynchronous operations, which can hide or fix race conditions. Fix strategy: use non-intrusive logging that does not alter timing, or use tools designed for concurrent debugging."
+      "explanation": "This is a Heisenbug. Logging takes time and shifts when other tasks run, which can hide a race. Use observation that does not change timing, fake timers, or tools built for concurrency."
     },
     {
       "id": "q8",
-      "question": "In a production system with no attached debugger, which approach best provides visibility into a failing request's lifecycle?",
+      "question": "In production you cannot attach a debugger. Which approach best shows what happened to one failing request?",
       "type": "mcq",
       "options": [
-        "Add alert() calls and deploy to see what fires in the browser",
-        "Structured logging with a correlation ID propagated through all services, with log-level controls via environment variable",
-        "Restart the service repeatedly until the bug reproduces in a dev environment",
-        "Wrap every function in a try-catch that logs the error and returns undefined"
+        "Add alert() calls and deploy",
+        "Structured logs with a request (correlation) ID on every line, and a log level you can raise with an environment variable",
+        "Restart the service repeatedly until the bug shows up in development",
+        "Wrap every function in a try/catch that logs the error and returns undefined"
       ],
       "correct": 1,
-      "explanation": "Structured logging with a correlation ID lets you filter your log aggregation tool by a single request and see its complete lifecycle across all services. Log levels (controlled by environment variable) let you enable debug verbosity temporarily without code changes or redeployment. This is the standard production debugging approach."
+      "explanation": "Filtering by one request ID shows every log line that request produced. Levels let you turn on `debug` output with `LOG_LEVEL=debug` without changing code. Swallowing errors in try/catch hides them instead."
     },
     {
       "id": "q9",
-      "question": "You have a four-step data pipeline (parse → validate → transform → render) that produces wrong output. How does the binary search technique apply?",
+      "question": "A four-step pipeline (parse → validate → transform → render) produces wrong output. How does bisection apply?",
       "type": "mcq",
       "options": [
-        "Run all four steps and compare the final output to the expected output",
-        "Read all four step functions top-to-bottom looking for the error",
-        "Replace each step with a stub and add them back one at a time until the bug appears",
-        "Add a checkpoint assertion after step 2; if correct there, bug is in step 3 or 4; if wrong, bug is in step 1 or 2; recurse"
+        "Run all four steps and compare the final output with the expected output",
+        "Read all four functions top to bottom looking for the error",
+        "Replace every step with a stub and add them back one at a time",
+        "Add a checkpoint after step 2: if the state is correct there, the bug is in step 3 or 4; if wrong, in step 1 or 2; repeat in that half"
       ],
       "correct": 3,
-      "explanation": "Binary search: add a checkpoint at the midpoint (after step 2). If the intermediate output is correct, the bug must be in the second half (steps 3-4). If wrong, it is in the first half (steps 1-2). One checkpoint eliminates half the pipeline. A second checkpoint in the surviving half narrows it to one step. This is O(log n) vs O(n) for reading everything."
+      "explanation": "One checkpoint at the midpoint removes half the pipeline. A second one in the surviving half leaves one step. This is O(log n) checks instead of reading all n steps."
     },
     {
       "id": "q10",
-      "question": "What is the most important reason to write a regression test immediately after fixing a bug?",
+      "question": "What is the most important reason to write a regression test right after fixing a bug?",
       "type": "mcq",
       "options": [
-        "It permanently encodes the bug's triggering condition as an automated check, so any future change that reintroduces the bug fails loudly in CI rather than silently in production",
-        "It satisfies the code coverage requirement in the CI pipeline",
-        "It documents the root cause in a format that other developers can read",
-        "It proves to the code reviewer that you tested the fix manually"
+        "It turns the bug's trigger into an automated check, so any later change that brings the bug back fails in CI instead of silently in production",
+        "It raises code coverage for CI",
+        "It documents the root cause for other developers",
+        "It proves to the reviewer that you tested by hand"
       ],
       "correct": 0,
-      "explanation": "A regression test's value is not in catching the bug the first time — you already did that manually. Its value is in future protection: any refactoring, dependency upgrade, or new feature that reintroduces the bug turns a green test red immediately, catching it in seconds at zero cost rather than in a production incident hours later."
+      "explanation": "You already caught the bug once by hand. The test protects against the next time: a refactor, an upgrade or a teammate removing the fix turns the test red within minutes."
     }
   ]
 }
