@@ -5,134 +5,373 @@
   "week": 3,
   "icon": "gear",
   "tagline": "From source code to running process — how compilers, interpreters, JIT engines, and V8 turn your text into machine instructions.",
-  "readTime": "~13 min",
+  "readTime": "~17 min",
   "sections": [
     {
       "type": "intro",
-      "content": "You write a function in JavaScript, Python, or C++. You press run. A fraction of a second later, a result appears. What happened between those two moments?\n\nThe gap between human-readable source code and CPU-executable machine code is not crossed in a single step. It is a multi-stage pipeline involving lexers, parsers, optimizers, linkers, loaders, and runtime engines — each adding a layer of abstraction that makes programming possible while hiding extraordinary mechanical complexity. Understanding this pipeline is not academic: it explains why compiled C often runs 10–100× faster than CPython on tight loops, why V8 (Chrome's JS engine) can approach C speed for hot code, why your program crashes with a segfault rather than an exception, and why some languages need a 'warm-up' period before hitting peak performance.\n\nBy the end, when someone says 'JavaScript is interpreted,' you will know that is an oversimplification from the 1990s — and you will be able to explain precisely what V8 actually does instead."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart TD\n  A[\"Source code (.js, .py, .c)\"] --> B[\"Lexer (tokenizer)\"]\n  B --> C[\"Parser → AST\"]\n  C --> D{\"Execution model?\"}\n  D --> E[\"Compiler → Machine code\\n(C, C++, Rust, Go)\"]\n  D --> F[\"Tree-walking interpreter\\n(Ruby ≤1.8, shells, AWK)\"]\n  D --> G[\"Bytecode compiler → VM\\n(Python .pyc, Java .class)\"]\n  D --> H[\"JIT compiler\\n(V8, HotSpot, .NET, PyPy)\"]\n  E --> I[\"Native binary\\ndirectly on CPU\"]\n  F --> I2[\"Result (slow path)\"]\n  G --> J[\"Virtual Machine\\n(CPython, JVM, CLR)\"]\n  H --> K[\"Hot code → native\\ncold code → bytecode\"]",
-      "caption": "The four main execution models: compiled, interpreted, bytecode+VM, and JIT"
-    },
-    {
-      "type": "analogy",
-      "title": "Recipe Book vs. Live Cooking Instructor",
-      "content": "Think of cooking a French recipe: **AOT compilation** is an expert translating the whole recipe before you start (slow upfront, fastest every later run); **interpretation** is a chef translating each step as you reach it (no wait, but re-translated every time); **bytecode + VM** is a one-time translation into a universal cooking notation your appliances execute; **JIT** is the live instructor who notices which steps you repeat and prints optimised cards for just those."
+      "content": "You write `function add(a, b) { return a + b; }` and call `add(2, 3)`. A moment later you get 5. But in [CPU & Fetch-Decode-Execute](/phase/phase1/cpu-fetch-decode-execute) you saw that a CPU only runs **machine code**: tiny binary instructions like LOAD and ADD. Something turned your text into those instructions. What, and when?\n\nThis chapter follows `add` through Node.js's engine, V8, step by step. Then it names the general stages (lexing, parsing, compiling), compares the ways languages run code (compiled ahead of time, interpreted, bytecode on a virtual machine, just-in-time compiled), and shows how a running program's memory is laid out.\n\nAlong the way: why C beats plain Python 10–100× on tight loops, why JavaScript needs a \"warm-up\", and why C dies with a \"segfault\" where JavaScript throws a catchable exception.\n\nClosures, garbage collection, the stack and heap get their own chapters in Phase 2; here each gets a one-line meaning and a link."
     },
     {
       "type": "explanation",
-      "title": "Stage 1: Lexical Analysis (Tokenization)",
-      "content": "The first stage of any language processor is **lexical analysis** (*scanning*, *tokenization*): the lexer groups raw characters into **tokens**, the meaningful units of the language, and drops whitespace and comments. For `let x = 42 + y;` a JavaScript lexer produces:\n```\nKeyword('let')  Identifier('x')  Operator('=')  Number(42)  Operator('+')  Identifier('y')  Punctuation(';')\n```\n\nLexers are state machines driven by regular expressions and run in a single linear pass — a few milliseconds per megabyte of JavaScript. Keeping this stage separate means the parser sees typed tokens instead of characters. Full treatment: [Lexing & Parsing](/phase/phase13/lexing-and-parsing)."
+      "title": "Five words before we start",
+      "content": "- **Machine code**: binary instructions the CPU runs directly (from the CPU chapter).\n- **Compiler**: a program that translates code into another, lower-level form, all at once, before it runs.\n- **Interpreter**: a program that reads code and carries it out step by step, without producing machine code first.\n- **Bytecode**: a compact list of simple instructions for a software \"CPU\", called a **virtual machine** (VM). Easier to run than source text, but not real machine code.\n- **JIT (just-in-time) compiler**: a compiler that runs *while the program runs*, turning the most-used code into machine code.\n\nThink of translating a recipe: a compiler translates the whole book before cooking, an interpreter translates each step as the cook reaches it, and a JIT notices which steps repeat and writes a fast card for just those. V8 uses all of these; the walkthrough shows how."
+    },
+    {
+      "type": "walkthrough",
+      "title": "Following add(a, b) through V8",
+      "caption": "One small function, from text to machine code and back. The steps and messages are real: they come from running the code below with V8’s tracing flags (Node 23).",
+      "nodes": [
+        {
+          "id": "src",
+          "label": "Source",
+          "sub": "add(a, b)",
+          "x": 60,
+          "y": 40
+        },
+        {
+          "id": "lex",
+          "label": "Lexer",
+          "sub": "→ tokens",
+          "x": 200,
+          "y": 40
+        },
+        {
+          "id": "parse",
+          "label": "Parser",
+          "sub": "→ AST",
+          "x": 340,
+          "y": 40
+        },
+        {
+          "id": "ign",
+          "label": "Ignition",
+          "sub": "interpreter",
+          "x": 340,
+          "y": 200
+        },
+        {
+          "id": "opt",
+          "label": "Maglev",
+          "sub": "optimizing JIT",
+          "x": 200,
+          "y": 200
+        },
+        {
+          "id": "cpu",
+          "label": "CPU",
+          "sub": "machine code",
+          "x": 60,
+          "y": 200
+        }
+      ],
+      "steps": [
+        {
+          "title": "Split the text into tokens",
+          "content": "The **lexer** reads the characters `function add(a, b) { return a + b; }` and groups them into 14 **tokens**, the \"words\" of the language: `function`, `add`, `(`, `a`, `,`, `b`, `)`, `{`, `return`, `a`, `+`, `b`, `;`, `}`. Spaces disappear.",
+          "show": [
+            "src",
+            "lex",
+            "parse",
+            "ign",
+            "opt",
+            "cpu"
+          ],
+          "edges": [
+            {
+              "from": "src",
+              "to": "lex",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "parse": "dim",
+            "ign": "dim",
+            "opt": "dim",
+            "cpu": "dim",
+            "lex": "hot"
+          },
+          "tags": {
+            "lex": "14 tokens"
+          }
+        },
+        {
+          "title": "Build a tree",
+          "content": "The **parser** checks the tokens follow JavaScript’s grammar and builds an **AST** (Abstract Syntax Tree): a function `add` with parameters `a` and `b`, whose body returns a `+` node with `a` on the left and `b` on the right.",
+          "show": [
+            "src",
+            "lex",
+            "parse",
+            "ign",
+            "opt",
+            "cpu"
+          ],
+          "edges": [
+            {
+              "from": "lex",
+              "to": "parse",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "src": "dim",
+            "ign": "dim",
+            "opt": "dim",
+            "cpu": "dim",
+            "parse": "hot"
+          },
+          "tags": {
+            "parse": "return a + b"
+          }
+        },
+        {
+          "title": "Compile to bytecode",
+          "content": "V8’s interpreter, **Ignition**, turns the tree into 3 bytecode instructions: `Ldar a1` (load argument `b`), `Add a0, [0]` (add argument `a`), `Return`. This is not machine code yet.",
+          "show": [
+            "src",
+            "lex",
+            "parse",
+            "ign",
+            "opt",
+            "cpu"
+          ],
+          "edges": [
+            {
+              "from": "parse",
+              "to": "ign",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "src": "dim",
+            "lex": "dim",
+            "opt": "dim",
+            "cpu": "dim",
+            "ign": "hot"
+          },
+          "tags": {
+            "ign": "3 instructions"
+          }
+        },
+        {
+          "title": "Interpret, and take notes",
+          "content": "`add(2, 3)` runs: Ignition carries out the 3 instructions one by one and returns 5. At `Add` it also writes down what types it saw: both were **Smis** (V8’s name for small integers). These notes are called **type feedback**.",
+          "show": [
+            "src",
+            "lex",
+            "parse",
+            "ign",
+            "opt",
+            "cpu"
+          ],
+          "edges": [],
+          "state": {
+            "src": "dim",
+            "lex": "dim",
+            "parse": "dim",
+            "opt": "dim",
+            "cpu": "dim",
+            "ign": "hot"
+          },
+          "tags": {
+            "ign": "saw: Smi + Smi"
+          }
+        },
+        {
+          "title": "Hot: compile to machine code",
+          "content": "After many calls with small integers, V8 marks `add` \"hot and stable\" and its optimizing compiler, **Maglev**, turns it into machine code. That code **assumes** Smis: one quick type check, then a real CPU ADD. Much faster than interpreting.",
+          "show": [
+            "src",
+            "lex",
+            "parse",
+            "ign",
+            "opt",
+            "cpu"
+          ],
+          "edges": [
+            {
+              "from": "ign",
+              "to": "opt",
+              "flow": "forward",
+              "label": "hot"
+            },
+            {
+              "from": "opt",
+              "to": "cpu",
+              "flow": "forward"
+            }
+          ],
+          "state": {
+            "src": "dim",
+            "lex": "dim",
+            "parse": "dim",
+            "opt": "hot"
+          },
+          "tags": {
+            "opt": "assumes Smis",
+            "cpu": "check + ADD"
+          }
+        },
+        {
+          "title": "Assumption broken: deoptimize",
+          "content": "Now `add('x', 'y')` arrives. The type check fails: \"not a Smi\". V8 throws the machine code away and continues in Ignition at the `Add` instruction (offset 2), which joins the strings: `'xy'`. This is **deoptimization**. The feedback now includes strings.",
+          "show": [
+            "src",
+            "lex",
+            "parse",
+            "ign",
+            "opt",
+            "cpu"
+          ],
+          "edges": [
+            {
+              "from": "opt",
+              "to": "ign",
+              "flow": "forward",
+              "label": "deopt"
+            }
+          ],
+          "state": {
+            "src": "dim",
+            "lex": "dim",
+            "parse": "dim",
+            "cpu": "dim",
+            "ign": "hot"
+          },
+          "tags": {
+            "opt": "not a Smi!",
+            "ign": "'x' + 'y'"
+          }
+        }
+      ]
     },
     {
       "type": "explanation",
-      "title": "Stage 2: Parsing and the Abstract Syntax Tree",
-      "content": "The **parser** turns the token stream into an **Abstract Syntax Tree (AST)** — the tree that everything later works on: type checking, optimization, code generation and interpretation. For `let x = 42 + y;`:\n```\nVariableDeclaration\n  kind: 'let'\n  declarations:\n    VariableDeclarator\n      id: Identifier('x')\n      init: BinaryExpression\n        operator: '+'\n        left: Literal(42)\n        right: Identifier('y')\n```\n\nThe tree's shape encodes precedence (in `2 + 3 * 4` the `3 * 4` node sits under `+`, so it is evaluated first). Production compilers — V8, GCC, Clang, Go — mostly use hand-written recursive descent parsers; tokens that don't fit the grammar (`let x =;`) become a syntax error. Babel, ESLint and TypeScript all work by transforming ASTs. Full treatment: [Abstract Syntax Trees](/phase/phase13/abstract-syntax-trees)."
-    },
-    {
-      "type": "diagram",
-      "mermaid": "flowchart TD\n  A[\"Source: let x = 42 + y\"] --> B[\"Lexer\"]\n  B --> C[\"Tokens:\\nlet x = 42 + y ;\"]\n  C --> D[\"Parser\"]\n  D --> E[\"AST: VariableDeclaration\"]\n  E --> F[\"Declarator: id=x\"]\n  E --> G[\"init: BinaryExpression +\"]\n  G --> H[\"left: Literal 42\"]\n  G --> I[\"right: Identifier y\"]",
-      "caption": "From source text to tokens to Abstract Syntax Tree — the first two compilation stages"
-    },
-    {
-      "type": "explanation",
-      "title": "Stage 3: Semantic Analysis, IR, and Optimization",
-      "content": "**Semantic analysis** checks meaning beyond grammar: type checking (in statically typed languages), scope resolution (which declaration each identifier refers to — shadowing, closures, hoisting) and control-flow checks (unreachable code, uninitialized variables, missing returns). The AST is then lowered to an **Intermediate Representation (IR)**: SSA form (GCC, LLVM, V8 TurboFan) or bytecode (CPython, Java, .NET, V8 Ignition).\n\n**Optimization passes** run on the IR: constant folding, dead code elimination, inlining, loop-invariant code motion and register allocation. This is where a `-O3` release build turns readable code into assembly that barely resembles the source but runs far faster. Full treatment: [Interpreters & Compilers](/phase/phase13/interpreters-and-compilers)."
-    },
-    {
-      "type": "explanation",
-      "title": "Ahead-of-Time Compilation: Translating to Machine Code Before Running",
-      "content": "**Ahead-of-time (AOT) compilation** translates source into native machine code before the program runs. For C/C++ (GCC/Clang) the path from source to a running process is:\n\n1. **Preprocessor** expands `#include`, `#define` and conditionals.\n2. **Front-end** lexes, parses and checks, producing IR (LLVM IR or GCC GIMPLE).\n3. **Optimizer** runs passes over the IR (inlining, loop unrolling, vectorization).\n4. **Back-end** selects instructions for the target (x86-64, ARM64, RISC-V), allocates registers and schedules instructions.\n5. **Assembler** emits an **object file** (`.o`) with unresolved external references.\n6. **Linker** combines `.o` files and libraries (`.a`, `.so`/`.dll`) into an executable, resolving cross-file references.\n7. **Loader**: at run time the OS maps the executable into memory, the dynamic linker (`ld.so` on Linux, `dyld` on macOS) loads shared libraries, and control jumps to `_start`, which sets up the C runtime and calls `main`.\n\nAOT gives the best peak performance, predictable latency (no warm-up) and a small runtime; the costs are long builds, platform-specific binaries, and optimization that can't see runtime values — **profile-guided optimization** (PGO) narrows that gap by feeding a recorded profile back into the build."
-    },
-    {
-      "type": "explanation",
-      "title": "Interpretation: Executing Without Compiling",
-      "content": "A pure **interpreter** executes source (or an AST) directly. The simplest form is a **tree-walking interpreter** that evaluates AST nodes recursively — early Ruby (< 1.9) and the original AWK worked this way. It has zero startup time, is easy to build, suits REPLs, and makes `eval` and monkey-patching natural.\n\nThe price is **dispatch overhead**: every operation must be fetched, decoded and dispatched to a handler before any real work happens, which makes pure interpretation **10–100× slower** than compiled code on CPU-bound loops. Interpreters fight this with tricks such as computed gotos instead of a central `switch` (CPython) or a hand-written assembly interpreter (LuaJIT). For I/O-bound programs it barely matters: a web server waiting on the database spends most of its time waiting, which is why Python and Ruby work fine for web backends. Full treatment: [Interpreters & Compilers](/phase/phase13/interpreters-and-compilers)."
+      "title": "The whole run in one table",
+      "content": "| Stage | Input | Output for `add` | Done by |\n|---|---|---|---|\n| Lexing | characters | 14 tokens | lexer |\n| Parsing | tokens | AST: return (a + b) | parser |\n| Bytecode compile | AST | `Ldar a1`, `Add a0, [0]`, `Return` | Ignition |\n| Interpret | bytecode | result 5, plus \"saw Smi + Smi\" | Ignition |\n| JIT compile | bytecode + feedback | machine code that assumes small integers | Maglev |\n| Deoptimize | a string arrives | back to bytecode at `Add` | V8 |\n\nThree lessons:\n\n**1. Translation happens in stages**, each lower-level than the last.\n\n**2. \"JavaScript is interpreted\" is only half true.** It starts interpreted, then hot code becomes real machine code while the program runs.\n\n**3. Fast code relies on guesses.** The machine code is fast *because* it assumes the types stay the same. Change the types and you pay for a deoptimization."
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Compilation Stages Visualized",
-      "code": "// This is conceptual pseudocode showing what each stage produces.\n// Real implementations (Babel, V8) use similar but more complex structures.\n\n// ── Stage 1: Source text ────────────────────────────────────────\nconst source = 'let x = 42 + y;';\n\n// ── Stage 2: Token stream (what a lexer produces) ───────────────\nconst tokens = [\n  { type: 'keyword',    value: 'let' },\n  { type: 'identifier', value: 'x' },\n  { type: 'operator',   value: '=' },\n  { type: 'number',     value: 42 },\n  { type: 'operator',   value: '+' },\n  { type: 'identifier', value: 'y' },\n  { type: 'punctuation',value: ';' },\n];\n\n// ── Stage 3: AST node (simplified ESTree-style) ─────────────────\nconst ast = {\n  type: 'VariableDeclaration',\n  kind: 'let',\n  declarations: [{\n    type: 'VariableDeclarator',\n    id:   { type: 'Identifier', name: 'x' },\n    init: {\n      type:     'BinaryExpression',\n      operator: '+',\n      left:     { type: 'Literal',    value: 42 },\n      right:    { type: 'Identifier', name: 'y' },\n    },\n  }],\n};\n\n// ── Stage 4: Bytecode (conceptual; not real V8 bytecode) ─────────\n// Real V8 Ignition bytecode is a binary format, but conceptually:\n// LdaSmi [42]          -- Load small integer 42 into accumulator\n// Star r0              -- Store accumulator into register 0\n// Ldar a0              -- Load argument 'y' into accumulator\n// Add r0               -- accumulator = accumulator + r0  → x = 42 + y\n// Star r1              -- Store result into register 1 (x)\n\n// ── In Node.js, you can see real bytecode via: ─────────────────\n// node --print-bytecode --print-bytecode-filter=myFunction script.js\nconsole.log('Inspect tokens and AST at: astexplorer.net');",
-      "explanation": "This shows the conceptual output of each compilation stage. The real V8 engine produces similar structures internally. You can use `node --print-bytecode` on any script to see actual Ignition bytecode, or visit astexplorer.net to inspect the AST for any JavaScript snippet."
+      "label": "Watching V8 optimize and deoptimize add",
+      "code": "// The chapter's example: one tiny function, followed through V8.\n// Run with:  node --trace-opt --trace-deopt pe-add.js\nfunction add(a, b) {\n  return a + b;\n}\n\n// 1. Call it many times with small integers: it becomes \"hot\".\nlet last = 0;\nfor (let i = 0; i < 100000; i++) {\n  last = add(i, 1);\n}\nconsole.log('ints  :', last);\n\n// 2. Break the optimizer's assumption: pass strings.\nconsole.log('string:', add('x', 'y'));",
+      "explanation": "Run it with `node --trace-opt --trace-deopt` to see the walkthrough's messages. Output on Node 23 (addresses removed, lines shortened):\n\n```text\n[marking <JSFunction add> for optimization to MAGLEV, ConcurrencyMode::kConcurrent, reason: hot and stable]\n[completed compiling <JSFunction add> (target MAGLEV) - took 0.000, 0.041, 0.000 ms]\nints  : 100000\n[bailout (kind: deopt-eager, reason: not a Smi): begin. deoptimizing <JSFunction add>, <Code MAGLEV>, bytecode offset 2, ...]\nstring: xy\n```\n\n`node --print-bytecode --print-bytecode-filter=add` prints the bytecode:\n\n```text\nLdar a1          // accumulator = argument 1 (b)\nAdd a0, [0]      // accumulator = a0 (a) + accumulator; notes types in feedback slot 0\nReturn           // return the accumulator\n```\n\nExact tiers and messages change between V8 versions; with other versions you may see Sparkplug or TurboFan instead of Maglev."
     },
     {
       "type": "explanation",
-      "title": "Bytecode and Virtual Machines",
-      "content": "**Bytecode** is a compact, platform-independent instruction set for a **virtual machine (VM)**: lower-level than an AST (linear, cheap to dispatch, cache-friendly) but higher-level than machine code. Java's `javac` emits `.class` files that run unchanged on any JVM (\"write once, run anywhere\"). CPython compiles `.py` to `.pyc` and runs it on a **stack machine** — `LOAD_FAST` pushes a local, `BINARY_OP` (`BINARY_ADD` before 3.11) pops two values and pushes the result; `dis.dis(fn)` shows it. Since 3.11 CPython is a *specializing adaptive* interpreter that rewrites hot bytecodes into type-specialized versions, and 3.13+ ships an experimental copy-and-patch JIT that is off by default.\n\nThe VM buys portability, cheaper dispatch than tree-walking, a natural place to profile and JIT hot code, and enforced safety (bounds checks, type safety) that makes GC and exceptions safe. Without a JIT, bytecode interpretation is typically 5–50× slower than optimized native code for numeric work."
+      "title": "Stage 1: lexing (tokenization)",
+      "content": "**Lexical analysis** (also called scanning or tokenization) groups raw characters into **tokens** and drops spaces and comments. Each token has a type: `function` and `return` are keywords, `add`, `a` and `b` are identifiers (names), `+` is an operator, `(` and `;` are punctuation.\n\nLexers work like small state machines, usually described with regular expressions, and read the text in a single pass. They are fast: a few milliseconds per megabyte of JavaScript. Keeping this stage separate means the parser works with typed tokens instead of single characters. Full treatment: [Lexing and Parsing](/phase/phase13/lexing-and-parsing)."
     },
     {
       "type": "explanation",
-      "title": "Just-in-Time Compilation: The Best of Both Worlds",
-      "content": "**Just-in-time (JIT) compilation** combines fast startup with near-AOT peak speed: run in an interpreter, count how often each function or loop runs, and once a hot path passes a threshold (say 1,000 calls) compile it to native code. Modern engines use tiers — interpreter (collects type feedback), a fast baseline JIT, then an optimizing JIT.\n\nThe optimizing tier **speculates**: a variable that has always been an integer gets integer-only code. If the speculation breaks (it becomes a string), the engine **deoptimizes** — discards the native code, rebuilds the interpreter state and carries on there. **Hidden classes** make property access fast: V8 gives objects with the same property names *in the same insertion order* the same shape, so `obj.x` compiles to a fixed-offset load — which is why `{x: 1, y: 2}` and `{y: 2, x: 1}` end up with different hidden classes. Full treatment: [Interpreters & Compilers](/phase/phase13/interpreters-and-compilers)."
+      "title": "Stage 2: parsing and the abstract syntax tree",
+      "content": "The **parser** checks that the tokens follow the language's grammar and builds the **AST**. \"Abstract\" means details like brackets and semicolons are dropped; only the structure is kept. For `add`:\n\n```text\nFunctionDeclaration  name: add  params: [a, b]\n  body: ReturnStatement\n    BinaryExpression  operator: '+'\n      left:  Identifier a\n      right: Identifier b\n```\n\nThe tree's shape encodes precedence: in `2 + 3 * 4`, the `3 * 4` node sits below `+`, so it is computed first. Tokens that break the grammar, such as `let x =;`, give a **syntax error** at this stage, before anything runs. Most production engines and compilers (V8, GCC, Clang, Go) use hand-written **recursive descent** parsers, which roughly means one function per grammar rule. Tools like Babel, ESLint and TypeScript work by reading and rewriting ASTs. Full treatment: [Abstract Syntax Trees](/phase/phase13/abstract-syntax-trees)."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  A[\"Source: function add(a, b) { return a + b; }\"] --> B[\"Lexer\"]\n  B --> C[\"14 tokens:\\nfunction add ( a , b ) { return a + b ; }\"]\n  C --> D[\"Parser\"]\n  D --> E[\"FunctionDeclaration: add\\nparams: a, b\"]\n  E --> F[\"ReturnStatement\"]\n  F --> G[\"BinaryExpression +\"]\n  G --> H[\"left: Identifier a\"]\n  G --> I[\"right: Identifier b\"]",
+      "caption": "The first two stages for add: characters become 14 tokens, and tokens become a tree."
+    },
+    {
+      "type": "explanation",
+      "title": "Stage 3: semantic analysis, IR, and optimization",
+      "content": "**Semantic analysis** checks meaning that grammar cannot: types (in statically typed languages), which declaration each name refers to (**scope**), and control flow (unreachable code, a variable used before it is set, a missing `return`). Scope rules, shadowing (an inner variable hiding an outer one with the same name) and hoisting are taught in [Functions, Scope & Closures](/phase/phase2/functions-scope-closures).\n\nThe AST is then turned into an **IR (intermediate representation)**: a simpler form that is easy to analyse. Bytecode is one kind of IR (CPython, Java, .NET, V8's Ignition). Optimizing compilers (GCC, LLVM, V8's TurboFan) use **SSA (static single assignment)**, a form in which every variable is assigned exactly once, which makes data flow easy to track.\n\n**Optimization passes** then rewrite the IR to run faster. The most common:\n- **constant folding**: compute `2 * 3` as `6` at compile time;\n- **dead code elimination**: delete code whose result is never used;\n- **inlining**: copy a small function's body into the place that calls it, saving the call;\n- **loop-invariant code motion**: move a calculation that gives the same result every iteration out of the loop;\n- **register allocation**: decide which values live in the CPU's few registers.\n\nThis is how a release build (`-O3` in C) produces code that barely resembles your source but runs much faster. Full treatment: [Interpreters and Compilers](/phase/phase13/interpreters-and-compilers)."
+    },
+    {
+      "type": "explanation",
+      "title": "Ahead-of-time compilation: machine code before running",
+      "content": "**Ahead-of-time (AOT) compilation** produces machine code before the program runs. For C and C++ (GCC, Clang) the path from source to a running process is:\n\n1. **Preprocessor**: expands `#include`, `#define` and conditionals.\n2. **Front end**: lexes, parses and checks, producing IR (LLVM IR or GCC GIMPLE).\n3. **Optimizer**: runs passes over the IR (inlining, loop unrolling, using vector instructions).\n4. **Back end**: picks real instructions for the target CPU family (x86-64, ARM64, RISC-V), allocates registers and orders instructions.\n5. **Assembler**: writes an **object file** (`.o`): machine code with references to other files still unresolved.\n6. **Linker**: joins `.o` files and libraries (`.a`, `.so` / `.dll`) into one executable, filling in those references.\n7. **Loader**: when you run it, the operating system maps the executable into memory, the dynamic linker (`ld.so`, `dyld`) loads shared libraries, and `_start` sets up the C runtime and calls `main`.\n\nAOT gives the best peak speed, no warm-up and a small runtime. The costs: long builds, one binary per CPU family and operating system, and an optimizer that cannot see real run-time values. **Profile-guided optimization (PGO)** narrows that gap: run the program, record which code is hot, and feed the record back into the next build."
+    },
+    {
+      "type": "explanation",
+      "title": "Interpretation: running without compiling",
+      "content": "A pure **interpreter** runs source (or its AST) directly. The simplest is a **tree-walking interpreter**, which evaluates AST nodes recursively; early Ruby (before 1.9) and the original AWK worked this way. It starts instantly, is easy to build, suits a **REPL** (an interactive prompt) and makes `eval` and changing code at run time natural.\n\nThe price is **dispatch overhead**: before doing any real work, every operation must be looked up and sent to the code that handles it. That makes pure interpretation **10–100× slower** than compiled code on CPU-heavy loops. For programs that mostly wait on input and output (I/O-bound), it barely matters: a web server waiting on the database spends most of its time waiting. That is why Python and Ruby work fine for web backends. Full treatment: [Interpreters and Compilers](/phase/phase13/interpreters-and-compilers)."
+    },
+    {
+      "type": "explanation",
+      "title": "Bytecode and virtual machines",
+      "content": "**Bytecode** sits between the AST and machine code: a flat list of simple instructions, quick to step through, and the same on every platform. A **virtual machine** runs it. Java's `javac` writes `.class` files that run unchanged on any JVM (\"write once, run anywhere\"). CPython compiles `.py` to `.pyc` bytecode.\n\nVMs come in two designs:\n- A **stack machine** keeps values on a stack. CPython's `LOAD_FAST` pushes a local variable; `BINARY_OP` pops two values and pushes the result. `dis.dis(fn)` shows the bytecode.\n- A **register machine** names its operands in each instruction. V8's Ignition is one, with a special **accumulator** register that most instructions read from and write to. In `add`, `Ldar a1` loads argument 1 into the accumulator and `Add a0, [0]` adds argument 0 to it. (The `[0]` is the slot where Ignition writes its type feedback.)\n\n**Careful: these \"registers\" are not CPU registers.** The registers of [CPU & Fetch-Decode-Execute](/phase/phase1/cpu-fetch-decode-execute) are hardware slots inside the processor. A VM's registers are slots in the function's memory (its stack frame, see below) that the bytecode refers to by number.\n\nA VM is portable, faster than walking a tree, a natural place to profile for a JIT, and enforces safety checks (array bounds, types). Without a JIT, bytecode interpretation is typically 5–50× slower than optimized machine code on numeric work. Since 3.11, CPython rewrites hot bytecodes into type-specialized versions; 3.13 added an experimental JIT that is off by default."
+    },
+    {
+      "type": "explanation",
+      "title": "Just-in-time compilation",
+      "content": "**Just-in-time (JIT) compilation** aims for fast startup *and* fast peak speed. Start in an interpreter, count how often each function or loop runs, and compile the **hot** ones (past some threshold of calls) to machine code. Modern engines use several **tiers**: an interpreter that collects type feedback, a quick baseline compiler, then one or more optimizing compilers.\n\n**Speculation.** The optimizing tier bets on what it has seen. In the walkthrough, `add` only ever saw small integers, so it got integer-only code. When the bet fails (a string arrives), the engine **deoptimizes**: discards the machine code, rebuilds the interpreter's state and carries on there.\n\n**Hidden classes.** Objects in JavaScript can gain properties at any time, so where is `obj.x` in memory? V8 gives every object a **hidden class** (also called a shape or map) describing its layout. Objects that got the same property names *in the same order* share a hidden class; `{x: 1, y: 2}` and `{y: 2, x: 1}` do not.\n\n**Inline caches.** Each place in the code that reads `obj.x` has an **inline cache**: a note saying \"for this hidden class, `x` is at this offset\". The next time the same hidden class arrives, V8 skips the lookup. A site that sees one shape is **monomorphic** (fastest); a few shapes, **polymorphic** (slower); many shapes, **megamorphic** (the cache gives up). Object layouts and hidden classes in more depth: [Object-Oriented Programming](/phase/phase2/object-oriented-programming)."
     },
     {
       "type": "diagram",
       "mermaid": "flowchart TD\n  A[\"JavaScript source\"] --> B[\"Parser → AST\\nlazy: inner functions parsed on first call\"]\n  B --> C[\"Ignition\\nbytecode interpreter\\ncollects type feedback\"]\n  C -- \"warm\" --> D[\"Sparkplug\\nbaseline compiler\\nbytecode → machine code, no optimization\"]\n  D -- \"hot\" --> E[\"Maglev\\nmid-tier optimizing JIT\\nfast compile, uses feedback\"]\n  E -- \"very hot\" --> F[\"TurboFan\\ntop-tier optimizing JIT\\nspeculation, inlining\"]\n  E --> G{\"Speculation\\nviolated?\"}\n  F --> G\n  G -- \"Yes: deoptimize\" --> C\n  G -- \"No\" --> H[\"Keep running\\noptimized code\"]",
-      "caption": "V8's four JavaScript tiers (2026): Ignition interprets and profiles, Sparkplug removes interpreter overhead, Maglev and TurboFan optimize speculatively — and a failed guard deoptimizes back to Ignition."
-    },
-    {
-      "type": "explanation",
-      "title": "How V8 Executes JavaScript",
-      "content": "**V8** (Chrome, Node.js, Deno, Edge) is the JIT you are most likely to be asked about. Its pipeline, in one pass:\n\n- **Parsing** — hand-written recursive descent with **lazy parsing**: a function body is fully parsed only when it is first called, which cuts startup for large bundles.\n- **Ignition** — compiles the AST to register-based bytecode and interprets it, recording **type feedback** for every property access, operation and call in a **feedback vector** attached to the function.\n- **Sparkplug** — a baseline compiler that turns warm bytecode straight into machine code with no optimization, removing dispatch overhead.\n- **Maglev** — a mid-tier optimizer that compiles about 10× faster than TurboFan; the hottest code goes on to **TurboFan** (backend now *Turboshaft*), which uses the feedback for shape-specialized property loads, inlining, small-integer (Smi) arithmetic as a single `ADD` plus overflow check, and **escape analysis** (objects that never leave the function live in registers, with no heap allocation).\n- **Deoptimization** — optimized code is guarded by cheap type checks; when one fails (`a` is suddenly a `BigInt`), V8 rebuilds the Ignition frame, continues from that exact point and records the new type for later re-optimization.\n\nFull treatment: [Node.js Runtime Internals](/phase/phase22/nodejs-runtime-internals)."
+      "caption": "V8's four JavaScript tiers (as of 2026): Ignition interprets and profiles, Sparkplug removes interpreter overhead, Maglev and TurboFan optimize speculatively, and a failed check deoptimizes back to Ignition."
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "V8 Optimization Patterns",
-      "code": "// ── Pattern 1: Monomorphic vs. Polymorphic property access ─────\n// V8 optimizes property access on objects with the same 'shape'\n// (same property names in the same insertion order).\n\nfunction getX(obj) { return obj.x; }\n\n// Monomorphic: all calls see the same hidden class → fast inline cache\nconst p1 = { x: 1, y: 2 };\nconst p2 = { x: 3, y: 4 };\ngetX(p1); getX(p2); // V8 specializes to one hidden class\n\n// Polymorphic: different shapes degrade the inline cache\nconst p3 = { y: 5, x: 6 }; // different insertion order → different hidden class!\ngetX(p3); // now polymorphic — V8 must handle multiple shapes\n\n// Fix: always construct objects in the same property order.\n\n// ── Pattern 2: Type-stable arithmetic runs at integer speed ────\nfunction sumArray(arr) {\n  let total = 0;           // starts as Smi (small integer)\n  for (let i = 0; i < arr.length; i++) {\n    total += arr[i];       // stays integer → TurboFan uses native ADD\n  }\n  return total;\n}\n\nconsole.log(sumArray([1, 2, 3, 4, 5])); // 15\n// TurboFan can optimize this to near-C speed.\n\n// Now what if we sneak in a float?\nfunction sumBad(arr) {\n  let total = 0;\n  for (let i = 0; i < arr.length; i++) {\n    total += arr[i]; // if arr has 1.5, total becomes float → deopt risk\n  }\n  return total;\n}\nconsole.log(sumBad([1, 2, 1.5, 2])); // 6.5 — V8 re-specializes to float\n\n// ── Pattern 3: `delete` can drop an object into slow \"dictionary mode\" ──\nconst config = { host: 'a', port: 80, debug: true };\ndelete config.debug;      // object switches to hash-table property storage\n// node --allow-natives-syntax: %HasFastProperties(config) → false\n\nconst config2 = { host: 'a', port: 80, debug: true };\nconfig2.debug = undefined; // keeps the hidden class (or build a new object without the key)\n\n// ── Pattern 4: Hidden class stability ─────────────────────────\nfunction Point(x, y) {\n  this.x = x; // always assign in the same order in the constructor\n  this.y = y; // do NOT add properties after construction if possible\n}\nconst points = Array.from({ length: 1000 }, (_, i) => new Point(i, i * 2));\n// All points share the same hidden class → V8 optimizes aggressively",
-      "explanation": "These patterns follow V8's own performance guidance. Monomorphic functions (one object shape) get the fastest inline caches. Type-stable arithmetic (all small integers, or all doubles) gets specialized native instructions. `delete` and adding properties after construction change or abandon the hidden class. (Older advice about the `arguments` object \"killing\" optimization dates from V8's pre-2017 Crankshaft compiler — today rest parameters `...args` are simply the clearer choice.)"
+      "label": "Writing code V8 can optimize",
+      "code": "// ── Pattern 1: keep one object shape per call site ────────────\nfunction getX(obj) { return obj.x; }\n\n// Monomorphic: every call sees the same hidden class, so the inline\n// cache at `obj.x` remembers one shape and one offset.\nconst p1 = { x: 1, y: 2 };\nconst p2 = { x: 3, y: 4 };\ngetX(p1); getX(p2);\n\n// Polymorphic: same properties, different insertion order,\n// different hidden class. The cache must now check several shapes.\nconst p3 = { y: 5, x: 6 };\ngetX(p3);\n// Fix: always create objects with the same properties in the same order.\n\n// ── Pattern 2: keep types stable ──────────────────────────────\nfunction sum(arr) {\n  let total = 0;\n  for (let i = 0; i < arr.length; i++) total += arr[i];\n  return total;\n}\nconsole.log(sum([1, 2, 3, 4, 5])); // 15   (all small integers: fast integer code)\nconsole.log(sum([1, 2, 1.5, 2]));  // 6.5  (a float appears: deopt, then V8 re-optimizes for floats)\n\n// ── Pattern 3: `delete` can drop an object into slow \"dictionary mode\" ──\nconst config = { host: 'a', port: 80, debug: true };\ndelete config.debug;        // switches to hash-table property storage\n// node --allow-natives-syntax: %HasFastProperties(config) → false\n\nconst config2 = { host: 'a', port: 80, debug: true };\nconfig2.debug = undefined;  // keeps the hidden class (%HasFastProperties → true)\n\n// ── Pattern 4: assign every property in the constructor, in order ──\nfunction Point(x, y) {\n  this.x = x;\n  this.y = y;               // avoid adding properties after construction\n}\nconst points = Array.from({ length: 1000 }, (_, i) => new Point(i, i * 2));\n// All 1000 points share one hidden class.",
+      "explanation": "These follow V8's own performance advice. Keep one object shape per call site so its inline cache stays monomorphic. Keep types stable so optimized code is not thrown away. `delete` and adding properties after construction change or abandon the hidden class. Output from `node` is in the comments; the `%HasFastProperties` result needs `--allow-natives-syntax`. (Old advice that the `arguments` object \"kills\" optimization dates from V8's pre-2017 compiler; today `...args` is simply clearer.)"
     },
     {
       "type": "explanation",
-      "title": "AOT vs. JIT vs. Interpretation: Trade-offs at a Glance",
-      "content": "How the models compare:\n\n- **Startup:** interpreters and bytecode VMs start immediately; JIT engines start fast but reach peak speed only after warm-up (milliseconds to seconds for JS functions, seconds to minutes for large JVM services); AOT pays at build time and starts instantly.\n- **Peak speed:** AOT (C, Rust) is the ceiling; a JIT on hot, type-stable code is typically within 1–3× of optimized C, occasionally faster thanks to runtime profiling; a bytecode VM without JIT is 5–50× slower; pure interpretation 10–100× slower.\n- **Portability and dynamism:** AOT binaries are architecture-specific and limited to compile-time generics; VMs run anywhere the VM is installed and allow `eval`, dynamic dispatch and runtime type changes.\n- **Memory:** a JIT holds bytecode, type feedback and native code at once; AOT has no JIT overhead.\n\n**Examples:** AOT — C, C++, Rust, Go, Swift, Kotlin/Native, Zig. JIT — JavaScript (V8, SpiderMonkey), Java (HotSpot), C# (.NET CLR), Python (PyPy). Bytecode VM, mostly without JIT — CPython, Ruby (YARV, with the optional YJIT that Rails enables by default), PUC-Lua. Tree-walking — early Ruby (≤ 1.8), AWK, shell scripts.\n\n**The lines blur:** Dart uses JIT in development (hot reload) and AOT for Flutter release builds; Java has GraalVM Native Image and Project Leyden (JDK 24+, which caches class loading and profiles ahead of time to cut warm-up); .NET has NativeAOT; Android's ART mixes an interpreter, a JIT and profile-guided AOT of hot code while the phone is idle."
+      "title": "AOT vs. JIT vs. interpretation at a glance",
+      "content": "| | Interpreter | Bytecode VM (no JIT) | JIT | AOT |\n|---|---|---|---|---|\n| Startup | instant | instant | fast, then a warm-up | instant (paid at build time) |\n| Peak speed vs. optimized C | 10–100× slower | 5–50× slower | about 1–3× on hot, type-stable code, sometimes faster | the baseline |\n| Portability | runs anywhere the interpreter runs | anywhere the VM runs | anywhere the VM runs | one binary per CPU and OS |\n| Run-time flexibility (`eval`, changing types) | full | full | full | limited |\n| Memory | small | small | bytecode + feedback + machine code | no compiler at run time |\n\nWarm-up takes milliseconds to seconds for JavaScript functions and seconds to minutes for large JVM services.\n\n**Examples.** AOT: C, C++, Rust, Go, Swift, Zig. JIT: JavaScript (V8, SpiderMonkey), Java (HotSpot), C# (.NET), PyPy. Bytecode VM, mostly without JIT: CPython, Ruby (YARV, with the optional YJIT JIT), Lua. Tree-walking: early Ruby (≤ 1.8), AWK, shell scripts. Many mix models (see \"Going further\")."
+    },
+    {
+      "type": "diagram",
+      "mermaid": "flowchart TD\n  A[\"Source code (.js, .py, .c)\"] --> B[\"Lexer → tokens\"]\n  B --> C[\"Parser → AST\"]\n  C --> D{\"Execution model?\"}\n  D --> E[\"AOT compiler → machine code\\n(C, C++, Rust, Go)\"]\n  D --> F[\"Tree-walking interpreter\\n(Ruby ≤ 1.8, shells, AWK)\"]\n  D --> G[\"Bytecode compiler → VM\\n(Python .pyc, Java .class)\"]\n  D --> H[\"JIT compiler\\n(V8, HotSpot, .NET, PyPy)\"]\n  E --> I[\"Native binary\\nruns directly on the CPU\"]\n  F --> I2[\"Result, slowest path\"]\n  G --> J[\"Virtual machine\\n(CPython, JVM, CLR)\"]\n  H --> K[\"Hot code → machine code\\ncold code → bytecode\"]",
+      "caption": "The four execution models side by side: all start with lexing and parsing, then differ in when and how code becomes machine instructions."
     },
     {
       "type": "explanation",
-      "title": "Memory Layout at Runtime: Stack, Heap, Code, and Data",
-      "content": "When the loader starts a program, the OS gives it a virtual address space organized into segments:\n\n1. **Code (text) segment** — read-only machine instructions; the program counter points here. JIT-compiled code goes into a separate region mmap'd with execute permission at runtime.\n2. **Data segments** — globals and statics: `.data` for initialized values, **BSS** (`.bss`) for zero-initialized ones (it takes no space in the file; the loader maps zeroed pages), `.rodata` for string literals and constants.\n3. **Stack** — one per thread, usually growing downward from high addresses; every call pushes a **stack frame** (activation record) holding the return address, saved frame pointer, locals, spilled arguments and saved registers, and returning pops it, which is why local variables vanish when their function returns.\n4. **Heap** — dynamic allocations (`malloc`, `new`, `{}`) that live until freed or garbage-collected.\n\nA **stack overflow** happens when infinite or very deep recursion runs past the stack's fixed size (typically 1–8 MB): natively the program hits the unmapped **guard page** below the stack and dies with SIGSEGV, while managed runtimes check first and throw — V8's `RangeError: Maximum call stack size exceeded` comes after roughly 10,000 frames of a simple function. In JavaScript every object, array and closure is a heap allocation, so short-lived objects in a hot loop add GC pressure. Full treatment: [Stack, Heap & Pointers](/phase/phase2/memory-stack-heap)."
+      "title": "Memory layout of a running program",
+      "content": "When the loader starts a program, the operating system gives it its own address space (a private range of memory addresses), split into regions:\n\n1. **Code (text)**: the machine instructions, read-only; the CPU's program counter points here. A JIT writes its machine code into a separate region it maps as executable while running.\n2. **Data**: global and static variables. `.data` holds those with an initial value, **BSS** (`.bss`) those that start at zero (it takes no space in the file), `.rodata` constants and string literals.\n3. **Stack**: one per thread, usually growing downward. Each function call pushes a **stack frame**: the return address, local variables, arguments and saved registers. Returning pops it, which is why locals vanish when their function returns.\n4. **Heap**: memory allocated on request (`malloc` in C, `new` or `{}` in JavaScript) that lives until it is freed or garbage-collected.\n\nThe stack and heap get a full chapter: [Memory: Stack & Heap](/phase/phase2/memory-stack-heap).\n\n**Stack overflow.** The stack has a fixed size (typically 1–8 MB). Infinite or very deep recursion runs past it.\n\n**Segfault vs. exception.** Native code (C) does not check memory accesses. Touch an address that is not mapped, such as the **guard page** placed below the stack or address 0 (a null pointer), and the CPU raises a fault; the operating system sends the **SIGSEGV** signal and kills the process: a **segfault**. Managed runtimes (V8, the JVM) check first and throw an exception you can catch instead: V8's `RangeError: Maximum call stack size exceeded` comes after roughly 10,000 frames of a simple function (about 9,000 on Node 23; it varies)."
     },
     {
       "type": "diagram",
       "mermaid": "flowchart TD\n  K[\"High addresses\\nKernel space - not accessible to user code\"]\n  S[\"Stack - grows downward\\nframe main → foo → bar\\nstack pointer RSP at the bottom\"]\n  M[\"Memory-mapped region\\nshared libraries, mmap, JIT code\"]\n  H[\"Heap - grows upward\\nmalloc / new objects\"]\n  D[\"BSS + Data + Read-only data\\nglobals, statics, string literals\"]\n  C[\"Code segment .text\\nread-only, executable\"]\n  N[\"Low addresses\\nunmapped page 0 - catches null pointers\"]\n  K --> S --> M --> H --> D --> C --> N",
-      "caption": "Typical 64-bit Linux process layout, from high to low addresses: the kernel occupies the top half of the address space, the stack grows down toward the heap, and page 0 stays unmapped so null-pointer dereferences crash. (Address-space layout randomization shifts each region at every run.)"
+      "caption": "Typical 64-bit Linux process layout, from high to low addresses: the kernel occupies the top of the address space, the stack grows down toward the heap, and page 0 stays unmapped so null-pointer accesses crash. (Address-space layout randomization, ASLR, shifts each region on every run.)"
     },
     {
       "type": "code_example",
       "language": "javascript",
-      "label": "Stack vs. Heap in Practice",
-      "code": "// ── Stack: local variables live in call frames ─────────────────\nfunction factorial(n) {\n  // Each recursive call creates a new stack frame with its own 'n'\n  if (n <= 1) return 1;\n  return n * factorial(n - 1); // n stack frames for input n\n}\nconsole.log(factorial(10)); // 3628800\n// factorial(100000) → RangeError: Maximum call stack size exceeded\n\n// ── Tail-call optimization (TCO) avoids stack growth ───────────\nfunction factTail(n, acc = 1) {\n  if (n <= 1) return acc;\n  return factTail(n - 1, n * acc); // tail call: no work after the call\n}\n// ES2015 specifies proper tail calls, but only Safari's JavaScriptCore\n// implements them — V8 (Chrome, Node, Deno) and SpiderMonkey (Firefox) do not,\n// so factTail(100000) still overflows the stack in Node.\n// Use iteration for deep recursion:\nfunction factIterative(n) {\n  let result = 1;\n  for (let i = 2; i <= n; i++) result *= i;\n  return result; // O(1) stack, O(n) time\n}\nconsole.log(factIterative(20)); // 2432902008176640000\n\n// ── Heap: objects persist beyond the creating function ─────────\nfunction makeCounter() {\n  let count = 0;              // captured by a closure → stored in a heap Context\n  return () => ++count;       // returned function closes over 'count'\n}\nconst counter = makeCounter(); // makeCounter's stack frame is gone...\nconsole.log(counter()); // 1   // ...but 'count' survives on the heap\nconsole.log(counter()); // 2\n\n// ── GC pressure: avoid short-lived allocations in hot loops ────\n// Bad: creates a new array on the heap in every iteration\nfunction sumBad(n) {\n  let total = 0;\n  for (let i = 0; i < n; i++) {\n    const arr = [i, i * 2]; // heap allocation per iteration\n    total += arr[0] + arr[1];\n  }\n  return total;\n}\n// Good: no allocation in the loop\nfunction sumGood(n) {\n  let total = 0;\n  for (let i = 0; i < n; i++) {\n    total += i + i * 2;      // pure arithmetic, no allocation\n  }\n  return total;\n}\nconsole.log(sumGood(1000000)); // fast, GC-pressure-free",
-      "explanation": "The closure example shows heap survival: after makeCounter() returns, its stack frame is gone, but `count` lives on because V8's scope analysis (at parse time) saw that an inner function references it and placed it in a heap-allocated **Context** object rather than in the stack frame. The GC-pressure example shows why short-lived heap objects in loops cost something — although V8's optimizing tiers can often eliminate an allocation like `[i, i * 2]` entirely through escape analysis, unoptimized code and escaping objects still allocate and must eventually be collected."
+      "label": "Stack and heap in practice",
+      "code": "// ── Stack: each call gets its own frame ───────────────────────\nfunction factorial(n) {\n  if (n <= 1) return 1;\n  return n * factorial(n - 1); // n frames on the stack at the deepest point\n}\nconsole.log(factorial(10));      // 3628800\n// factorial(100000) → RangeError: Maximum call stack size exceeded\n\n// A tail call (nothing left to do after the call) could reuse the frame,\n// but V8 does not do this, so deep recursion still overflows in Node.\n// Use a loop instead:\nfunction factIterative(n) {\n  let result = 1;\n  for (let i = 2; i <= n; i++) result *= i;\n  return result;                 // one frame, however big n is\n}\nconsole.log(factIterative(20));  // 2432902008176640000\n\n// ── Heap: a closure keeps a variable alive after its function returns ──\nfunction makeCounter() {\n  let count = 0;                 // captured by the inner function\n  return () => ++count;\n}\nconst counter = makeCounter();   // makeCounter's frame is gone...\nconsole.log(counter());          // 1   ...but `count` lives on, on the heap\nconsole.log(counter());          // 2\n\n// ── GC pressure: short-lived objects in a hot loop ────────────\nfunction sumPairs(n) {\n  let total = 0;\n  for (let i = 0; i < n; i++) {\n    const pair = [i, i * 2];     // may allocate a new array every iteration\n    total += pair[0] + pair[1];\n  }\n  return total;\n}\nfunction sumPlain(n) {\n  let total = 0;\n  for (let i = 0; i < n; i++) total += i + i * 2; // no allocation\n  return total;\n}\nconsole.log(sumPairs(1000000), sumPlain(1000000)); // 1499998500000 1499998500000",
+      "explanation": "Two terms first. A **closure** is a function that remembers the variables of the function it was created in, even after that function has returned; here the arrow function remembers `count` (full treatment: [Functions, Scope & Closures](/phase/phase2/functions-scope-closures)). **GC pressure** is the extra garbage-collection work caused by allocating many short-lived objects. `factorial` uses one stack frame per call. `count` must outlive `makeCounter`'s frame, so V8 keeps it on the heap. `sumPairs` and `sumPlain` give the same answer, but `sumPairs` may create a million small arrays for the garbage collector to clean up. Output from `node` is in the comments."
     },
     {
       "type": "explanation",
-      "title": "Garbage Collection: Automatic Memory Management",
-      "content": "A **garbage collector (GC)** reclaims heap memory that is no longer reachable from the program's roots (globals, stack variables, registers). The classic algorithm is **mark-and-sweep**: mark everything reachable, then free the rest. Modern collectors rely on the **generational hypothesis** — most objects die young — so new objects go into a small young generation that is collected often and cheaply, and survivors are promoted to an old generation collected rarely. V8's collector (Orinoco) adds incremental and concurrent marking and idle-time work to keep pauses short.\n\nPauses still matter for real-time work: at 60 fps the whole frame budget is ~16.7 ms, so a 5 ms GC pause can drop a frame — which is why game engines and audio code prefer manual memory management (C++) or Rust's ownership model. Full treatment: [Garbage Collection & Memory Management](/phase/phase2/garbage-collection)."
-    },
-    {
-      "type": "callout",
-      "variant": "info",
-      "content": "**WebAssembly (Wasm) and the future of execution:** WebAssembly is a binary instruction format designed as a compilation target for languages like C, C++, and Rust. Unlike JavaScript, Wasm has static types, predictable memory layout (a flat linear memory buffer), and no need for type inference. V8 compiles Wasm to native code with a simple, fast compiler (Liftoff for immediate use) and a full optimizing compiler (TurboFan) for hot code. Wasm code typically runs within about 1.1–2× of native speed (bounds checks, a limited instruction set, and sandboxing account for the gap). The Wasm component model and WASI (WebAssembly System Interface) are extending Wasm beyond the browser into server-side runtimes, plugin systems, and edge computing. Understanding JIT and AOT compilation puts you in a position to understand why Wasm can make these performance guarantees where JavaScript cannot."
+      "title": "Garbage collection in brief",
+      "content": "A **garbage collector (GC)** frees heap memory the program can no longer reach. Starting from the **roots** (global variables, local variables on the stack, values in registers), it finds everything still reachable; the rest is garbage. The classic algorithm is **mark-and-sweep**: mark everything reachable, then free the rest.\n\nModern collectors rely on the **generational hypothesis**: most objects die young. New objects go into a small **young generation** that is collected often and cheaply (a \"minor GC\", usually around a millisecond or less); survivors move to an **old generation** that is collected rarely.\n\nPauses still matter for real-time work: a 60 fps frame lasts ~16.7 ms, so games and audio code often prefer manual memory (C++) or Rust's ownership rules. Full treatment: [Garbage Collection & Memory Management](/phase/phase2/garbage-collection)."
     },
     {
       "type": "callout",
       "variant": "tip",
-      "content": "**Performance and interview tips for program execution:**\n\n1. **Type stability is the single biggest performance lever in V8.** Keep variables monomorphic (one type). Avoid functions that handle both integers and strings. Watch tier-ups with `node --trace-opt --trace-deopt`.\n2. **Closures keep their referenced variables alive on the heap** — a common source of memory leaks. If a closure holds a reference to a large object, that object will not be GC'd until the closure is released.\n3. **JIT warm-up means benchmarks must run long enough.** A function measured before TurboFan kicks in looks 5–10× slower than after warm-up. Use a benchmarking library that warms up and repeats runs (e.g., `tinybench` or `mitata` — Benchmark.js is no longer maintained).\n4. **Stack vs. heap in V8:** locals that no closure captures live in registers or the stack frame (zero GC cost); captured locals live in a heap Context. Objects, arrays, closures, and non-small-integer numbers in unoptimized code are heap-allocated — although the optimizer can eliminate non-escaping allocations."
+      "title": "What this means for your code and interviews",
+      "content": "1. **Type stability is the biggest performance lever in V8.** Give a variable one type, create objects with the same properties in the same order, and avoid functions that sometimes get numbers and sometimes strings. Watch tier changes with `node --trace-opt --trace-deopt`.\n2. **Benchmarks need warm-up.** A function measured before the optimizing tiers kick in can look 5–10× slower. Use a benchmarking library that warms up and repeats runs (for example `tinybench` or `mitata`; Benchmark.js is no longer maintained).\n3. **A closure keeps what it references alive**, a common memory leak.\n4. **Deep recursion overflows the stack in Node** at roughly 10,000 frames. Proper tail calls are in the ES2015 spec, but only Safari's JavaScriptCore implements them; convert deep recursion to a loop or an explicit stack.\n5. Classic interview questions: \"Is JavaScript interpreted or compiled?\", \"What is a JIT?\", \"What is the difference between the stack and the heap?\", \"What causes a stack overflow?\""
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: inside V8’s pipeline",
+      "content": "**V8** (Chrome, Node.js, Deno, Edge) in more detail, as of 2026:\n\n- **Lazy parsing.** V8 first only *pre-parses* inner functions (checks syntax, finds their variables) and fully parses a function body when it is first called. This cuts startup time for large bundles.\n- **Ignition** compiles the AST to register-based bytecode and interprets it. Its type feedback for every property access, operation and call goes into a **feedback vector** attached to the function.\n- **Sparkplug** is a baseline compiler: it turns warm bytecode straight into machine code with no optimization, removing the interpreter's dispatch overhead.\n- **Maglev** is a mid-tier optimizer that compiles about 10× faster than TurboFan. The hottest code goes on to **TurboFan** (whose backend is now called *Turboshaft*). Both use the feedback for shape-specialized property loads, inlining, small-integer arithmetic as a single ADD plus an overflow check, and **escape analysis**: an object that never leaves the function can live in registers with no heap allocation at all.\n- **Deoptimization.** Optimized code is guarded by cheap type checks. When one fails, V8 rebuilds the Ignition frame, continues from exactly that bytecode (offset 2 for `add`) and records the new type, so the function may be re-optimized later with more general code.\n- **Smi** (small integer) is V8's fast integer format: an integer stored directly in the variable's slot, with no object on the heap. Larger numbers and non-integers become **HeapNumber** objects in unoptimized code.\n- **Closures in V8.** At parse time, V8's scope analysis sees which locals an inner function uses and places them in a heap-allocated **Context** object instead of the stack frame. That is how `count` outlived `makeCounter`. Locals that no closure captures stay in the frame or in registers, at no GC cost.\n\nFull treatment: [Node.js Runtime Internals](/phase/phase22/nodejs-runtime-internals)."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: runtimes that mix the models",
+      "content": "- **Dart** uses a JIT during development (for hot reload) and AOT for Flutter release builds.\n- **Java** has GraalVM Native Image (AOT) and Project Leyden (in recent JDKs), which records class loading and profiles ahead of time to shorten warm-up.\n- **.NET** has NativeAOT.\n- **Android's ART** mixes an interpreter, a JIT and profile-guided AOT compilation of hot code while the phone is idle.\n- **Ruby**: Rails enables the YJIT compiler by default in new apps.\n- **CPython**: the 3.11+ specializing interpreter and the experimental 3.13+ JIT move it toward the JIT column.\n\nVersions change quickly; check each project's docs."
+    },
+    {
+      "type": "explanation",
+      "title": "Going further: WebAssembly",
+      "content": "**WebAssembly (Wasm)** is a binary instruction format designed as a compilation target for languages such as C, C++ and Rust. Unlike JavaScript it has static types and a simple memory model (one flat block of bytes, called linear memory), so the engine does not need to guess types. V8 compiles Wasm with a fast baseline compiler (Liftoff) for immediate use and TurboFan for hot code. Wasm typically runs within about 1.1–2× of native speed; bounds checks, a limited instruction set and sandboxing account for the gap. The component model and **WASI** (WebAssembly System Interface) take Wasm beyond the browser, into server runtimes, plugin systems and edge computing. Because nothing has to be speculated, Wasm can promise steady performance where JavaScript cannot."
     },
     {
       "type": "key_takeaways",
       "items": [
-        "Source code is processed in stages: lexer (tokens) → parser (AST) → semantic analysis → IR → optimization → code generation. Each stage transforms the code into a lower, more machine-friendly representation.",
-        "AOT compilation translates source to native machine code before execution, maximizing peak performance at the cost of platform-specific binaries and longer build times (C, Rust, Go).",
-        "Pure interpretation executes code directly — fast startup, zero compilation, but 10–100× slower than native code for CPU-bound work due to per-instruction dispatch overhead.",
-        "Bytecode + VM gives portability: the compiler emits platform-independent bytecode; the VM (CPython, JVM, CLR) executes it. Performance falls between pure interpretation and JIT.",
-        "JIT compilation profiles running code and compiles hot paths to native code at runtime. Modern JIT engines (V8, HotSpot) use multiple tiers: interpret → baseline JIT → optimizing JIT, with speculative optimization and deoptimization on type violations.",
-        "V8 runs JavaScript through four tiers: **Ignition** (bytecode interpreter + type feedback) → **Sparkplug** (baseline compiler) → **Maglev** (fast optimizing JIT) → **TurboFan** (top optimizing JIT), deoptimizing back to Ignition when a speculation fails. Type stability and consistent object shapes keep code in the optimized tiers.",
-        "A process's memory is divided into code segment (instructions), data segment (globals), heap (dynamic allocations, GC'd in managed languages), and stack (call frames with local variables and return addresses). Stack overflow occurs when recursive depth exhausts the fixed stack size.",
-        "Proper tail calls are in the ES2015 spec but only Safari/JavaScriptCore implements them — in Node/Chrome, deep recursion overflows the stack (~10k frames), so convert it to iteration or an explicit stack."
+        "Source code goes through stages: **lexer** (characters → tokens) → **parser** (tokens → AST) → semantic analysis → **IR** (bytecode or SSA) → optimization → machine code. Each stage is lower-level than the last.",
+        "In V8, `add(a, b)` becomes 3 bytecode instructions run by the **Ignition** interpreter; once hot, an optimizing compiler (**Maglev**, then **TurboFan** for the hottest code) turns it into machine code that **assumes** the types it saw.",
+        "When an assumption fails (a string instead of a small integer), V8 **deoptimizes**: it throws the machine code away and continues in the interpreter. Type-stable code and consistent object shapes stay fast.",
+        "**AOT** compilation (C, Rust, Go) gives the best peak speed and no warm-up, at the cost of per-platform binaries and longer builds. Pure **interpretation** starts instantly but runs 10–100× slower on CPU-heavy work.",
+        "**Bytecode + VM** (CPython, JVM) gives portability; its \"registers\" are slots in memory, not CPU registers. A **JIT** compiles hot code at run time using real type feedback, with tiers: interpreter → baseline → optimizing.",
+        "A **hidden class** describes an object’s layout; an **inline cache** remembers where a property is for a given hidden class. Same properties in the same order keep call sites monomorphic and fast.",
+        "A process's memory has code, data, **stack** (one frame per call) and **heap** (dynamic allocations, freed by a **garbage collector** in managed languages). Deep recursion overflows the stack: native code gets a segfault, V8 throws a `RangeError` after roughly 10,000 frames.",
+        "Most objects die young (the **generational hypothesis**), so garbage collectors collect a small young generation often and cheaply. Many short-lived objects in a hot loop still add GC pressure."
       ]
     }
   ],
@@ -143,8 +382,8 @@
   "quiz": [
     {
       "id": "q1",
-      "question": "What does the lexer (tokenizer) produce from source code?",
       "type": "mcq",
+      "question": "What does the lexer (tokenizer) produce from source code?",
       "options": [
         "A sequence of typed tokens (keywords, identifiers, operators, literals)",
         "An Abstract Syntax Tree (AST)",
@@ -152,12 +391,12 @@
         "An intermediate representation for optimization"
       ],
       "correct": 0,
-      "explanation": "The lexer reads raw source characters and groups them into tokens — the meaningful units of the language (keywords like 'let', identifiers like 'x', operators like '+', number literals like '42'). The AST is produced by the parser in the next stage."
+      "explanation": "The lexer groups raw characters into tokens, the words of the language: keywords like 'function', identifiers like 'add', operators like '+'. For add(a, b) it produces 14 tokens. The AST comes from the parser, in the next stage."
     },
     {
       "id": "q2",
-      "question": "What is the main advantage of just-in-time (JIT) compilation over ahead-of-time (AOT) compilation?",
       "type": "mcq",
+      "question": "What is the main advantage of just-in-time (JIT) compilation over ahead-of-time (AOT) compilation?",
       "options": [
         "JIT-compiled code always runs faster than AOT-compiled code",
         "JIT can optimize based on actual runtime type information and usage patterns",
@@ -165,12 +404,12 @@
         "JIT produces smaller binaries than AOT compilers"
       ],
       "correct": 1,
-      "explanation": "JIT can collect profiling data while running — actual types seen, actual call frequencies, actual branch outcomes — and use that to produce more specific optimizations than AOT can. AOT must be conservative; JIT can speculate. The downside is warm-up time and deoptimization risk."
+      "explanation": "A JIT sees the program running: the real types, how often each function is called, which way branches go. It can bet on them, as when add got integer-only code after seeing only small integers. AOT must be conservative. The costs are warm-up and deoptimization when a bet fails."
     },
     {
       "id": "q3",
-      "question": "In V8's execution pipeline, what is Ignition?",
       "type": "mcq",
+      "question": "In V8's execution pipeline, what is Ignition?",
       "options": [
         "V8's AOT compiler that runs before the browser loads the page",
         "V8's register-based bytecode interpreter that executes all JavaScript initially",
@@ -178,12 +417,12 @@
         "V8's HTML/CSS parsing engine"
       ],
       "correct": 1,
-      "explanation": "Ignition is V8's bytecode interpreter. The parser produces an AST; Ignition compiles the AST to register-based bytecode and executes it. Ignition also collects type feedback used by TurboFan. Warm code then moves up to Sparkplug (baseline), Maglev, and TurboFan (optimizing JITs)."
+      "explanation": "Ignition is V8’s bytecode interpreter. It compiles the AST to register-based bytecode (3 instructions for add) and runs it, collecting type feedback. Hot code then moves up to the optimizing compilers, Maglev and TurboFan."
     },
     {
       "id": "q4",
-      "question": "What is 'deoptimization' in a JIT compiler?",
       "type": "mcq",
+      "question": "What is 'deoptimization' in a JIT compiler?",
       "options": [
         "Disabling the JIT for the entire session after a performance regression",
         "Reverting source code changes that caused a slowdown",
@@ -191,12 +430,12 @@
         "Discarding optimized native code and falling back to interpretation when a speculation (e.g., about a type) is violated"
       ],
       "correct": 3,
-      "explanation": "JIT optimizes by speculating (e.g., 'this variable is always an integer'). If the speculation is later violated (the variable becomes a string), the JIT must deoptimize: discard the native code for that function, reconstruct the interpreter state, and continue in the bytecode interpreter with updated type information."
+      "explanation": "The optimizing tier bets on types, for example 'a and b are always small integers'. When a call breaks the bet (add('x', 'y')), the engine discards that function's machine code, rebuilds the interpreter state, continues in the bytecode interpreter and records the new type."
     },
     {
       "id": "q5",
-      "question": "Where are local variables of a function stored during its execution?",
       "type": "mcq",
+      "question": "Where are local variables of a function stored during its execution?",
       "options": [
         "In the heap, allocated with the garbage collector",
         "In the code segment, alongside the function's machine instructions",
@@ -204,12 +443,12 @@
         "In the data segment, alongside global variables"
       ],
       "correct": 2,
-      "explanation": "Each function call creates a stack frame containing the function's local variables, parameters, return address, and saved registers. When the function returns, the frame is popped and all local variables are instantly 'freed'. Variables that escape the function (closures, objects returned by reference) are heap-allocated."
+      "explanation": "Each call gets a stack frame holding its local variables, parameters, return address and saved registers; returning pops it. Exception: a local captured by a closure (count in makeCounter) lives on the heap."
     },
     {
       "id": "q6",
-      "question": "What causes a stack overflow error?",
       "type": "mcq",
+      "question": "What causes a stack overflow error?",
       "options": [
         "Allocating too many objects on the heap",
         "Writing past the end of an array in heap memory",
@@ -217,12 +456,12 @@
         "A JIT deoptimization loop consuming all available memory"
       ],
       "correct": 2,
-      "explanation": "The stack has a fixed maximum size (typically 1–8 MB per thread). Each function call pushes a stack frame; infinite recursion or very deep call nesting exhausts the stack, causing the OS to signal a stack overflow. In JavaScript: 'Maximum call stack size exceeded'."
+      "explanation": "The stack has a fixed size (typically 1–8 MB per thread). Each call pushes a frame, so infinite or very deep recursion runs out of room. Native code hits the guard page and gets SIGSEGV; V8 checks first and throws 'RangeError: Maximum call stack size exceeded'."
     },
     {
       "id": "q7",
-      "question": "Why does V8 care about the order in which object properties are assigned?",
       "type": "mcq",
+      "question": "Why does V8 care about the order in which object properties are assigned?",
       "options": [
         "Different property insertion orders create different hidden classes, preventing inline cache optimization",
         "Properties added later are stored in a separate slow-path hash table",
@@ -230,12 +469,12 @@
         "JavaScript specifications require property order for === comparison"
       ],
       "correct": 0,
-      "explanation": "V8 assigns 'hidden classes' to objects based on their shape (property names and insertion order). Objects with the same hidden class share fast inline caches for property access. If two objects have the same properties but added in different orders, they get different hidden classes, making property access polymorphic and slower."
+      "explanation": "V8 gives objects a hidden class based on their property names and the order they were added. An inline cache at obj.x remembers where x is for the hidden classes it has seen. {x, y} and {y, x} get different hidden classes, so a call site that sees both becomes polymorphic and slower."
     },
     {
       "id": "q8",
-      "question": "What is the 'generational hypothesis' that modern garbage collectors rely on?",
       "type": "mcq",
+      "question": "What is the 'generational hypothesis' that modern garbage collectors rely on?",
       "options": [
         "Objects created by older code (legacy libraries) live longer than modern code objects",
         "Most objects die young — newly allocated objects quickly become unreachable",
@@ -243,12 +482,12 @@
         "Variables declared with 'let' are collected sooner than 'var' declarations"
       ],
       "correct": 1,
-      "explanation": "The generational hypothesis is the empirical observation that most heap objects become unreachable very quickly after creation. Generational GCs exploit this by maintaining a young generation (collected frequently, cheaply) and an old generation (collected infrequently). Only long-lived objects are promoted to the old generation."
+      "explanation": "The generational hypothesis is the observation that most heap objects become unreachable soon after they are created. Generational collectors use it: a small young generation is collected often and cheaply, and only objects that survive are moved to the old generation, which is collected rarely."
     },
     {
       "id": "q9",
-      "question": "What is the Abstract Syntax Tree (AST) used for in language processing?",
       "type": "mcq",
+      "question": "What is the Abstract Syntax Tree (AST) used for in language processing?",
       "options": [
         "It is the final output of the compiler, ready for CPU execution",
         "It is a graph of which functions call which, used for dead code elimination",
@@ -256,12 +495,12 @@
         "It is a tree representation of source code structure, used for type-checking, optimization, and code generation"
       ],
       "correct": 3,
-      "explanation": "The AST is a tree data structure produced by the parser that captures the grammatical structure of the program (expressions, statements, declarations). It is the foundation for all further processing: type checking, scope analysis, IR lowering, optimization, and code generation. Tools like Babel and ESLint operate directly on the AST."
+      "explanation": "The parser builds the AST: a tree of the program’s structure (declarations, statements, expressions), without brackets and semicolons. Everything after it works on it: scope and type checks, lowering to IR, optimization and code generation. Babel and ESLint work directly on ASTs."
     },
     {
       "id": "q10",
-      "question": "Why is creating many short-lived objects in a tight JavaScript loop a performance concern?",
       "type": "mcq",
+      "question": "Why is creating many short-lived objects in a tight JavaScript loop a performance concern?",
       "options": [
         "Each object creation involves a syscall that requires OS context switching",
         "V8 cannot JIT-compile loops that contain object literals",
@@ -269,7 +508,7 @@
         "JavaScript object creation is sequential and cannot be parallelized by V8"
       ],
       "correct": 2,
-      "explanation": "Every object created lands in the young generation of V8's heap. High object creation rates fill the young generation quickly, triggering frequent minor GC cycles. While minor GCs are fast (milliseconds), they still pause JavaScript execution. Avoiding unnecessary allocations in hot loops keeps GC pressure low and keeps TurboFan-compiled code running without interruption."
+      "explanation": "New objects go into the young generation. Creating them fast fills it quickly and triggers frequent minor GCs. Each one is cheap (usually around a millisecond or less) but still pauses JavaScript."
     }
   ]
 }
