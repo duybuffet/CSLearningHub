@@ -11,7 +11,8 @@ import { ThemeToggleButton } from '@/components/ui/theme-toggle-button';
 import { SearchTriggerButton } from '@/components/search/search-trigger-button';
 import { partColor } from '@/lib/part-colors';
 import { LearnInterviewAreaSwitch } from './learn-interview-area-switch';
-import { ChevronRight, CircleCheck, FileText, Folder } from 'lucide-react';
+import { useDesktopSidebar } from '@/store/desktop-sidebar-store';
+import { ChevronRight, CircleCheck, FileText, Folder, PanelLeftClose } from 'lucide-react';
 
 // Interview sidebar body is its own chunk so Learn readers never download it.
 const InterviewSidebarNavigation = lazy(() => import('@/components/interview/interview-sidebar-navigation'));
@@ -86,6 +87,7 @@ export function SidebarNavigationTree() {
   // Expand the part being read (fallback: first part on the home page)
   const { phaseId } = useParams<{ phaseId?: string }>();
   const inInterview = useMatch('/interview/*') !== null;
+  const toggleCollapsed = useDesktopSidebar((s) => s.toggleCollapsed);
 
   return (
     <nav className="flex h-full flex-col font-sans" aria-label={t('contents')}>
@@ -97,6 +99,9 @@ export function SidebarNavigationTree() {
         <div className="hidden items-center gap-2 md:flex">
           <LanguageSwitch />
           <ThemeToggleButton />
+          <button onClick={toggleCollapsed} className="ctl px-2" aria-label={t('hideSidebar')} title={t('hideSidebar')}>
+            <PanelLeftClose size={17} aria-hidden="true" />
+          </button>
         </div>
       </div>
 
